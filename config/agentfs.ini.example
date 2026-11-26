@@ -1,0 +1,30 @@
+# cwrap profile reusing the agrun tree in ~/agentfs (no directory shuffling).
+# Use it as your main config:  cp config/agentfs.ini.example ~/.config/cwrap/cwrap.ini
+# or as a profile:             cp config/agentfs.ini.example ~/.config/cwrap/profiles/agentfs.ini
+#                              cwrap --profile agentfs shell
+# (as a profile, set home/tmp to absolute paths, otherwise they go to ~/agentfs/profiles/agentfs/)
+
+[sandbox]
+root = ~/agentfs
+home = ~/agentfs/home         ; appears as /home/$USER, as with agrun
+tmp  = ~/agentfs/tmp          ; agrun's root/tmp is left alone
+var  = ~/agentfs/root/var     ; keep agrun's /var (texmf cache, var/tmp)
+
+[links]
+/rota = /m/phys/rota
+
+[mounts]
+# DST = [SRC] ro|rw   (SRC defaults to DST)
+/m/phys/rota          = ~/agentfs/rota rw
+/m/phys/rota/programs = ro
+/m/phys/rota/software = ro
+/m/scicomp            = ro
+/opt/matlab-R2022b    = ro
+/opt/OpenCode         = ~/agentfs/root/opt/OpenCode ro
+/var/lib/texmf        = ro
+~/texmf               = ro
+~/.fonts              = ro
+
+[wrkbind]
+# mounted automatically (bindfs) when a sandbox starts; shown as /wrk/NAME
+# Documents = /u/92/veltsov/data/Documents rw

@@ -1,0 +1,13 @@
+# Group defaults for cwrap. Copy to <install>/group.ini (next to bin/, not in git) and edit.
+# Users override any value in ~/.config/cwrap/cwrap.ini.
+
+[sandbox]
+local_candidates = /l/$USER /var/tmp/$USER
+
+[links]
+/rota = /m/phys/rota
+
+[mounts]
+/m/phys/rota/programs = ro
+/m/phys/rota/software = ro
+/m/scicomp            = ro

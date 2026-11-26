@@ -1,0 +1,1548 @@
+#!/usr/bin/env python3
+"""cwrap - run Claude Code, Claude Desktop, VS Code and other tools in a bubblewrap sandbox.
+
+Run `cwrap help` for usage. Python 3.8+ standard library only.
+
+Design notes (see docs/PLAN.md and docs/HANDOVER.md):
+  * The sandbox is the host system itself: /usr and /etc are bound read-only, there is no OS image.
+  * It has its own persistent home (mounted at the same path as the real $HOME), its own /tmp
+    (persistent on disk by default), and a private /run.
+  * Host directories are only visible when listed in the config ([mounts]) or on the command line,
+    plus the current directory (unless that is the home, a system or a credentials directory).
+  * /etc/passwd, /etc/group and /etc/nsswitch.conf are replaced by generated files (AD/SSSD hosts:
+    the sss socket is not passed in).
+  * bwrap mount operations are emitted parent-before-child, so no mount is hidden by a later one.
+  * Host-specific probing lives in LinuxHost so tests can replace it.
+"""
+
+import argparse
+import configparser
+import fcntl
+import glob
+import grp
+import hashlib
+import os
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+LAUNCHER_VERSION = "0.1.0"
+PROG = "cwrap"
+SANDBOX_LIB = "/run/cwrap/lib"         # lib/sandbox inside the sandbox
+SANDBOX_APPS = "/run/cwrap/apps"       # apps/ inside the sandbox
+SANDBOX_RUN = "/run/cwrap"             # host run dir of the profile inside the sandbox
+WRK_DIR = "/wrk"                       # live binds (cwrap wrkbind) inside the sandbox
+IDENTITY_MAX_AGE = 7 * 24 * 3600
+
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "afs", "ceph", "glusterfs", "fuse.sshfs",
+              "9p", "lustre", "gpfs", "beegfs", "fuse.glusterfs", "fuse.cephfs", "autofs", "davfs",
+              "fuse.gvfsd-fuse", "ncpfs", "panfs", "fuse.rclone", "fuse.s3fs"}
+
+# Directories that must never be the target of a user mount (they hold the sandbox itself).
+FORBIDDEN_TARGETS = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc",
+                     "/root", "/run", "/sbin", "/sys", "/tmp", "/usr", "/usr/bin", "/usr/lib",
+                     "/usr/local", "/usr/sbin", "/var", "/home", "/run/user", WRK_DIR}
+# Mount targets below these must already exist on the host: they are read-only binds of the host,
+# so bwrap cannot create a mount point there.
+READONLY_HOST_TREES = ("/usr", "/etc", "/sys", "/proc", "/dev")
+# The current directory is never mounted from these (or below them); the session starts in the
+# sandbox's own directory of the same name instead. CWD_HOST_DIRS are exceptions (removable media).
+SYSTEM_DIRS = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc",
+               "/root", "/run", "/sbin", "/snap", "/sys", "/tmp", "/usr", "/var", "/lost+found")
+CWD_HOST_DIRS = ("/run/media",)
+# Paths (relative to the real home) that hold secrets; mounting them needs --force.
+SENSITIVE_HOME_PATHS = [".ssh", ".gnupg", ".config", ".local", ".claude", ".claude.json", ".mozilla",
+                        ".pki", ".password-store", ".kube", ".aws", ".docker", ".netrc", ".Xauthority",
+                        ".git-credentials", ".npmrc", ".azure", ".var"]
+# Top-level host paths that are symlinks into /usr on merged-/usr systems.
+USR_LINKS = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
+# nsswitch sources that need daemons/sockets the sandbox does not get.
+NSS_DROP = {"sss", "winbind", "ldap", "nis", "nisplus", "hesiod"}
+# Leftovers in a persistent /tmp that belong to processes of an earlier sandbox ([sandbox] tmp_clean).
+TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vscode-ipc-*.sock",
+                   "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
+
+COMMANDS = ["shell", "run", "claude", "init", "doctor", "wrkbind", "wrkunbind", "config", "version", "help"]
+PASSTHRU_COMMANDS = {"run", "claude"}
+SESSION_COMMANDS = {"shell", "run", "claude"}
+
+DEFAULT_CONFIG = """
+[sandbox]
+# where the sandbox lives: auto = ~/cwrap, or local disk (local_candidates) when the home is on NFS
+root = auto
+local_candidates = /l/$USER /var/tmp/$USER
+# sandbox home, /tmp and /var: a path relative to root (per profile), an absolute path, or tmpfs
+home = home
+tmp = tmp
+var = tmpfs
+# persistent /tmp: what to remove when no sandbox of the profile is running (never | stale | all)
+tmp_clean = stale
+# empty: keep the host's hostname
+hostname =
+umask = inherit
+
+[network]
+# host | none   (isolated, via slirp4netns, is planned)
+mode = host
+
+[gpu]
+# off | on    (on: NVIDIA and DRI devices; driver libraries come with /usr)
+mode = off
+# extra read-only host directories for GPU work, e.g. /opt/cuda
+mounts =
+
+[shell]
+# login shell inside the sandbox: auto = the user's shell from passwd (if present), else bash
+program = auto
+
+[claude]
+# native: self-updating Claude Code in the sandbox ~/.local/bin; none: do not install
+install = native
+
+[ssh]
+generate_key = yes
+key_type = ed25519
+
+[git]
+copy_identity = yes
+
+[links]
+
+[mounts]
+
+[wrkbind]
+
+[env]
+"""
+
+FREEFORM = ("links", "mounts", "wrkbind", "env")
+KNOWN_KEYS = {}
+_cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+_cp.read_string(DEFAULT_CONFIG)
+for _sec in _cp.sections():
+    if _sec not in FREEFORM:
+        KNOWN_KEYS[_sec] = set(_cp[_sec].keys())
+del _cp, _sec
+
+
+# ---------------------------------------------------------------------------------------------------
+# messages
+# ---------------------------------------------------------------------------------------------------
+
+class CwrapError(Exception):
+    pass
+
+
+_COLOR = sys.stderr.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(code, text):
+    return "\033[%sm%s\033[0m" % (code, text) if _COLOR else text
+
+
+def info(msg):
+    print(_c("1;36", PROG + ":") + " " + msg, file=sys.stderr)
+
+
+def warn(msg):
+    print(_c("1;33", PROG + ": warning:") + " " + msg, file=sys.stderr)
+
+
+_said = set()
+
+
+def once(fn, msg):
+    if msg not in _said:
+        _said.add(msg)
+        fn(msg)
+
+
+def debug(msg):
+    if os.environ.get("CWRAP_DEBUG"):
+        print(_c("2", PROG + "[debug]: " + msg), file=sys.stderr)
+
+
+def shjoin(argv):
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+# ---------------------------------------------------------------------------------------------------
+# configuration
+# ---------------------------------------------------------------------------------------------------
+
+def _new_parser():
+    cp = configparser.ConfigParser(delimiters=("=",), comment_prefixes=("#", ";"),
+                                   inline_comment_prefixes=("#", ";"),  # only after whitespace
+                                   interpolation=None, strict=False, empty_lines_in_values=False)
+    cp.optionxform = str  # keep case: host paths and env var names are keys
+    return cp
+
+
+class Config:
+    """Layered INI configuration: built-in < group.ini < user cwrap.ini < profile < command line."""
+
+    def __init__(self):
+        self.data = {}
+        self.origin = {}
+        self.sources = []
+        self.problems = []
+        self._merge_text(DEFAULT_CONFIG, "<built-in>")
+
+    def _merge_parser(self, cp, source):
+        for sec in cp.sections():
+            s = sec.strip().lower()
+            dst = self.data.setdefault(s, {})
+            for key, value in cp.items(sec, raw=True):
+                k = key.strip() if s in FREEFORM else key.strip().lower()
+                if s not in FREEFORM and s not in KNOWN_KEYS:
+                    self.problems.append("%s: unknown section [%s]" % (source, sec))
+                elif s in KNOWN_KEYS and k not in KNOWN_KEYS[s]:
+                    self.problems.append("%s: unknown key '%s' in [%s]" % (source, key, sec))
+                dst[k] = value.strip()
+                self.origin[(s, k)] = source
+
+    def _merge_text(self, text, source):
+        cp = _new_parser()
+        cp.read_string(text, source=source)
+        self._merge_parser(cp, source)
+
+    def load_file(self, path, required=False):
+        if not path:
+            return False
+        if not os.path.isfile(path):
+            if required:
+                raise CwrapError("config file not found: %s" % path)
+            return False
+        cp = _new_parser()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                cp.read_file(fh, source=path)
+        except (configparser.Error, OSError, UnicodeDecodeError) as exc:
+            raise CwrapError("cannot read config %s: %s" % (path, exc))
+        self._merge_parser(cp, path)
+        self.sources.append(path)
+        return True
+
+    def set(self, section, key, value, source="<command line>"):
+        self.data.setdefault(section, {})[key] = value
+        self.origin[(section, key)] = source
+
+    def get(self, section, key, default=""):
+        return self.data.get(section, {}).get(key, default)
+
+    def getbool(self, section, key, default=False):
+        v = self.get(section, key, "").lower()
+        if v in ("1", "yes", "true", "on"):
+            return True
+        if v in ("0", "no", "false", "off"):
+            return False
+        return default
+
+    def items(self, section):
+        return list(self.data.get(section, {}).items())
+
+    def dump(self):
+        out = []
+        for sec in self.data:
+            out.append("[%s]" % sec)
+            for k, v in self.data[sec].items():
+                src = self.origin.get((sec, k), "")
+                out.append("%s = %s%s" % (k, v, ("    ; from " + src) if src != "<built-in>" else ""))
+            out.append("")
+        return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------------------------------
+# host adapter
+# ---------------------------------------------------------------------------------------------------
+
+class LinuxHost:
+    """Everything cwrap asks the host. Tests subclass this."""
+
+    def __init__(self, env=None):
+        self.env = dict(os.environ if env is None else env)
+        pw = pwd.getpwuid(os.getuid())
+        self.uid = os.getuid()
+        self.gid = os.getgid()
+        self.user = self.env.get("USER") or pw.pw_name
+        self.home = os.path.realpath(self.env.get("HOME") or pw.pw_dir)
+        self.hostname = socket.gethostname()
+        self._mounts = None
+
+    # -- basic probes ------------------------------------------------------------------------------
+    def umask(self):
+        m = os.umask(0o022)
+        os.umask(m)
+        return m
+
+    def cwd(self):
+        return os.path.realpath(os.getcwd())
+
+    def read_mountinfo(self):
+        return self.read_file("/proc/self/mountinfo") or ""
+
+    def which(self, name):
+        return shutil.which(name, path=self.env.get("PATH"))
+
+    def run(self, argv, timeout=60, input_text=None):
+        """Run a probe command; returns (rc, stdout, stderr). Never raises for command failure."""
+        try:
+            p = subprocess.run(argv, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=timeout)
+            return p.returncode, p.stdout, p.stderr
+        except FileNotFoundError:
+            return 127, "", "%s: not found" % argv[0]
+        except subprocess.TimeoutExpired:
+            return 124, "", "%s: timeout" % argv[0]
+
+    def glob(self, pattern):
+        return sorted(glob.glob(pattern))
+
+    def read_file(self, path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def runtime_dir(self):
+        """Host XDG_RUNTIME_DIR (fallback for sessions without one, e.g. some ssh logins)."""
+        rd = self.env.get("XDG_RUNTIME_DIR")
+        if rd and os.path.isdir(rd):
+            return rd
+        rd = "/run/user/%d" % self.uid
+        if os.path.isdir(rd) and os.access(rd, os.W_OK):
+            return rd
+        return "/tmp/cwrap-runtime-%d" % self.uid
+
+    def passwd_entry(self):
+        return pwd.getpwuid(self.uid)
+
+    def group_ids(self):
+        try:
+            return sorted(set(os.getgrouplist(self.user, self.gid)))
+        except (KeyError, OSError):
+            return sorted(set([self.gid] + os.getgroups()))
+
+    def group_entry(self, gid):
+        try:
+            return grp.getgrgid(gid)
+        except KeyError:
+            return None
+
+    # -- derived -----------------------------------------------------------------------------------
+    def mounts(self):
+        """List of (mountpoint, fstype, source), parsed from /proc/self/mountinfo."""
+        if self._mounts is None:
+            res = []
+            unesc = lambda s: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)  # noqa: E731
+            for line in self.read_mountinfo().splitlines():
+                parts = line.split(" - ", 1)
+                if len(parts) != 2:
+                    continue
+                left, right = parts[0].split(), parts[1].split()
+                if len(left) < 5 or not right:
+                    continue
+                res.append((unesc(left[4]), right[0], unesc(right[1]) if len(right) > 1 else ""))
+            self._mounts = res
+        return self._mounts
+
+    def fs_type(self, path):
+        path = os.path.realpath(path)
+        best, best_type = "", "unknown"
+        for mp, fstype, _ in self.mounts():
+            if (path == mp or path.startswith(mp.rstrip("/") + "/") or mp == "/") and len(mp) >= len(best):
+                best, best_type = mp, fstype
+        return best_type
+
+    def is_network_fs(self, path):
+        t = self.fs_type(path)
+        return t in NETWORK_FS or t.startswith("nfs") or t.startswith("fuse.sshfs")
+
+    def can_create_dir(self, path):
+        p = path.rstrip("/") or "/"
+        while not os.path.lexists(p):
+            parent = os.path.dirname(p)
+            if not parent or parent == p:
+                return False
+            p = parent
+        return os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)
+
+    def timezone(self):
+        tz = self.env.get("TZ")
+        if tz:
+            return tz.lstrip(":")
+        content = self.read_file("/etc/timezone")
+        if content and content.strip():
+            return content.strip()
+        try:
+            m = re.search(r"zoneinfo/(.+)$", os.readlink("/etc/localtime"))
+            if m:
+                return m.group(1)
+        except OSError:
+            pass
+        return "Etc/UTC"
+
+    def git_identity(self):
+        if not self.which("git"):
+            return "", ""
+        _, name, _ = self.run(["git", "config", "--global", "user.name"], timeout=10)
+        _, email, _ = self.run(["git", "config", "--global", "user.email"], timeout=10)
+        return name.strip(), email.strip()
+
+    def apparmor_userns_restricted(self):
+        v = self.read_file("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        return None if v is None else v.strip() == "1"
+
+    def legacy_tiocsti(self):
+        v = self.read_file("/proc/sys/dev/tty/legacy_tiocsti")
+        return None if v is None else v.strip() == "1"
+
+
+def get_host():
+    if sys.platform.startswith("linux"):
+        return LinuxHost()
+    raise CwrapError("cwrap supports Linux hosts only (platform: %s)" % sys.platform)
+
+
+# ---------------------------------------------------------------------------------------------------
+# paths
+# ---------------------------------------------------------------------------------------------------
+
+def expand_value(value, host):
+    if not value:
+        return value
+    v = value
+    if v == "~" or v.startswith("~/"):
+        v = host.home + v[1:]
+    repl = {"USER": host.user, "HOME": host.home, "UID": str(host.uid)}
+    v = re.sub(r"\$\{(USER|HOME|UID)\}|\$(USER|HOME|UID)\b", lambda m: repl[m.group(1) or m.group(2)], v)
+    return os.path.expandvars(v)
+
+
+def is_under(path, parent):
+    path, parent = path.rstrip("/") or "/", parent.rstrip("/") or "/"
+    return path == parent or path.startswith(parent + "/") or parent == "/"
+
+
+class SandboxPaths:
+    """Host-side locations of one profile's sandbox."""
+
+    def __init__(self, base, profile, reason, cfg, host):
+        self.base = base                       # sandbox root (shared by all profiles)
+        self.profile = profile
+        self.reason = reason
+        self.pdir = base if profile == "default" else os.path.join(base, "profiles", profile)
+        self.home = self._sub(cfg.get("sandbox", "home", "home"), host, "home")
+        self.tmp = self._sub(cfg.get("sandbox", "tmp", "tmp"), host, "tmp")
+        self.var = self._sub(cfg.get("sandbox", "var", "tmpfs"), host, "var")
+        self.state = os.path.join(base, ".cwrap")          # launcher state shared by profiles
+        self.etc = os.path.join(self.state, "etc")         # generated identity files
+        rd = host.runtime_dir()
+        self.run_base = os.path.join(rd, "cwrap")
+        self.run = os.path.join(self.run_base, profile)    # -> /run/cwrap
+        self.wrkbind = os.path.join(self.run_base, "wrkbind")  # -> /wrk
+
+    def _sub(self, value, host, what):
+        v = (value or "").strip()
+        if v == "tmpfs":
+            return None
+        if not v:
+            raise CwrapError("[sandbox] %s must be a path or 'tmpfs'" % what)
+        v = expand_value(v, host)
+        return os.path.abspath(v if os.path.isabs(v) else os.path.join(self.pdir, v))
+
+    def ensure(self):
+        for d in (self.base, self.pdir, self.home, self.state, self.etc, self.run_base, self.run,
+                  self.wrkbind):
+            if d:
+                os.makedirs(d, exist_ok=True)
+        if self.tmp:
+            os.makedirs(self.tmp, exist_ok=True)
+        if self.var:
+            os.makedirs(self.var, exist_ok=True)
+        for d in (self.home, self.state, self.run_base, self.run):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+
+
+def resolve_sandbox_root(cfg, host, profile):
+    value = cfg.get("sandbox", "root", "auto").strip()
+    if value and value != "auto":
+        return SandboxPaths(os.path.abspath(expand_value(value, host)), profile, "configured", cfg, host)
+    if host.is_network_fs(host.home):
+        for cand in cfg.get("sandbox", "local_candidates", "").split():
+            c = expand_value(cand, host)
+            if c and host.can_create_dir(c) and not host.is_network_fs(c if os.path.exists(c)
+                                                                         else os.path.dirname(c)):
+                return SandboxPaths(os.path.join(c, PROG), profile,
+                                    "home is on %s; using local disk %s" % (host.fs_type(host.home), c),
+                                    cfg, host)
+        return SandboxPaths(os.path.join(host.home, PROG), profile,
+                            "home is on %s but no local candidate is writable" % host.fs_type(host.home),
+                            cfg, host)
+    return SandboxPaths(os.path.join(host.home, PROG), profile, "home is on local disk", cfg, host)
+
+
+def repo_dir():
+    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def user_config_dir(host):
+    return os.path.join(host.env.get("XDG_CONFIG_HOME") or os.path.join(host.home, ".config"), PROG)
+
+
+def user_config_path(host, args=None):
+    explicit = getattr(args, "config", None) if args is not None else None
+    return explicit or host.env.get("CWRAP_CONFIG") or os.path.join(user_config_dir(host), "cwrap.ini")
+
+
+def group_config_path(host):
+    return host.env.get("CWRAP_GROUP_CONFIG") or os.path.join(repo_dir(), "group.ini")
+
+
+def load_config(host, args):
+    cfg = Config()
+    cfg.load_file(group_config_path(host))
+    explicit = getattr(args, "config", None)
+    cfg.load_file(user_config_path(host, args), required=bool(explicit))
+    profile = getattr(args, "profile", None)
+    if profile and profile != "default":
+        cfg.load_file(os.path.join(user_config_dir(host), "profiles", profile + ".ini"))
+    apply_cli_overrides(cfg, args)
+    return cfg
+
+
+def apply_cli_overrides(cfg, args):
+    g = lambda name: getattr(args, name, None)  # noqa: E731
+    if g("gpu") is not None:
+        cfg.set("gpu", "mode", "on" if g("gpu") else "off")
+    if g("net"):
+        cfg.set("network", "mode", g("net"))
+    for kv in g("env") or []:
+        k, _, v = kv.partition("=")
+        cfg.set("env", k, v)
+
+
+class Context:
+    def __init__(self, host, cfg, args):
+        self.host = host
+        self.cfg = cfg
+        self.args = args
+        self.profile = getattr(args, "profile", None) or "default"
+        if not re.match(r"^[A-Za-z0-9_.-]+$", self.profile):
+            raise CwrapError("invalid profile name '%s'" % self.profile)
+        self.sbx = resolve_sandbox_root(cfg, host, self.profile)
+        self.dry_run = getattr(args, "dry_run", False)
+        self.force = getattr(args, "force", False)
+        self.repo = repo_dir()
+        self.lib = os.path.join(self.repo, "lib", "sandbox")
+        self.apps = os.path.join(self.repo, "apps")
+
+    def umask(self):
+        v = self.cfg.get("sandbox", "umask", "inherit")
+        if v in ("", "inherit"):
+            return self.host.umask()
+        try:
+            return int(v, 8)
+        except ValueError:
+            raise CwrapError("[sandbox] umask must be 'inherit' or octal like 022 (got '%s')" % v)
+
+    def gpu(self):
+        mode = self.cfg.get("gpu", "mode", "off").lower()
+        if mode not in ("on", "off"):
+            raise CwrapError("[gpu] mode must be on or off (got '%s')" % mode)
+        return mode == "on"
+
+    def network(self):
+        mode = self.cfg.get("network", "mode", "host").lower()
+        if mode not in ("host", "none"):
+            raise CwrapError("[network] mode must be host or none (got '%s'; isolated is not "
+                             "implemented yet)" % mode)
+        return mode
+
+    def hostname(self):
+        h = self.cfg.get("sandbox", "hostname", "").strip()
+        if h and not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*$", h):
+            raise CwrapError("[sandbox] hostname '%s' is not a valid hostname" % h)
+        return h
+
+
+# ---------------------------------------------------------------------------------------------------
+# mounts
+# ---------------------------------------------------------------------------------------------------
+
+class Mount:
+    """A user-visible host directory in the sandbox (from config, command line or the cwd)."""
+
+    def __init__(self, src, dst, mode, origin):
+        self.src, self.dst, self.mode, self.origin = src, dst, mode, origin
+
+    def __repr__(self):
+        return "Mount(%r, %r, %r, %r)" % (self.src, self.dst, self.mode, self.origin)
+
+
+def parse_config_mount(key, value, host, origin):
+    """[mounts] DST = [SRC] ro|rw|off   (SRC defaults to DST)."""
+    try:
+        words = shlex.split(value)
+    except ValueError as exc:
+        raise CwrapError("%s: [mounts] %s: %s" % (origin, key, exc))
+    if not words:
+        words = ["ro"]
+    mode = words[-1].lower()
+    if mode in ("off", "no", "none", "-"):
+        return None
+    if mode not in ("ro", "rw"):
+        if len(words) == 1:       # only a source given
+            words, mode = words + ["ro"], "ro"
+        else:
+            raise CwrapError("%s: [mounts] %s: mode must be ro, rw or off (got '%s')" % (origin, key, words[-1]))
+    if len(words) > 2:
+        raise CwrapError("%s: [mounts] %s: use 'DST = [SRC] ro|rw' (quote paths with spaces)" % (origin, key))
+    dst = os.path.abspath(expand_value(key, host))
+    src = os.path.abspath(expand_value(words[0], host)) if len(words) == 2 else dst
+    return Mount(src, dst, mode, origin)
+
+
+def parse_volume_spec(spec, host, origin, default_mode="rw"):
+    """Command line SRC[:DST][:ro|rw]."""
+    parts = spec.split(":")
+    mode = default_mode
+    if len(parts) > 1 and parts[-1] in ("ro", "rw"):
+        mode = parts.pop()
+    if len(parts) == 1:
+        src, dst = parts[0], None
+    elif len(parts) == 2:
+        src, dst = parts
+    else:
+        raise CwrapError("invalid volume spec '%s' (use SRC[:DST][:ro|rw])" % spec)
+    src = os.path.abspath(expand_value(src, host))
+    dst = os.path.abspath(expand_value(dst, host)) if dst else src
+    return Mount(src, dst, mode, origin)
+
+
+def check_mount(m, ctx, check_dst=True):
+    """Raise CwrapError for dangerous or impossible mounts (check_dst=False: source checks only)."""
+    host, sbx, force = ctx.host, ctx.sbx, ctx.force
+    src = os.path.realpath(m.src)
+    if not os.path.exists(src):
+        raise CwrapError("mount source does not exist: %s (%s)" % (m.src, m.origin))
+    if src == host.home and not force:
+        raise CwrapError("refusing to mount your whole real home %s into the sandbox; mount the "
+                         "specific project directories instead (or use --force)" % src)
+    dst = m.dst.rstrip("/") or "/"
+    if not check_dst:
+        dst = "/nonexistent"
+    if dst in FORBIDDEN_TARGETS or dst == host.home:
+        raise CwrapError("refusing to mount over %s inside the sandbox (%s)" % (dst, m.origin))
+    if is_under(dst, "/run/cwrap") or is_under(dst, WRK_DIR):
+        raise CwrapError("refusing to mount over cwrap's own %s (%s)" % (dst, m.origin))
+    if is_under(dst, host.home + "/.cwrap"):
+        raise CwrapError("refusing to mount over the sandbox state dir %s" % dst)
+    for tree in READONLY_HOST_TREES:
+        if is_under(dst, tree) and not os.path.exists(dst):
+            raise CwrapError("cannot mount at %s: %s comes read-only from the host, so the mount "
+                             "point must already exist there (%s)" % (dst, tree, m.origin))
+    if is_under(sbx.base, src) and not force:
+        raise CwrapError("refusing to mount %s: it contains the sandbox directory %s (use --force)"
+                         % (src, sbx.base))
+    if src == "/" and not force:
+        raise CwrapError("refusing to mount the whole filesystem (use --force)")
+    for rel in SENSITIVE_HOME_PATHS:
+        if is_under(src, os.path.join(host.home, rel)) and not force:
+            raise CwrapError("refusing to mount %s: it contains secrets/credentials of your real "
+                             "account (use --force if you really mean it)" % src)
+    if m.mode == "rw" and src in ("/etc", "/usr", "/opt", "/var") and not force:
+        raise CwrapError("refusing to mount system directory %s read-write (use --force)" % src)
+
+
+def is_system_dir(path):
+    if any(is_under(path, d) for d in CWD_HOST_DIRS):
+        return False
+    return any(is_under(path, d) for d in SYSTEM_DIRS)
+
+
+def wrkbind_mounts(ctx):
+    """Active live binds: {name: source} from the host mount table."""
+    res = {}
+    base = ctx.sbx.wrkbind.rstrip("/") + "/"
+    for mp, fstype, source in ctx.host.mounts():
+        if mp.startswith(base) and "/" not in mp[len(base):] and fstype.startswith("fuse"):
+            res[mp[len(base):]] = source
+    return res
+
+
+def cwd_plan(ctx, mounts):
+    """Decide how the current directory appears in the sandbox.
+
+    Returns (Mount or None, chdir, start_dir). chdir is a path that surely exists in the sandbox;
+    start_dir (if set) is where entry.sh should try to go (the sandbox's own directory of that
+    name, which may not exist yet)."""
+    host, sbx, args = ctx.host, ctx.sbx, ctx.args
+    if getattr(args, "no_cwd", False):
+        return None, host.home, None
+    try:
+        cwd = host.cwd()
+    except OSError:
+        return None, host.home, None
+    sandbox_home = os.path.realpath(sbx.home)
+    if is_under(cwd, sandbox_home):
+        return None, host.home, host.home + cwd[len(sandbox_home):]
+    if is_under(host.home, cwd):       # the home itself, one of its parents, or /
+        if cwd == host.home:
+            once(info, "starting in the sandbox home %s (your real home is not mounted)" % cwd)
+            return None, host.home, None
+        return None, host.home, cwd
+    # live binds (cwrap wrkbind): the host mount point or its source
+    if is_under(cwd, sbx.wrkbind):
+        return None, host.home, WRK_DIR + cwd[len(sbx.wrkbind.rstrip("/")):]
+    for name, source in wrkbind_mounts(ctx).items():
+        if source and is_under(cwd, os.path.realpath(source)):
+            return None, host.home, os.path.join(WRK_DIR, name) + cwd[len(os.path.realpath(source).rstrip("/")):]
+    for rel in SENSITIVE_HOME_PATHS:
+        if is_under(cwd, os.path.join(host.home, rel)):
+            once(info, "using sandbox directory %s (the real one holds credentials of your account "
+                       "and is not mounted)" % cwd)
+            return None, host.home, cwd
+    # already visible through a configured mount (the deepest one wins)
+    mode = "ro" if getattr(args, "cwd_ro", False) else "rw"
+    best = None
+    for m in mounts:
+        s = os.path.realpath(m.src)
+        if is_under(cwd, s) and (best is None or len(s) > len(os.path.realpath(best.src))):
+            best = m
+    if best is not None and (best.mode == "rw" or mode == "ro"):
+        s = os.path.realpath(best.src).rstrip("/")
+        return None, host.home, best.dst.rstrip("/") + cwd[len(s):]
+    if is_under(cwd, sbx.base) or is_under(sbx.base, cwd):
+        once(warn, "not mounting the current directory %s (overlaps the sandbox storage); starting "
+                   "in the sandbox home" % cwd)
+        return None, host.home, None
+    if best is None and not is_under(cwd, host.home) and is_system_dir(cwd):
+        once(info, "using sandbox directory %s (system directories are not mounted from the host)" % cwd)
+        return None, host.home, cwd
+    dst = cwd
+    if best is not None:          # read-only parent mount: the cwd goes read-write on top of it
+        dst = best.dst.rstrip("/") + cwd[len(os.path.realpath(best.src).rstrip("/")):]
+        once(info, "current directory %s is mounted read-write (%s is read-only; use --cwd-ro to keep "
+                   "it read-only)" % (cwd, best.dst))
+    return Mount(cwd, dst, mode, "current directory"), dst, None
+
+
+def collect_mounts(ctx, use_cwd=True):
+    host, args = ctx.host, ctx.args
+    mounts = []
+    for key, value in ctx.cfg.items("mounts"):
+        m = parse_config_mount(key, value, host, ctx.cfg.origin.get(("mounts", key), "config"))
+        if m:
+            if not os.path.exists(m.src):
+                once(warn, "[mounts] %s: source %s does not exist, skipped" % (key, m.src))
+                continue
+            mounts.append(m)
+    if ctx.gpu():
+        for p in ctx.cfg.get("gpu", "mounts", "").split():
+            p = os.path.abspath(expand_value(p, host))
+            if os.path.exists(p):
+                mounts.append(Mount(p, p, "ro", "[gpu] mounts"))
+            else:
+                once(warn, "[gpu] mounts: %s does not exist, skipped" % p)
+    for p in getattr(args, "ro", None) or []:
+        mounts.append(parse_volume_spec(p, host, "--ro", "ro"))
+    for p in getattr(args, "rw", None) or []:
+        mounts.append(parse_volume_spec(p, host, "--rw", "rw"))
+    for spec in getattr(args, "volume", None) or []:
+        mounts.append(parse_volume_spec(spec, host, "-v"))
+    chdir, start_dir = host.home, None
+    if use_cwd:
+        m, chdir, start_dir = cwd_plan(ctx, mounts)
+        if m:
+            mounts.append(m)
+    by_dst = {}                    # later entries (command line, cwd) win
+    for m in mounts:
+        check_mount(m, ctx)
+        by_dst[m.dst.rstrip("/") or "/"] = m
+    return list(by_dst.values()), chdir, start_dir
+
+
+def parse_links(ctx):
+    """[links] /rota = /m/phys/rota  ->  [(link, target)]"""
+    res = []
+    for key, value in ctx.cfg.items("links"):
+        link = os.path.normpath(expand_value(key, ctx.host))
+        target = expand_value(value.strip(), ctx.host)
+        if not link.startswith("/") or not target:
+            raise CwrapError("[links] %s = %s: use '/path = target'" % (key, value))
+        if link in FORBIDDEN_TARGETS or any(is_under(link, t) for t in READONLY_HOST_TREES) \
+                or is_under(link, ctx.host.home):
+            raise CwrapError("[links] %s: cannot create a link there" % link)
+        res.append((link, target))
+    return res
+
+
+# ---------------------------------------------------------------------------------------------------
+# identity files (/etc/passwd, /etc/group, /etc/nsswitch.conf, /etc/hosts)
+# ---------------------------------------------------------------------------------------------------
+
+def _entry_name(line):
+    return line.split(":", 1)[0] if ":" in line else None
+
+
+def identity_files(host, hostname=""):
+    """Content of the generated identity files: {name: text}."""
+    pw = host.passwd_entry()
+    shell = pw.pw_shell if os.path.exists(pw.pw_shell or "") else "/bin/bash"
+    me = ":".join([pw.pw_name, "x", str(pw.pw_uid), str(pw.pw_gid), pw.pw_gecos, host.home, shell])
+
+    passwd = [l for l in (host.read_file("/etc/passwd") or "").splitlines()
+              if l and not l.startswith(("#", "+", "-")) and _entry_name(l) != pw.pw_name
+              and l.split(":")[2:3] != [str(pw.pw_uid)]]
+    passwd.append(me)
+
+    groups = [l for l in (host.read_file("/etc/group") or "").splitlines()
+              if l and not l.startswith(("#", "+", "-"))]
+    have = {}
+    for i, l in enumerate(groups):
+        f = l.split(":")
+        if len(f) >= 3:
+            have[f[2]] = i
+    for gid in host.group_ids():
+        g = host.group_entry(gid)
+        if g is None:
+            continue
+        if str(gid) in have:
+            continue         # local group: keep the host's line
+        groups.append("%s:x:%d:%s" % (g.gr_name, gid, pw.pw_name if gid != pw.pw_gid else ""))
+        have[str(gid)] = len(groups) - 1
+
+    nss = []
+    for line in (host.read_file("/etc/nsswitch.conf") or "").splitlines():
+        m = re.match(r"^(\s*[a-z_]+:\s*)(.*)$", line)
+        if not m:
+            nss.append(line)
+            continue
+        out, skip = [], False
+        for tok in m.group(2).split():
+            if tok.startswith("["):
+                if not skip:
+                    out.append(tok)
+                continue
+            skip = tok in NSS_DROP
+            if not skip:
+                out.append(tok)
+        while out and out[0].startswith("["):
+            out.pop(0)
+        nss.append(m.group(1) + (" ".join(out) if out else "files"))
+
+    files = {"passwd": "\n".join(passwd) + "\n", "group": "\n".join(groups) + "\n",
+             "nsswitch.conf": "\n".join(nss) + "\n"}
+    if hostname:
+        hosts = host.read_file("/etc/hosts") or "127.0.0.1 localhost\n"
+        files["hosts"] = hosts.rstrip("\n") + "\n127.0.1.1 %s\n" % hostname
+    return files
+
+
+def identity_stamp(host, hostname):
+    pw = host.passwd_entry()
+    parts = [LAUNCHER_VERSION, str(pw), " ".join(map(str, host.group_ids())), hostname, host.home]
+    for f in ("/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/hosts"):
+        try:
+            parts.append("%s:%d" % (f, os.stat(f).st_mtime))
+        except OSError:
+            pass
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def ensure_identity(ctx, force=False):
+    """(Re)generate the identity files when missing, older than a week or the inputs changed."""
+    d = ctx.sbx.etc
+    hostname = ctx.hostname()
+    stamp_file = os.path.join(d, ".stamp")
+    stamp = identity_stamp(ctx.host, hostname)
+    try:
+        with open(stamp_file) as fh:
+            old = fh.read().strip()
+        fresh = (not force and old == stamp
+                 and time.time() - os.stat(stamp_file).st_mtime < IDENTITY_MAX_AGE
+                 and all(os.path.exists(os.path.join(d, f)) for f in ("passwd", "group", "nsswitch.conf")))
+    except OSError:
+        fresh = False
+    if fresh:
+        return d
+    if ctx.dry_run:
+        return d
+    os.makedirs(d, exist_ok=True)
+    for name, text in identity_files(ctx.host, hostname).items():
+        tmp = os.path.join(d, "." + name + ".new")
+        with open(tmp, "w") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(d, name))
+    if not hostname and os.path.exists(os.path.join(d, "hosts")):
+        os.unlink(os.path.join(d, "hosts"))
+    with open(stamp_file, "w") as fh:
+        fh.write(stamp + "\n")
+    debug("identity files written to %s" % d)
+    return d
+
+
+# ---------------------------------------------------------------------------------------------------
+# bwrap argument assembly
+# ---------------------------------------------------------------------------------------------------
+
+class Op:
+    """One bwrap filesystem operation. `dst` is the path inside the sandbox."""
+
+    ARGC = {"ro-bind": 2, "bind": 2, "dev-bind": 2, "ro-bind-try": 2, "bind-try": 2,
+            "dev-bind-try": 2, "symlink": 2, "tmpfs": 1, "dir": 1, "proc": 1, "dev": 1}
+
+    def __init__(self, kind, dst, src=None, perms=None, origin=""):
+        self.kind, self.dst, self.src, self.perms, self.origin = kind, dst, src, perms, origin
+
+    def args(self):
+        a = []
+        if self.perms is not None and self.kind in ("tmpfs", "dir"):
+            a += ["--perms", "%04o" % self.perms]
+        if self.ARGC[self.kind] == 2:
+            a += ["--" + self.kind, self.src, self.dst]
+        else:
+            a += ["--" + self.kind, self.dst]
+        return a
+
+    def __repr__(self):
+        return "Op(%s %s%s)" % (self.kind, (self.src + " -> ") if self.src else "", self.dst)
+
+
+def path_depth(p):
+    return len([c for c in p.split("/") if c])
+
+
+def resolve_through_links(path, links):
+    """Inside-sandbox path with our own [links] resolved (so ordering sees the real location)."""
+    for link, target in sorted(links, key=lambda lt: -len(lt[0])):
+        if is_under(path, link):
+            t = target if target.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(link), target))
+            return t.rstrip("/") + path[len(link):]
+    return path
+
+
+def order_ops(ops, links=()):
+    """Stable sort: parents before children (by depth of the link-resolved target). Equal targets keep
+    their order, so a later entry replaces an earlier one."""
+    keyed = [(path_depth(resolve_through_links(op.dst, links)) if op.kind != "symlink" else path_depth(op.dst), i, op)
+             for i, op in enumerate(ops)]
+    keyed.sort(key=lambda t: (t[0], t[1]))
+    return [op for _, _, op in keyed]
+
+
+def hidden_ops(ops, links=()):
+    """Ops whose target is covered by a later mount on the same or a parent path (a bug)."""
+    res = []
+    for i, op in enumerate(ops):
+        if op.kind == "symlink":
+            continue
+        d = resolve_through_links(op.dst, links)
+        for later in ops[i + 1:]:
+            if later.kind == "symlink":
+                continue
+            ld = resolve_through_links(later.dst, links)
+            if ld != d and is_under(d, ld):
+                res.append((op, later))
+                break
+    return res
+
+
+def system_ops(ctx, etc_dir):
+    """The host system part of the sandbox: /usr, /etc (with identity overlays), DNS, /proc, /dev, /sys."""
+    host = ctx.host
+    ops = [Op("ro-bind", "/usr", "/usr", origin="system")]
+    for name in USR_LINKS:
+        p = "/" + name
+        if os.path.islink(p):
+            ops.append(Op("symlink", p, os.readlink(p), origin="system"))
+        elif os.path.isdir(p):
+            ops.append(Op("ro-bind", p, p, origin="system"))
+    ops.append(Op("ro-bind", "/etc", "/etc", origin="system"))
+    for f in ("passwd", "group", "nsswitch.conf", "hosts"):
+        src = os.path.join(etc_dir, f)
+        if os.path.exists(src) or (ctx.dry_run and f != "hosts"):
+            ops.append(Op("ro-bind", "/etc/" + f, src, origin="identity"))
+    # DNS: /etc/resolv.conf is often a symlink into /run (systemd-resolved, NetworkManager)
+    try:
+        target = os.path.realpath("/etc/resolv.conf")
+        rdir = os.path.dirname(target)
+        if os.path.exists(target) and not is_under(rdir, "/etc") and not is_under(rdir, "/usr"):
+            ops.append(Op("ro-bind", rdir, rdir, origin="resolv.conf"))
+    except OSError:
+        pass
+    ops.append(Op("proc", "/proc"))
+    ops.append(Op("dev", "/dev"))
+    ops.append(Op("ro-bind", "/sys", "/sys", origin="system"))
+    return ops
+
+
+def gpu_ops(ctx):
+    ops = []
+    for pattern in ("/dev/nvidia*", "/dev/dri", "/dev/nvidia-caps"):
+        for p in ctx.host.glob(pattern):
+            ops.append(Op("dev-bind-try", p, p, origin="gpu"))
+    seen, res = set(), []
+    for op in ops:
+        if op.dst not in seen:
+            seen.add(op.dst)
+            res.append(op)
+    return res
+
+
+def sandbox_ops(ctx, mounts, links, etc_dir):
+    host, sbx = ctx.host, ctx.sbx
+    ops = system_ops(ctx, etc_dir)
+    ops.append(Op("tmpfs", "/run"))
+    ops.append(Op("dir", "/run/user/%d" % host.uid, perms=0o700))
+    ops.append(Op("bind", SANDBOX_RUN, sbx.run, origin="run dir"))
+    ops.append(Op("ro-bind", SANDBOX_LIB, ctx.lib, origin="cwrap lib"))
+    if os.path.isdir(ctx.apps):
+        ops.append(Op("ro-bind", SANDBOX_APPS, ctx.apps, origin="cwrap apps"))
+    ops.append(Op("bind", WRK_DIR, sbx.wrkbind, origin="wrkbind"))
+    ops.append(Op("bind", "/tmp", sbx.tmp, origin="tmp") if sbx.tmp else Op("tmpfs", "/tmp", perms=0o1777))
+    ops.append(Op("bind", "/var", sbx.var, origin="var") if sbx.var else Op("tmpfs", "/var"))
+    if not sbx.var:
+        ops.append(Op("dir", "/var/tmp", perms=0o1777))
+    ops.append(Op("bind", host.home, sbx.home, origin="sandbox home"))
+    for link, target in links:
+        ops.append(Op("symlink", link, target, origin="[links]"))
+    if ctx.gpu():
+        ops.extend(gpu_ops(ctx))
+    for m in mounts:
+        ops.append(Op("bind" if m.mode == "rw" else "ro-bind", m.dst, m.src, origin=m.origin))
+    return order_ops(ops, links)
+
+
+def session_env(ctx, kind):
+    host, cfg = ctx.host, ctx.cfg
+    lang = host.env.get("LANG") or ""
+    env = {
+        "HOME": host.home, "USER": host.user, "LOGNAME": host.user,
+        "PATH": "%s/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" % host.home,
+        "LANG": lang if lang.endswith(("UTF-8", "utf8")) else "C.UTF-8",
+        "TZ": host.timezone(),
+        "XDG_RUNTIME_DIR": "/run/user/%d" % host.uid,
+        "CWRAP_LIB": SANDBOX_LIB,
+        "CWRAP_UMASK": "%04o" % ctx.umask(),
+        "CWRAP_PROFILE": ctx.profile,
+        "CWRAP_GPU": "1" if ctx.gpu() else "0",
+        "CWRAP_SSH_KEYGEN": "yes" if cfg.getbool("ssh", "generate_key", True) else "no",
+        "CWRAP_SSH_KEY_TYPE": cfg.get("ssh", "key_type", "ed25519") or "ed25519",
+        "CWRAP_SSH_KEY_COMMENT": "%s@cwrap-%s" % (host.user, host.hostname.split(".")[0]),
+        "CWRAP_CLAUDE_INSTALL": cfg.get("claude", "install", "native") or "native",
+    }
+    for var in ("TERM", "COLORTERM", "TERM_PROGRAM", "LC_ALL", "LC_CTYPE", "LANGUAGE"):
+        if host.env.get(var):
+            env[var] = host.env[var]
+    sh = cfg.get("shell", "program", "auto")
+    if sh in ("", "auto"):
+        try:
+            sh = host.passwd_entry().pw_shell
+        except KeyError:
+            sh = "/bin/bash"
+    env["CWRAP_SHELL"] = sh if sh and os.path.exists(sh) else "/bin/bash"
+    env["SHELL"] = env["CWRAP_SHELL"]
+    if ctx.network() == "none":
+        env["CWRAP_OFFLINE"] = "1"
+    if cfg.getbool("git", "copy_identity", True):
+        name, email = host.git_identity()
+        if name:
+            env["CWRAP_GIT_NAME"] = name
+        if email:
+            env["CWRAP_GIT_EMAIL"] = email
+    for key, value in cfg.items("env"):
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            raise CwrapError("[env] invalid variable name '%s'" % key)
+        if value == "":
+            if key in host.env:            # empty value: pass the host's value through
+                env[key] = host.env[key]
+        else:
+            env[key] = expand_value(value, host)
+    return env
+
+
+def namespace_args(ctx, interactive):
+    a = ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+         "--die-with-parent"]
+    if ctx.network() == "none":
+        a.append("--unshare-net")
+    if ctx.hostname():
+        a += ["--hostname", ctx.hostname()]
+    if not interactive:
+        # without a terminal there is nothing to keep; a new session blocks TIOCSTI injection
+        a.append("--new-session")
+    return a
+
+
+def build_bwrap_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra_env=None):
+    """Complete bwrap command line for a standalone session. Returns (argv, info dict)."""
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    mounts, chdir, start_dir = collect_mounts(ctx, use_cwd)
+    links = parse_links(ctx)
+    etc_dir = ensure_identity(ctx)
+    ops = sandbox_ops(ctx, mounts, links, etc_dir)
+    argv = ["bwrap"] + namespace_args(ctx, interactive)
+    for op in ops:
+        argv += op.args()
+    env = session_env(ctx, kind)
+    if start_dir:
+        env["CWRAP_START_DIR"] = start_dir
+    env.update(extra_env or {})
+    argv.append("--clearenv")
+    for k in sorted(env):
+        argv += ["--setenv", k, env[k]]
+    argv += ["--chdir", chdir]
+    argv += ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog_args)
+    return argv, {"ops": ops, "mounts": mounts, "links": links, "chdir": chdir, "start_dir": start_dir}
+
+
+# ---------------------------------------------------------------------------------------------------
+# sessions
+# ---------------------------------------------------------------------------------------------------
+
+def clean_tmp(ctx, mode):
+    """Remove leftovers of earlier sandboxes from a persistent /tmp (only when none is running)."""
+    tmp = ctx.sbx.tmp
+    if not tmp or mode == "never" or not os.path.isdir(tmp):
+        return
+    victims = []
+    if mode == "all":
+        victims = [os.path.join(tmp, n) for n in os.listdir(tmp)]
+    elif mode == "stale":
+        for pat in TMP_STALE_GLOBS:
+            victims += glob.glob(os.path.join(tmp, pat))
+    else:
+        raise CwrapError("[sandbox] tmp_clean must be never, stale or all (got '%s')" % mode)
+    for v in victims:
+        try:
+            if os.path.isdir(v) and not os.path.islink(v):
+                shutil.rmtree(v, ignore_errors=True)
+            else:
+                os.unlink(v)
+        except OSError:
+            pass
+    if victims:
+        debug("removed %d stale /tmp entries" % len(victims))
+
+
+def take_profile_lock(ctx):
+    """Shared lock held by every running sandbox of the profile (inherited by bwrap). If nothing else
+    holds it, this is the first sandbox: clean the persistent /tmp first. Returns the fd."""
+    path = os.path.join(ctx.sbx.run, "active.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        clean_tmp(ctx, ctx.cfg.get("sandbox", "tmp_clean", "stale"))
+    except OSError:
+        pass                       # another sandbox of this profile runs: leave /tmp alone
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def ensure_wrkbinds(ctx):
+    """Mount the [wrkbind] entries that are not mounted yet."""
+    entries = ctx.cfg.items("wrkbind")
+    if not entries:
+        return
+    active = wrkbind_mounts(ctx)
+    for name, value in entries:
+        if name in active:
+            continue
+        words = value.split()
+        if not words:
+            continue
+        ro = len(words) > 1 and words[-1].lower() == "ro"
+        try:
+            do_wrkbind(ctx, expand_value(words[0], ctx.host), name, ro, quiet=True)
+        except CwrapError as exc:
+            warn("[wrkbind] %s: %s" % (name, exc))
+
+
+def prepare_session(ctx):
+    if not shutil.which("bwrap"):
+        raise CwrapError("bwrap (bubblewrap) is not installed; see `cwrap doctor`")
+    if not ctx.dry_run:
+        ctx.sbx.ensure()
+        ensure_wrkbinds(ctx)
+
+
+def cmd_session(ctx, kind, prog_args):
+    args = ctx.args
+    if kind == "shell":
+        prog = ["/bin/bash", "-c", args.command] if getattr(args, "command", None) else []
+    elif kind == "run":
+        if not prog_args:
+            raise CwrapError("usage: cwrap run COMMAND [ARGS...]")
+        prog = list(prog_args)
+    elif kind == "claude":
+        prog = ["claude"] + list(prog_args)
+    else:
+        raise CwrapError("unknown session kind %s" % kind)
+    prepare_session(ctx)
+    argv, _ = build_bwrap_argv(ctx, kind, prog)
+    if ctx.dry_run:
+        print(shjoin(argv))
+        return 0
+    take_profile_lock(ctx)
+    debug(shjoin(argv))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)
+
+
+def run_in_sandbox(ctx, prog, timeout=60):
+    """Run a short non-interactive command in a fresh sandbox (doctor, init). Returns (rc, out, err)."""
+    prepare_session(ctx)
+    argv, _ = build_bwrap_argv(ctx, "run", prog, interactive=False, use_cwd=False,
+                               extra_env={"CWRAP_SKIP_INIT": "1"})
+    return ctx.host.run(argv, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------------------------------
+# wrkbind
+# ---------------------------------------------------------------------------------------------------
+
+def do_wrkbind(ctx, src, name, ro, quiet=False):
+    host = ctx.host
+    bindfs = host.which("bindfs")
+    if not bindfs:
+        raise CwrapError("bindfs is not installed (needed for live binds)")
+    src = os.path.realpath(src)
+    if not os.path.isdir(src):
+        raise CwrapError("%s is not a directory" % src)
+    name = name or os.path.basename(src.rstrip("/"))
+    if not re.match(r"^[A-Za-z0-9_.+-]+$", name) or name in (".", ".."):
+        raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % name)
+    check_mount(Mount(src, os.path.join(WRK_DIR, name), "ro" if ro else "rw", "wrkbind"), ctx, check_dst=False)
+    active = wrkbind_mounts(ctx)
+    if name in active:
+        raise CwrapError("/wrk/%s is already bound (to %s); `cwrap wrkunbind %s` first" % (name, active[name], name))
+    ctx.sbx.ensure()
+    mp = os.path.join(ctx.sbx.wrkbind, name)
+    os.makedirs(mp, exist_ok=True)
+    argv = [bindfs, "--no-allow-other"] + (["-r"] if ro else []) + [src, mp]
+    rc, out, err = host.run(argv, timeout=30)
+    if rc != 0:
+        try:
+            os.rmdir(mp)
+        except OSError:
+            pass
+        raise CwrapError("bindfs failed: %s" % (err.strip() or out.strip() or "exit %d" % rc))
+    host._mounts = None
+    if not quiet:
+        info("%s is now %s/%s in all sandboxes (%s)" % (src, WRK_DIR, name, "read-only" if ro else "read-write"))
+
+
+def cmd_wrkbind(ctx):
+    a = ctx.args
+    if not a.src:
+        active = wrkbind_mounts(ctx)
+        if not active:
+            print("no live binds (add one with: cwrap wrkbind HOSTDIR [NAME] [--ro])")
+        for name, source in sorted(active.items()):
+            print("%s/%-20s <- %s" % (WRK_DIR, name, source))
+        return 0
+    do_wrkbind(ctx, expand_value(a.src, ctx.host), a.name, a.wrk_ro)
+    return 0
+
+
+def cmd_wrkunbind(ctx):
+    a = ctx.args
+    active = wrkbind_mounts(ctx)
+    names = sorted(active) if a.all else ([a.name] if a.name else [])
+    if not names:
+        raise CwrapError("usage: cwrap wrkunbind NAME | --all")
+    fuser = ctx.host.which("fusermount3") or ctx.host.which("fusermount")
+    rc_all = 0
+    for name in names:
+        if name not in active:
+            warn("/wrk/%s is not bound" % name)
+            rc_all = 1
+            continue
+        mp = os.path.join(ctx.sbx.wrkbind, name)
+        rc, out, err = ctx.host.run([fuser, "-u", mp], timeout=30)
+        if rc != 0:
+            warn("could not unbind /wrk/%s: %s" % (name, (err or out).strip()))
+            rc_all = 1
+            continue
+        try:
+            os.rmdir(mp)
+        except OSError:
+            pass
+        info("unbound %s/%s" % (WRK_DIR, name))
+    return rc_all
+
+
+# ---------------------------------------------------------------------------------------------------
+# init / config / doctor
+# ---------------------------------------------------------------------------------------------------
+
+def cmd_init(ctx):
+    a = ctx.args
+    host = ctx.host
+    cfg_path = user_config_path(host, a)
+    if not os.path.exists(cfg_path):
+        example = os.path.join(ctx.repo, "config", "cwrap.ini.example")
+        os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+        if os.path.exists(example):
+            shutil.copy(example, cfg_path)
+            info("wrote %s (edit it to add mounts etc.)" % cfg_path)
+    ctx.sbx.ensure()
+    ensure_identity(ctx, force=getattr(a, "identity", False))
+    info("sandbox root %s (%s), profile %s, home %s" % (ctx.sbx.base, ctx.sbx.reason, ctx.profile, ctx.sbx.home))
+    rc, out, err = run_in_sandbox(ctx, ["/bin/bash", SANDBOX_LIB + "/init-home.sh"], timeout=900)
+    sys.stderr.write(err)
+    if rc != 0:
+        raise CwrapError("initialising the sandbox home failed (exit %d)" % rc)
+    info("ready. Try: cwrap shell")
+    return 0
+
+
+def cmd_config(ctx):
+    action = ctx.args.action or "show"
+    if action == "show":
+        print("; sources: %s" % (", ".join(ctx.cfg.sources) or "built-in defaults only"))
+        print("; sandbox root: %s (%s)" % (ctx.sbx.base, ctx.sbx.reason))
+        print(ctx.cfg.dump())
+        for p in ctx.cfg.problems:
+            warn(p)
+        return 0
+    if action == "path":
+        print(user_config_path(ctx.host, ctx.args))
+        return 0
+    raise CwrapError("usage: cwrap config [show|path]")
+
+
+def cmd_doctor(ctx):
+    host = ctx.host
+    results = []
+
+    def res(level, msg):
+        results.append(level)
+        color = {"OK": "1;32", "WARN": "1;33", "FAIL": "1;31", "INFO": "1;36"}[level]
+        print("%s %s" % (_c(color, "%-4s" % level), msg))
+
+    for p in ctx.cfg.problems:
+        res("WARN", "config: " + p)
+    bwrap = host.which("bwrap")
+    if not bwrap:
+        res("FAIL", "bwrap (bubblewrap) is not installed")
+        return 1
+    _, ver, _ = host.run(["bwrap", "--version"], timeout=10)
+    try:
+        setuid = bool(os.stat(bwrap).st_mode & 0o4000)
+    except OSError:
+        setuid = False
+    res("OK", "%s at %s%s" % (ver.strip() or "bwrap", bwrap, " (setuid)" if setuid else ""))
+    rc, _, err = host.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"], timeout=20)
+    if rc == 0:
+        res("OK", "unprivileged user namespaces work")
+    else:
+        restricted = host.apparmor_userns_restricted()
+        res("FAIL", "bwrap cannot create a user namespace: %s%s" % (
+            err.strip(), " (AppArmor restricts unprivileged user namespaces; bwrap needs its profile)"
+            if restricted else ""))
+        return 1
+    res("INFO", "sandbox root %s (%s); home %s; /tmp %s" % (
+        ctx.sbx.base, ctx.sbx.reason, ctx.sbx.home, ctx.sbx.tmp or "tmpfs"))
+    if host.is_network_fs(ctx.sbx.home):
+        res("WARN", "the sandbox home is on a network filesystem (%s); it will be slow" % host.fs_type(ctx.sbx.home))
+    # DNS first: everything else depends on it
+    rc, out, err = run_in_sandbox(ctx, ["getent", "hosts", "claude.ai"], timeout=30)
+    if rc == 0 and out.strip():
+        res("OK", "DNS inside the sandbox: claude.ai -> %s" % out.split()[0])
+    else:
+        res("FAIL", "DNS does not work inside the sandbox (%s)" % (err.strip() or "no answer"))
+    rc, out, err = run_in_sandbox(ctx, ["/bin/sh", "-c", "id -un; echo $HOME; grep -E '^(passwd|group|hosts):' /etc/nsswitch.conf"], timeout=30)
+    lines = out.splitlines()
+    if rc == 0 and lines and lines[0] == host.user:
+        res("OK", "identity inside the sandbox: %s, home %s" % (lines[0], lines[1] if len(lines) > 1 else "?"))
+    else:
+        res("FAIL", "user name does not resolve inside the sandbox (%s)" % (err.strip() or out.strip()))
+    if any(w in out for w in NSS_DROP):
+        res("WARN", "nsswitch.conf inside still lists a network source: %s" % out)
+    if ctx.network() == "host":
+        unix = host.read_file("/proc/net/unix") or ""
+        if "@/tmp/.X11-unix/X" in unix:
+            res("WARN", "network mode 'host': sandboxed programs can reach your real X display through "
+                        "its abstract socket (see docs/SECURITY.md); use --net none where that matters")
+    t = host.legacy_tiocsti()
+    if t:
+        res("WARN", "the kernel allows TIOCSTI (dev.tty.legacy_tiocsti=1): an interactive sandbox could "
+                    "inject input into your terminal after it exits")
+    elif t is False:
+        res("OK", "TIOCSTI injection is disabled by the kernel")
+    if ctx.cfg.items("wrkbind") or wrkbind_mounts(ctx):
+        res("OK" if host.which("bindfs") else "FAIL", "bindfs %s" % ("found" if host.which("bindfs") else "missing"))
+    if ctx.gpu():
+        rc, out, err = run_in_sandbox(ctx, ["nvidia-smi", "-L"], timeout=60)
+        res("OK" if rc == 0 else "FAIL", "GPU: %s" % ((out or err).strip().splitlines() or ["?"])[0])
+    return 1 if "FAIL" in results else 0
+
+
+# ---------------------------------------------------------------------------------------------------
+# command line
+# ---------------------------------------------------------------------------------------------------
+
+HELP_TEXT = """\
+cwrap - run Claude Code, Claude Desktop, VS Code and tools in a bubblewrap sandbox
+
+usage: cwrap [OPTIONS] COMMAND [ARGS...]
+
+commands:
+  shell [-c CMD]          interactive shell in the sandbox (or run CMD with bash -c)
+  run CMD [ARGS...]       run a program in the sandbox
+  claude [ARGS...]        Claude Code (installed into the sandbox home on first use)
+  wrkbind [DIR [NAME] [--ro]]
+                          show live binds, or make host DIR appear as /wrk/NAME in all sandboxes
+                          (also in already running ones)
+  wrkunbind NAME|--all    remove a live bind
+  init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
+  doctor                  check the host and the sandbox
+  config [show|path]      show the effective configuration (with the origin of each value)
+  version, help
+
+options (before the command; for run/claude put them before the command or end them with --):
+  --profile NAME          use profile NAME (~/.config/cwrap/profiles/NAME.ini, own home and /tmp)
+  --gpu / --no-gpu        give the sandbox the GPU devices
+  --net host|none         network mode
+  --ro PATH[:DST]         mount a host path read-only     --rw PATH[:DST]   read-write
+  -v SRC[:DST][:ro|rw]    mount a host path
+  --no-cwd                do not mount the current directory   --cwd-ro  mount it read-only
+  --env KEY=VALUE         set a variable in the sandbox
+  --config FILE           use FILE instead of ~/.config/cwrap/cwrap.ini
+  --force                 allow mounts that are normally refused
+  --dry-run               print the bwrap command instead of running it
+
+configuration: <install>/group.ini (group defaults), ~/.config/cwrap/cwrap.ini (yours), profiles.
+"""
+
+VALUE_OPTIONS = {"--profile", "--ro", "--rw", "-v", "--volume", "--net", "--env", "--config", "-c", "--command"}
+
+
+def common_parser():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--profile")
+    p.add_argument("--gpu", dest="gpu", action="store_const", const=True, default=None)
+    p.add_argument("--no-gpu", dest="gpu", action="store_const", const=False)
+    p.add_argument("--net", choices=["host", "none"])
+    p.add_argument("--ro", action="append", metavar="PATH")
+    p.add_argument("--rw", action="append", metavar="PATH")
+    p.add_argument("-v", "--volume", action="append", metavar="SPEC")
+    p.add_argument("--no-cwd", action="store_true")
+    p.add_argument("--cwd-ro", action="store_true")
+    p.add_argument("--env", action="append", metavar="KEY=VALUE")
+    p.add_argument("--config", metavar="FILE")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    return p
+
+
+def split_argv(argv):
+    """Split into (cwrap options, command, command options, program args)."""
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in COMMANDS:
+            break
+        if tok in ("-h", "--help"):
+            return argv[:i], "help", [], []
+        if tok in VALUE_OPTIONS:
+            i += 2
+            continue
+        i += 1
+    if i >= len(argv):
+        return argv, None, [], []
+    pre, cmd, post = argv[:i], argv[i], argv[i + 1:]
+    if cmd in PASSTHRU_COMMANDS:
+        # cwrap options may follow the command only when terminated by "--":
+        #   cwrap run --gpu -- nvidia-smi      cwrap run make -- -j4 (all args go to make)
+        if post and post[0].startswith("-") and "--" in post:
+            k = post.index("--")
+            return pre, cmd, post[:k], post[k + 1:]
+        return pre, cmd, [], post
+    if "--" in post:
+        k = post.index("--")
+        return pre, cmd, post[:k], post[k + 1:]
+    return pre, cmd, post, []
+
+
+def parse_args(argv):
+    pre, cmd, cmd_opts, prog_args = split_argv(argv)
+    p = argparse.ArgumentParser(prog=PROG, parents=[common_parser()], add_help=False, allow_abbrev=False)
+    p.add_argument("-h", "--help", action="store_true")
+    if cmd == "shell":
+        p.add_argument("-c", "--command")
+    if cmd == "init":
+        p.add_argument("--identity", action="store_true")
+    if cmd == "config":
+        p.add_argument("action", nargs="?")
+    if cmd == "wrkbind":
+        p.add_argument("src", nargs="?")
+        p.add_argument("name", nargs="?")
+        # after `wrkbind`, --ro is a flag (read-only bind), not the global --ro PATH option
+        cmd_opts = ["--wrkbind-ro" if t == "--ro" else t for t in cmd_opts]
+        p.add_argument("--wrkbind-ro", dest="wrk_ro", action="store_true")
+    if cmd == "wrkunbind":
+        p.add_argument("name", nargs="?")
+        p.add_argument("--all", action="store_true")
+    args = p.parse_args(pre + cmd_opts)
+    args.cmd = cmd or ("help" if args.help or not argv else None)
+    args.prog_args = prog_args
+    if args.cmd is None:
+        raise CwrapError("no command given; see 'cwrap help'")
+    return args
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = parse_args(argv)
+        if args.cmd == "help" or getattr(args, "help", False):
+            print(HELP_TEXT)
+            return 0
+        if args.cmd == "version":
+            print("cwrap %s" % LAUNCHER_VERSION)
+            return 0
+        host = get_host()
+        cfg = load_config(host, args)
+        ctx = Context(host, cfg, args)
+        for p in cfg.problems:
+            debug(p)
+        c = args.cmd
+        if c in SESSION_COMMANDS:
+            return cmd_session(ctx, c, args.prog_args)
+        if c == "init":
+            return cmd_init(ctx)
+        if c == "doctor":
+            return cmd_doctor(ctx)
+        if c == "config":
+            return cmd_config(ctx)
+        if c == "wrkbind":
+            return cmd_wrkbind(ctx)
+        if c == "wrkunbind":
+            return cmd_wrkunbind(ctx)
+        raise CwrapError("unknown command %s" % c)
+    except CwrapError as exc:
+        print(_c("1;31", PROG + ": error:") + " " + str(exc), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

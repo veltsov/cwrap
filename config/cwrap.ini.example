@@ -1,0 +1,30 @@
+# Your cwrap configuration (~/.config/cwrap/cwrap.ini). Only list what you want to change:
+# defaults come from cwrap itself and from the group config (<install>/group.ini).
+# See the effective configuration with:  cwrap config show
+
+[sandbox]
+# root = auto          ; ~/cwrap, or local disk when your home is on NFS
+# tmp_clean = stale    ; never | stale | all
+
+[network]
+# mode = host          ; host | none
+
+[gpu]
+# mode = off           ; on: always give the sandbox the GPU (or use cwrap --gpu)
+
+[links]
+# /rota = /m/phys/rota
+
+[mounts]
+# Host directories visible in the sandbox:  DST = [SRC] ro|rw
+# ~/projects/thesis = rw
+# /m/phys/rota/programs = ro
+# /data = /m/phys/rota/data/2026 ro
+
+[wrkbind]
+# Live binds made at every start, shown as /wrk/NAME (also: cwrap wrkbind DIR [NAME] [--ro])
+# docs = ~/Documents/papers ro
+
+[env]
+# EDITOR = vim
+# HTTPS_PROXY =        ; empty value: pass the host's value through

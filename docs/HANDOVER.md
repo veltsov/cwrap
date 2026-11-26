@@ -1,0 +1,134 @@
+# claude-wrap — handover (2026-11-26)
+
+Start here when continuing in a new session. The full design is in `docs/PLAN.md`. This note covers context that is not in the plan.
+
+## Status
+- Phase 0 is done on this host (Ubuntu 22.04). The 24.04 and AD/SSSD checks are still open.
+- **Phase 1 (core launcher) is done**, in `bin/cwrap`: one stdlib-only Python file of about 1.2k lines.
+  - Commands: `shell [-c]`, `run`, `claude`, `wrkbind`/`wrkunbind`, `init [--identity]`, `doctor`, `config show|path`.
+  - Global options: `--profile`, `--gpu`/`--no-gpu`, `--net host|none`, `--ro`/`--rw`/`-v`, `--no-cwd`, `--cwd-ro`, `--env`, `--config`, `--force`, `--dry-run`.
+  - Mounts are emitted parent-before-child: `order_ops` sorts by depth after resolving `[links]`, and `hidden_ops` is the invariant the tests check.
+  - Identity files (`passwd`, `group`, and `nsswitch.conf` without sss/winbind/ldap; `hosts` only if `[sandbox] hostname` is set) live in `<root>/.cwrap/etc`. They are regenerated when the inputs change or after 7 days.
+  - `/tmp` is persistent. On start, stale entries are removed only when no other sandbox of the profile holds `active.lock`, a shared flock inherited by bwrap.
+  - In-sandbox scripts are in `lib/sandbox/`: `entry.sh`, `profile.sh`, `init-home.sh`, `bashrc-cwrap.sh`.
+  - Config examples: `config/{cwrap,group,agentfs}.ini.example`. The `[mounts]` format is `DST = [SRC] ro|rw|off`.
+- **Tested on this host**:
+  - in a throwaway root: DNS, identity, `/rota` link, cwd rules, `wrkbind` (read-only enforced, cwd mapped, `~/.ssh` refused), `doctor` and `--gpu` (Quadro P2000 visible);
+  - with the agentfs layout (`config/agentfs.ini.example` plus `--env CWRAP_SKIP_INIT=1`, so `~/agentfs/home` was not modified): existing `~/.claude`, VS Code extensions and Claude Code 2.1.316 are visible, and the read-only mounts are read-only.
+  - Unit tests: `python3 -m unittest discover -s tests` (30 tests, all pass).
+- **Not done yet**: an interactive shell session tried by the user; `init-home.sh` run against the real `~/agentfs/home` (it appends a `~/.bashrc.d` hook to `.bashrc` and writes `~/.cwrap/`).
+- Command name is `cwrap` (provisional). Project dir: `~/agentfs/home/wrk/claude-wrap`, a git repo with `apps/` ignored. Nothing is committed yet.
+
+## Sources examined
+- **`~/agentfs/home/wrk/claude-cont`**: the old podman-based `csbx` (Python, `bin/csbx`, about 2.9k lines). The code to reuse is listed in the PLAN section "Code reused from claude-cont". The most valuable parts:
+  - the keyring logic: `sandbox_keyring_password`, `image/rootfs/usr/local/lib/csbx/keyring-unlock.sh`;
+  - the xpra flags in `xpra-helper.sh`;
+  - `Config` layering;
+  - the mount safety checks;
+  - `cmd_browser`;
+  - the VS Code argument translation;
+  - `init-home.sh`.
+
+  Its `docs/HANDOVER.md` and `docs/SECURITY.md` hold lessons learned: the MIT-SHM BadAccess crash, the Chromium `--no-sandbox` probe, and the keyring prompt problems.
+- **`~/bin/agrun`**: the user's 29-line bwrap wrapper.
+  - Sandbox root is `~/agentfs/root` (persistent), with home `~/agentfs/home`.
+  - It binds rota, scicomp, matlab-R2022b and texmf.
+  - Related tools: `~/bin/agfs-binddoc`, `agfs-bindrota` (bindfs into agentfs), and `agrun2` (MATLAB R2024b with slirp4netns, in `agentfs/home/wrk/matlab-startup`).
+- **github.com/techtoboggan/claude-desktop-hardened-linux**: two ideas are reused.
+  - Claude Desktop from the official apt `.deb`: read version and SHA256 from the `Packages` index at `downloads.claude.ai/claude-desktop/apt/stable/...`, then `dpkg-deb -x`.
+  - Bind the directory that `/etc/resolv.conf` points into.
+
+  Its isolation is weak, so it is not a model for that part.
+
+## User decisions so far
+- bwrap on the host's `/usr` and `/etc`, with no OS image.
+- Separate home, `/tmp` and `/run`. xpra for GUI. A private D-Bus. A gnome-keyring unlocked automatically, with its password held in the host keyring.
+- Install from the network share (`/m/phys/rota/programs/...`, CIFS, no symlinks) or from a local copy on a laptop. Apps run straight from the install dir.
+- **Network:** `host` by default (isolated won't work for main use), plus `none`. slirp4netns comes later, not in round one.
+- **Browser:** the host's Firefox (on local disk) runs inside the sandbox first. The bundled Firefox tarball is the fallback. This machine is the odd one out: its Firefox is a flatpak.
+- **xpra:** distro 3.1 is too old. Use xpra.org builds, from the host package or extracted `.deb`s in the install dir.
+- **`/tmp`:** persistent on disk is the user's deliberate choice and is kept, with only stale locks and sockets cleaned. `/run/user` becomes a tmpfs.
+- **`/etc` on AD/SSSD hosts:** don't pass the sssd socket. Generate `passwd`, `group` and `nsswitch.conf` (files only), containing system accounts, the user and the user's groups. The extra user/group lists were dropped, for the reason below.
+- **Config features:**
+  - `[links]` for top-level symlinks such as `/rota`;
+  - a `--gpu` run mode;
+  - `cwrap wrkbind HOSTDIR [NAME] [--ro]` and `cwrap wrkunbind NAME`, which bindfs into `$XDG_RUNTIME_DIR/cwrap/wrkbind`, shown in the sandbox as `/wrk`;
+  - `~/agentfs` reused via config (`config/agentfs.ini.example` in the PLAN).
+
+## Spike results (this host: Ubuntu 22.04, kernel 6.8, bwrap 0.12 not setuid, local accounts)
+1. **Joining a running instance**
+   - Plain `nsenter -t PID -U -m -p -i -u` fails with EPERM on `ns/ipc`. Unprivileged bwrap creates an outer user namespace, which owns mnt/pid/ipc/uts, plus a nested inner user namespace.
+   - A working join is in `spike/join.py`:
+     - get the outer namespace with `ioctl(NS_GET_PARENT=0xb702)`;
+     - run `nsenter --user=/proc/self/fd/N -t PID -m -p -i -u --preserve-credentials -r -w -- nsenter -t 1 -U --preserve-credentials -- CMD`;
+     - the result has the same uid and CapEff 0.
+   - Start the instance with `bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --info-fd 3 ...`. `child-pid` is in the info JSON.
+   - Python here is 3.10, which has no `os.setns`.
+2. **Live bindfs into a running sandbox**
+   - `/run/user/$UID` is a shared mount.
+   - A host `bindfs --no-allow-other SRC $XDG_RUNTIME_DIR/.../wrkbind/x` appears in a running sandbox's `/wrk/x`, writes go through, and `fusermount -u` removes it.
+3. **Identity**
+   - Generated files bound over `/etc/passwd`, `/etc/group` and `/etc/nsswitch.conf` work: `id`, `whoami` and `getent` are correct for the user.
+   - Inside the user namespace, only the user's own uid and gid are mapped. All other owners show as `nobody`/`nogroup`, but access checks still use the real supplementary groups (`/var/log/syslog` via group `adm` was readable).
+   - Why a user namespace at all: non-setuid bwrap needs one to make mounts. It is the mechanism, not a security choice.
+   - The inner namespace does have a security effect: the payload has no caps over its mounts and cannot unmount the overlays.
+   - The SSSD case is **not yet tested**: this host has no SSSD. Test it on an AD machine.
+4. **Known gap with host network:** the host X server is reachable through the abstract socket `@/tmp/.X11-unix/X0`, and `xhost` shows `SI:localuser:ve`. So the sandbox can reach the real display without a cookie. `doctor` must warn about this.
+
+5. **xpra 7.0 from xpra.org, extracted (no root)**
+   - Packages for jammy: `xpra-common`, `-server`, `-client`, `-client-gtk3`, `-x11` and `-codecs`, version `7.0-r0-1`. They are listed in `https://xpra.org/dists/jammy/main/binary-amd64/Packages` and checked by SHA256.
+   - Extracted with `dpkg-deb -x` into `apps/xpra/jammy/7.0-r0-1/` (26 MB). `apps/xpra/jammy/current` holds the version.
+   - It runs on host python3.10 with these settings:
+     - `PYTHONPATH=$X/usr/lib/python3/dist-packages`;
+     - `XDG_CONFIG_DIRS=/etc/xdg:$X/etc`, which finds `$X/etc/xpra`;
+     - `XPRA_INSTALL_PREFIX=$X/usr`.
+   - `/etc/xpra` cannot be bound: bwrap can't create a mountpoint inside the read-only `/etc`.
+   - Host deps all present except `libturbojpeg` and `libyuv0`. Those only disable the jpeg encoder and libyuv csc, which is harmless; `doctor` can list them as optional.
+   - The xpra.org packages pin `python3 (>= 3.10, << 3.11)`, so one extracted tree is needed per distro codename.
+6. **xpra server inside bwrap, client on the host: works.**
+   - The scripts are `spike/instance.sh`, `spike/server.sh` and `spike/client.sh`.
+   - The server listens on `/run/cwrap/xpra.sock`, which is the host's `$XDG_RUNTIME_DIR/cwrap-spike/xpra.sock`.
+   - The client is `xpra attach socket://...` with border, title, clipboard and `--opengl=no`. The windows "xterm [cwrap]" and "Claude [cwrap]" appeared on the host display.
+   - Xvfb needs `/tmp/.X11-unix` to exist (`--dir` plus `--chmod 1777`). Pass `-nolisten local` in `--xvfb=`; otherwise, with host network, its abstract socket would show up in the host network namespace and collide between profiles. Checked: only path sockets remain.
+   - **Do not use `--die-with-parent` for the instance.** It kills the instance when the launching shell exits. Use a supervisor/holder design instead.
+   - The xpra mmap fails: the client creates the file in the host `/run/user/$UID/xpra`, which the server can't see. **Fix in phase 2:** mount the host run dir at the *same path* inside the sandbox (`$XDG_RUNTIME_DIR/cwrap/<profile>`, in addition to `/run/cwrap`) and start the client with `--mmap=<that dir>/xpra.mmap`.
+   - No MIT-SHM `BadAccess`: Xvfb and the apps share the IPC namespace.
+7. **Claude Desktop 6.28899.6 from the official `.deb`, extracted: works.**
+   - Source: `https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages`, SHA256 checked. It is 192 MB as a `.deb` and 655 MB extracted, in `apps/claude-desktop/6.28899.6/`.
+   - Started as `dbus-run-session -- .../usr/lib/claude-desktop/claude-desktop` inside the instance with `DISPLAY=:100`. All of its library dependencies are on the host.
+   - **The Chromium sandbox works without `--no-sandbox`.** `unshare -Ur true` works inside the sandbox on 22.04, and the renderers run in their own nested user namespace with `Seccomp: 2`. Keep the probe for 24.04, where AppArmor may block it.
+   - Harmless log noise:
+     - no system bus (`/run/dbus/system_bus_socket`);
+     - the xdg-document-portal fuse mount fails, because there is no `/dev/fuse`;
+     - no PipeWire and no RealtimeKit.
+   - Without the planned private bus, the dbus autolaunch started gnome-keyring and ibus. Phase 2 must start its own dbus-daemon first and export `DBUS_SESSION_BUS_ADDRESS` to everything.
+   - Not tested yet: sign-in and the `claude://` callback, and the keyring unlock.
+
+8. **DNS bug found by the user, then fixed.**
+   - `--ro-bind <resolv dir>` was placed *before* `--tmpfs /run`, so the tmpfs hid `/run/systemd/resolve`. `/etc/resolv.conf` then dangled and Desktop showed "Couldn't connect to Claude".
+   - Fixed in `spike/instance.sh`. Afterwards `getent hosts claude.ai` and the HTTPS connection work inside.
+   - **Rule for the argv builder:** emit binds in path order, parents before children (sort by depth). Any tmpfs or dir must come before binds below it.
+   - Unit test: no bind target lies under a tmpfs or bind that comes later in argv.
+   - E2E and `doctor`: `getent hosts claude.ai` inside the sandbox, run first, before any app test.
+9. **Stopping an instance:** bwrap's PID 1 inside the sandbox ignores SIGTERM. SIGKILL on the `child-pid` tears down the whole PID namespace (`spike/stop.sh`). Never use `pkill -f` with a pattern that also appears in your own command line.
+
+10. **The ~25 s blank window at Desktop start is D-Bus, not DNS.**
+    - Lookups inside take 6–9 ms. The log showed `StartServiceByName for org.freedesktop.secrets: Timeout was reached`: Desktop asked for the Secret Service, D-Bus *activation* of gnome-keyring hung, and the default 25 s timeout applied.
+    - Fix, verified: `spike/desktop.sh` runs `dbus-run-session`, then `spike/keyring-unlock.sh` (ported from claude-cont, password file `/run/cwrap/keyring-password`, 0600), then Desktop. The window appears 1.5 s after launch, and the `login` collection reports `Locked: false`. The user confirmed the sign-in screen now appears quickly.
+    - **Phase 2 rules that follow:**
+      - `instance-init.sh` starts exactly one `dbus-daemon --session --address=unix:path=/run/user/$UID/bus` **before** xpra and the keyring, and exports `DBUS_SESSION_BUS_ADDRESS` to everything. Without that, xpra's children autolaunch extra buses and keyrings: three stray buses were seen.
+      - Never let a bus listen on an abstract socket. The `dbus-launch`/`dbus-run-session` defaults used `unix:abstract=/tmp/dbus-…`, which is visible in the host network namespace when the network is shared.
+      - `doctor` and the E2E test check that nothing on the private bus is left in an "Activating" state for long, and time Desktop's startup.
+    - Minor: `--hostname cwrap` doesn't resolve (it is not in the host's `/etc/hosts`). Either keep the host hostname or add an `/etc/hosts` overlay. Decide in phase 1.
+
+## Spike state left on disk
+- `apps/` (git-ignored): `.dl/` downloads, `xpra/jammy/…` and `claude-desktop/6.28899.6`.
+- Spike home is `~/.cache/cwrap-spike`. Host run dir is `$XDG_RUNTIME_DIR/cwrap-spike`; it holds `info.json` (instance PID) and the logs.
+- To stop the spike, run `spike/stop.sh`.
+- The old podman csbx GUI container is also running on this host, with its own xpra `:100` in its own netns. It does not conflict.
+
+## Next steps
+1. Remaining phase 0 checks on other machines: one Ubuntu 24.04 machine (AppArmor userns restriction, Chromium sandbox probe, noble xpra `.deb`s) and one AD/SSSD machine (identity files).
+2. Phase 2 (instance and GUI) as in the PLAN, using the spike results above.
+
+Host tools present: bwrap 0.12, Xvfb, gnome-keyring-daemon, dbus-daemon, xdg-dbus-proxy, slirp4netns, secret-tool, nsenter (util-linux 2.37), xauth, bindfs, fusermount. Missing: xpra, pasta, and a host Firefox (it is a flatpak here).

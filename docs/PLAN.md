@@ -1,0 +1,246 @@
+# claude-wrap: lightweight bwrap sandbox for Claude Desktop / Claude Code / VS Code
+
+## Context
+
+`claude-cont` (csbx) works, but it is too heavy. Each user loads a podman image of about 4 GB, a start takes about 6.5 s, and roughly a third of its commits fight podman's own problems (storage on NFS, fuse-overlayfs, subuids, single-id mode). `~/bin/agrun` is light but leaky. It shares the network, PID, IPC namespaces and the whole environment. It has no `--new-session` and no `--die-with-parent`. It exposes the host X socket and leaves stale sockets in its on-disk `/run/user`. `claude-desktop-hardened-linux` contributes two useful ideas:
+- take Claude Desktop from the official apt `.deb` (version plus SHA256 come from the apt `Packages` index, then `dpkg-deb -x`);
+- bind the directory that the `resolv.conf` symlink points into.
+
+Its isolation is weak (whole `$HOME`, the host session bus, the host X socket), so it is not a model for that part.
+
+**Goal:** a new tool in `~/agentfs/home/wrk/claude-wrap`.
+- It runs on bwrap with the host `/usr` and `/etc` read-only. There is no OS image.
+- It gives separate home, `/tmp` and `/run`, a private D-Bus and an auto-unlocked gnome-keyring.
+- GUI apps run on a private xpra display.
+- Claude Desktop, VS Code, Firefox (fallback) and xpra (fallback) run straight from the install dir: the network share, or a local copy on a laptop.
+- It has a simple installer, group and user config files, and one command.
+- `~/agentfs` is used as a sandbox root through config only.
+
+The repo is `claude-wrap`. The command is **`cwrap`**, a provisional name that can be renamed with one constant plus the install link.
+
+## Decisions (from your answers)
+
+- **Network:** default `host`. `none` (`--unshare-net`) is included now because it is trivial. `isolated` (slirp4netns/pasta) comes later.
+  - Known gap in `host` mode: the host X server listens on the abstract socket `@/tmp/.X11-unix/X0` and allows `SI:localuser:ve`. A sandboxed process can therefore reach the real display without a cookie.
+  - Bwrap cannot close this on kernel 6.8. `doctor` warns about it and the docs state it. `none`/`isolated` close it.
+- **Browser:** order is `host` then `bundled`.
+  - Host `/usr/bin/firefox` runs *inside* the sandbox, with its own profile in the sandbox home.
+  - A snap or flatpak wrapper is detected and skipped, because those can't run in bwrap. Ubuntu's default Firefox is a snap.
+  - The fallback is Mozilla's official tarball in `apps/firefox`.
+- **xpra:** the distro package is 3.1 on jammy. That is very old, with weaker seamless mode and clipboard. Require xpra ≥ 5, configurable as `gui.xpra_min`.
+  - Order: host xpra if new enough, otherwise xpra.org's own `.deb`s for the host codename extracted into `apps/xpra/<codename>/<ver>/`.
+  - These are built against exactly that distro's Python, so extraction gives the same result as compiling and is reproducible. Compiling from source is kept as a documented fallback for distros xpra.org doesn't package.
+  - The host still needs xpra's Python dependencies (python3-gi, GTK3 typelibs, cairo, PIL). `doctor` checks them.
+
+## Architecture
+
+### Repo layout (`~/agentfs/home/wrk/claude-wrap`)
+```
+bin/cwrap                  Python 3 stdlib launcher (single file, csbx style)
+lib/sandbox/               scripts run inside the sandbox (bound ro at /run/cwrap/lib)
+  instance-init.sh         starts dbus-daemon, keyring, xpra server; waits
+  keyring-unlock.sh        from claude-cont, unchanged logic
+  desktop-launch.sh  code-launch.sh  browser-launch.sh   (--no-sandbox probe from claude-cont)
+  init-home.sh  profile.sh  bashrc-cwrap.sh  bin/xdg-open (shim -> browser / claude:// -> Desktop)
+config/group.ini.example  config/cwrap.ini.example  config/agentfs.ini.example
+install.sh
+apps/   (git-ignored, filled by `cwrap admin fetch`)
+  claude-desktop/<ver>/ + current     vscode/<ver>/ + current
+  firefox/<ver>/ + current            xpra/<codename>/<ver>/ + current
+docs/README.md (users)  docs/ADMIN.md  docs/SECURITY.md
+tests/test_cwrap.py (fake host, argv snapshot tests)  tests/verify-host.sh (e2e)
+```
+- `current` is a text file, not a symlink, because the CIFS share has no symlinks.
+- Fetching extracts to `<ver>.partial`, then renames.
+- A running instance keeps the version it started with. `admin prune` keeps the last 3.
+
+### Sandbox filesystem (bwrap argv builder)
+- **Root:** a bwrap tmpfs. Read-only binds of `/usr` and `/etc`, the `/bin /lib* /sbin` symlinks, and the directory `/etc/resolv.conf` points into.
+- **`[links]` config section:** extra top-level symlinks and directories, e.g. `/rota = /m/phys/rota` (becomes `--symlink`). These replace agrun's persistent `root/` tree.
+- **Identity over `/etc` (AD/SSSD hosts).** The SSSD socket is not passed in. Instead, generated files are bound read-only over the host ones:
+  - `/etc/passwd` and `/etc/group` contain:
+    - local system accounts from the host's `/etc/passwd` and `/etc/group`;
+    - the user (`getent passwd $USER`) and all of the user's groups (`id -G` → `getent group`).
+  - There are no extra user or group lists. The unprivileged user namespace maps only the user's own ids, so other names could never be displayed (see "Spike findings").
+  - `/etc/nsswitch.conf` is reduced to `files` (plus `dns` for hosts), so libc never waits on an absent sss socket.
+  - The files are generated per user by `install.sh`/`cwrap init` into `<state>/etc/`. They are regenerated by `cwrap init --identity` and automatically at start when older than 7 days or when `id -G` changed. `doctor` reports missing entries.
+- **Mount order:** the argv builder emits mounts sorted parent-before-child. A bind placed before `--tmpfs /run` is hidden; this bug broke DNS in the spike.
+- `--proc`, `--dev`, read-only `/sys`.
+- **GPU run mode** (`cwrap --gpu …`, or `gpu = on|auto|off` in a profile; default off):
+  - `--dev-bind` `/dev/dri`, `/dev/nvidia*`, `/dev/nvidia-caps` and `/dev/nvidia-uvm*`;
+  - the driver libs and CUDA under `/usr` and `/usr/local` are already visible through the `/usr` bind, so the csbx ldconfig-injection code is not needed (`parse_ldconfig` is kept only for `doctor`);
+  - `[gpu] mounts =` adds toolkits from elsewhere (e.g. `/opt/cuda`, or a share path);
+  - `doctor --gpu` runs `nvidia-smi` and a CUDA device query inside;
+  - in an instance, `gpu` is fixed when the instance starts, and `status` shows it. A GPU CLI run with no GPU instance running starts as a standalone sandbox.
+- **`$HOME`** = `<root>/<home>`, mounted at the same path as the real home (as both csbx and agrun do).
+- **`/tmp`** = `<root>/<tmp>/<profile>`, on disk and persistent, as in agrun. The only change at instance start is that stale Electron, VS Code and X lock files and sockets (`Singleton*`, `vscode-*.sock`, `.X*-lock`, `.X11-unix/*`) are removed. `tmp = tmpfs` and `tmp_clean = never|stale|all` are options.
+- **`/run`** = tmpfs (see "On persistent /tmp and /run" below), with these inside:
+  - `/run/user/$UID` (XDG_RUNTIME_DIR, tmpfs);
+  - `/run/cwrap`, bound from host `$XDG_RUNTIME_DIR/cwrap/<profile>/`. It holds the xpra socket, keyring password file and instance metadata;
+  - `/run/cwrap/lib` and `/run/cwrap/apps`, read-only from the install dir;
+  - `/run/systemd/resolve`, read-only.
+- **`/var`:** tmpfs, or a persistent `<root>/var` (config).
+- **`--clearenv`**, then an explicit environment (reuse csbx `session_env`: TZ, LANG, TERM, git identity, `[env]`). Plus `--die-with-parent` where it applies.
+- **TIOCSTI:** `--new-session` is used for GUI and non-tty runs. For interactive CLI runs, `doctor` checks `dev.tty.legacy_tiocsti`, and the docs describe the remaining risk. A seccomp filter is a later item.
+- **Mounts:** `[mounts]` accepts `DST = [SRC] ro|rw [live]`. The mount safety checks are reused from csbx: `FORBIDDEN_TARGETS`, `SENSITIVE_HOME_PATHS`, the cwd rules, `CWRAP_START_DIR`.
+
+### On persistent /tmp and /run (agrun's design)
+- **A persistent `/tmp` is a reasonable choice and is kept.** Large scratch data stays off RAM, and Claude Code's temp files survive a restart. Its only real problem is stale lock and socket files: Electron's `SingletonLock`/`SingletonSocket` and VS Code's IPC sockets make a fresh start think an instance is running, or connect to a dead socket. The targeted `stale` cleanup above handles that.
+- **`/run/user/$UID` is different.** By definition it holds sockets and PID files of *live* processes (D-Bus bus, keyring control, VS Code IPC, ssh-askpass). That is exactly the leftover clutter in `agentfs/root/run/user/1346792`. Persisting it brings no benefit and causes stale-socket bugs, so it is a tmpfs. Nothing in it is user data.
+
+### /wrk: user-controlled live binds (hides bindfs)
+- The host directory `$XDG_RUNTIME_DIR/cwrap/wrkbind/` is bound as **`/wrk`** in every sandbox of the user.
+- **`cwrap wrkbind HOSTDIR [NAME] [--ro]`** runs `bindfs --no-allow-other [-r] HOSTDIR $XDG_RUNTIME_DIR/cwrap/wrkbind/NAME`. NAME defaults to the basename. The command refuses `SENSITIVE_HOME_PATHS`, `$HOME` and `/`, reusing `check_mount`.
+- **`cwrap wrkunbind NAME`** runs `fusermount -u`. **`cwrap wrkbind`** with no args lists the current binds.
+- New binds appear in already running sandboxes. bwrap makes the sandbox rslave, and systemd mounts `$XDG_RUNTIME_DIR` as shared, so the host mount propagates. The phase 0 spike verifies this.
+- Optional `[wrkbind] NAME = HOSTDIR ro|rw` in the config are mounted automatically when an instance starts. `$XDG_RUNTIME_DIR` vanishes at logout, so they need re-mounting at the next start anyway.
+- When the cwd lies under a wrkbind source, `cwd_mount` translates it to `/wrk/NAME/...`. This replaces `agfs-binddoc`/`agfs-bindrota`.
+
+### Runtime model
+- **Instance per profile.** `cwrap desktop|code|browser` makes sure an instance is running.
+  - The instance is a detached (`setsid`) `bwrap --unshare-pid --unshare-ipc --unshare-uts --info-fd` whose PID is recorded in `/run/cwrap/instance.json`.
+  - `instance-init.sh` starts a private `dbus-daemon --session` on `/run/user/$UID/bus`, then `keyring-unlock.sh`, then `xpra start :100 --bind=/run/cwrap/xpra.sock`. The server flags come from claude-cont's `xpra-helper.sh`.
+  - Xvfb and the apps share the IPC namespace, so the MIT-SHM `BadAccess` crash is solved structurally.
+- **Host GUI client.** A supervised `xpra attach socket://$XDG_RUNTIME_DIR/cwrap/<profile>/xpra.sock` with the border, title, clipboard direction, `--opengl=no` and re-attach loop from csbx.
+  - It is the only process that touches the host X server.
+  - No `xauth_wildcard` trick is needed for the socket.
+- **Joining.** Later commands enter the instance with `nsenter -t PID -U -m -p -i -u --preserve-credentials -r -w` plus the sandbox environment (`profile.sh`). This replaces `podman exec`. It is how `browser` reaches Desktop, how `code` joins, and how `claude://` callbacks reach the running app.
+- **CLI.** `cwrap claude|shell|run` joins the profile's instance if one is running, so `/tmp`, D-Bus and `DISPLAY` are shared. Otherwise it runs a standalone ephemeral bwrap with the same mounts and no GUI, which is the agrun replacement.
+- **D-Bus.** Private bus only. The host session and system buses are never bound. xpra forwards notifications.
+  - Optional later: `xdg-dbus-proxy` for host notifications or portals.
+- **Keyring.** Port claude-cont unchanged in logic: `sandbox_keyring_password` (password in the host keyring through `secret-tool`, with a 0600 file fallback), the password file in `/run/cwrap`, `keyring-unlock.sh`, `cmd_keyring password|reset`, the prompter kept as a failure signal, and `--password-store=gnome-libsecret`.
+- **claude:// and xdg-open.**
+  - `init-home.sh` registers `x-scheme-handler/claude` to a sandbox `.desktop` that runs `desktop-launch.sh`, which forwards the URL to the running Desktop.
+  - The `xdg-open` shim on PATH sends http(s) URLs to the chosen browser inside the same instance.
+
+### Apps from the install dir (`cwrap admin fetch [app|all]`, usable by an admin on the share or by a laptop user)
+- **claude-desktop:** read `downloads.claude.ai/claude-desktop/apt/.../Packages`, verify SHA256, then `dpkg-deb -x`, or `ar` plus `tar` as a fallback.
+- **vscode:** the `update.code.visualstudio.com` API (version plus sha256), then extract the tarball.
+  - Updates are disabled (`update.mode: none` in the sandbox settings, plus `--disable-updates`).
+  - The extensions dir stays in the sandbox home.
+- **firefox:** Mozilla tarball checked against SHA256SUMS. A `distribution/policies.json` with `DisableAppUpdate` is written at fetch time.
+- **xpra:** the xpra.org `Packages` index for each codename (jammy, noble). Extract xpra plus its split packages. A wrapper sets `PATH`, `PYTHONPATH` and `LD_LIBRARY_PATH`.
+- **Claude Code CLI:** per-user native self-updating install in the sandbox home (as now in agentfs and csbx `init-home.sh`). A shared pinned copy is a later option.
+- **Electron sandbox:** use the `unshare -Ur true` probe, else `--no-sandbox`. A setuid `chrome-sandbox` isn't possible on the share.
+
+### Config and agentfs mapping
+- Reuse csbx `Config` layering: built-in defaults, then `<install>/group.ini`, then `~/.config/cwrap/cwrap.ini`, then `profiles/NAME.ini`, then CLI flags. Also reuse `KNOWN_KEYS` warnings and `config show` with the origin of each value.
+- The default state root is `~/cwrap`, or `/l/$USER/cwrap` when the home is on NFS (`resolve_sandbox_root`).
+- Your profile (`config/agentfs.ini.example`) needs no directory shuffling:
+```ini
+[sandbox]
+root = ~/agentfs
+home = home            ; ~/agentfs/home -> $HOME (Claude Code, .claude, .config/Code, .vscode reused)
+tmp  = tmp             ; new ~/agentfs/tmp; agrun's root/tmp left untouched
+[links]
+/rota                 = /m/phys/rota
+[mounts]
+/m/phys/rota          = ~/agentfs/rota rw
+/m/phys/rota/programs = ro
+/m/phys/rota/software = ro
+/m/scicomp            = ro
+/opt/matlab-R2022b    = ro
+/opt/OpenCode         = ~/agentfs/root/opt/OpenCode ro
+/var/lib/texmf        = ro
+~/texmf               = ro
+~/.fonts              = ro
+```
+- Migration notes:
+  - `agentfs/home/.vscode/argv.json` sets `password-store: basic`. cwrap passes `--password-store` explicitly (configurable as `code.password_store`). Switching means VS Code asks for its logins once more.
+  - agrun keeps working in parallel, but don't run the same Electron app from both at once.
+
+### Commands
+`desktop`, `code [PATH…]`, `browser [URL|--clipboard]`, `claude [ARGS]`, `shell`, `run CMD…`, `stop [PROFILE|--all]`, `status`, `doctor [--gpu]`, `init [--identity]`, `keyring password|reset`, `wrkbind [HOSTDIR [NAME] [--ro]]`, `wrkunbind NAME`, `config show`, `admin fetch|prune`, `self-update`, plus global `--profile NAME` and `--gpu`.
+
+### Install and distribution
+- **`install.sh`** (from the share or a local copy):
+  - checks host deps: a bwrap userns smoke test, the AppArmor userns restriction on 24.04, Xvfb, dbus-daemon, gnome-keyring, secret-tool, xauth, python3, and xpra or its dependencies;
+  - prints or installs missing packages through pkcon/aptdcon (reusing csbx logic);
+  - links `cwrap` into `~/.local/bin` or `~/bin` (reusing csbx logic);
+  - copies the user config template;
+  - writes host `.desktop` entries for Claude, VS Code and the sandbox browser that point at the install dir;
+  - runs `cwrap init`.
+- **`install.sh --local [DEST]`** (laptop): rsyncs the install tree from the share, with only the `current` app versions, to `~/.local/opt/claude-wrap`. Without the share it does a git clone plus `cwrap admin fetch all`.
+  - `cwrap self-update` re-syncs from the share when it is reachable, otherwise does a git pull and fetch.
+
+## Code reused from `claude-cont` (copy, then strip podman)
+- **From `bin/csbx`:**
+  - `Config`, `load_config`, `apply_cli_overrides`, `KNOWN_KEYS`, `split_argv`;
+  - `LinuxHost` (mountinfo, `is_network_fs`, `x_display`, timezone, git identity, `apparmor_userns_restricted`);
+  - `resolve_sandbox_root`;
+  - `parse_volume_spec`, `parse_config_mount`, `check_mount`, `cwd_mount`, `is_system_dir`, and the constants;
+  - `sandbox_keyring_password`, `move_sandbox_keyring_aside`, `cmd_keyring`;
+  - `cmd_browser`, `read_host_clipboard`, `browser_url`;
+  - `translate_code_args`, `code_path_args`, `split_goto`;
+  - `gpu_args` (manual path only), `session_env`, and the `cmd_doctor` structure.
+- **From `image/rootfs/usr/local/lib/csbx/`:** `xpra-helper.sh` (split into server and client), `keyring-unlock.sh`, `desktop-launch.sh`, `code-launch.sh`, `init-home.sh`, `profile.sh`, `bashrc-csbx.sh`.
+- **From the rest of the repo:** the symlink and PATH section of `install.sh`, and the fake-host test pattern of `tests/test_launcher.py`.
+- **Dropped:** everything podman, image, storage and subid related (§7 of the exploration).
+
+## Spike findings (2026-11-26, this 22.04 host, bwrap 0.12 non-setuid)
+- **Joining an instance works, but not with plain `nsenter -t PID -U…`.** That fails with EPERM on `ns/ipc`.
+  - Cause: unprivileged bwrap creates an outer user namespace that owns the mnt/pid/ipc/uts namespaces, plus a nested inner user namespace for the payload.
+  - Fix: get the outer namespace with the `NS_GET_PARENT` ioctl (0xb702) on `/proc/PID/ns/user`. Then run `nsenter --user=/proc/self/fd/N -t PID -m -p -i -u --preserve-credentials -r -w -- nsenter -t 1 -U --preserve-credentials -- CMD`.
+  - Result: the same uid, CapEff 0, and the sandbox's PID 1 is visible.
+  - Python 3.10 has no `os.setns`, so the launcher uses `fcntl.ioctl` plus nsenter.
+- **bindfs into a running sandbox works.** `/run/user/$UID` is a shared mount. A bindfs mount and unmount under `$XDG_RUNTIME_DIR/…/wrkbind/x` on the host appear in, and disappear from, a running sandbox's `/wrk/x`, and writes go through.
+- **Identity files work, with an inherent limit.**
+  - Unprivileged bwrap maps only the user's own uid and gid. Every other user and group shows as `nobody`/`nogroup` in `ls -l` and `id`.
+  - Access checks still use the real credentials: a file readable through group `adm` is still readable.
+  - So the generated `passwd`/`group` matter for the user's own entry (name, home, shell; no "I have no name!", git and ssh are happy) and for avoiding sss timeouts. The `[identity] users/groups` lists would only become visible with a multi-id mapping, which needs subuids that AD hosts lack.
+  - Decision (user, 2026-11-26): generate only system accounts, the user and the user's groups. The `[identity]` lists are dropped.
+  - Why a user namespace exists at all: Ubuntu's bwrap is not setuid, so an unprivileged user needs a user namespace to create mount namespaces and bind mounts. This is the mechanism, not a security option.
+  - The nested inner namespace does have a security effect: the payload holds no capabilities over its mounts, so it cannot unmount the `/etc` overlays or remount `/usr` read-write.
+  - This host uses local accounts (no SSSD), so the SSSD case still needs a check on an AD machine.
+
+- **Phase 0 GUI results (later the same day):**
+  - extracted xpra 7.0 works from the install dir;
+  - server in bwrap plus client on the host works;
+  - Claude Desktop from the extracted `.deb` runs, with the Chromium sandbox active (no `--no-sandbox`);
+  - no MIT-SHM issue.
+
+  Design changes:
+  - the instance must not use `--die-with-parent`;
+  - Xvfb needs `-nolisten local` and `/tmp/.X11-unix`;
+  - xpra config comes through `XDG_CONFIG_DIRS` and `XPRA_INSTALL_PREFIX`, not an `/etc/xpra` bind;
+  - the host run dir is also mounted at its host path, for xpra mmap.
+
+  Details are in `docs/HANDOVER.md`.
+
+## Phases
+0. **Spike** (de-risk first):
+   - confirm bwrap with `--info-fd` and that an unprivileged `nsenter` can join the instance on this 22.04 host;
+   - run an xpra server inside bwrap with a host client over a unix socket;
+   - start Claude Desktop from an extracted `.deb`;
+   - check that a host bindfs mount under `$XDG_RUNTIME_DIR/cwrap/wrkbind` propagates into a running sandbox;
+   - check that generated passwd/group/nsswitch files work on an SSSD host (`id`, `ls -l` on a group share, git);
+   - test the Chromium sandbox probe;
+   - repeat on one 24.04 machine (AppArmor).
+1. **Core:** repo skeleton, config, bwrap argv builder, mounts, `[links]`, identity file generation, env, `--gpu`, `wrkbind`/`wrkunbind`, and standalone `shell`/`run`/`claude`. Your agentfs profile replaces agrun.
+2. **Instance and GUI:** `instance-init.sh`, D-Bus, keyring, the xpra server and client, then `desktop`, `code`, `browser`, `stop`, `status`, and the claude:// and xdg-open plumbing.
+3. **Apps and install:** `admin fetch/prune`, `install.sh` (share and `--local`), desktop entries, `doctor`, `self-update`.
+4. **Docs and tests:** README, ADMIN and SECURITY docs (including the host-network X gap), unit tests and `verify-host.sh`.
+5. **Later:** `isolated` network (slirp4netns, then pasta), an `xdg-dbus-proxy` notification option, a TIOCSTI seccomp filter, and a shared Claude Code copy.
+
+## Verification
+- **Unit tests:** `python3 -m unittest tests/test_cwrap.py`, including an argv-order check (no mount is hidden by a later tmpfs or bind on a parent path), with snapshot tests of the bwrap and nsenter argv for each command and profile, config layering, and mount safety.
+- **E2E `tests/verify-host.sh`, on this machine:**
+  - first: `getent hosts claude.ai` and an HTTPS request work inside (DNS via the resolv.conf target dir, bound *after* `--tmpfs /run`);
+  - inside: the host `~/.ssh` and other secrets are absent;
+  - `/tmp` is empty on a fresh instance and `/run` is a tmpfs;
+  - `busctl --user list` shows only sandbox names;
+  - `secret-tool store/lookup` works with no prompt;
+  - `env` shows no leaked host variables;
+  - `id`, `whoami` and `getent passwd $USER` resolve from the generated files, and `/etc/nsswitch.conf` has no `sss`;
+  - `cwrap wrkbind ~/Documents/x` shows up as `/wrk/x` in an already running shell, and `wrkunbind` removes it;
+  - `/rota` resolves through `[links]`;
+  - `cwrap --gpu run nvidia-smi` works on a GPU machine;
+  - `xpra info` on the socket works, and a test xterm appears with the magenta border;
+  - `cwrap desktop` starts Desktop;
+  - `cwrap browser https://claude.ai` opens Firefox in the same instance;
+  - `xdg-open claude://…` reaches Desktop;
+  - `cwrap code .` opens the cwd;
+  - `cwrap claude --version`;
+  - the agentfs profile sees the existing `~/.claude` and VS Code extensions.
+- **Manual:** a full Claude sign-in through the sandbox browser.
+- **Other machines:** one 24.04 desktop (AppArmor, host Firefox deb or snap fallback), one machine running from the share, and one laptop using `install.sh --local` while offline from the share.
