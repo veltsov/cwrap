@@ -206,16 +206,14 @@ tmp  = ~/agentfs/tmp   ; new; agrun's root/tmp left untouched
 ### Commands
 `desktop`, `code [PATH…]`, `browser [URL|--clipboard]`, `claude [ARGS]`, `shell`, `run CMD…`, `stop [PROFILE|--all]`, `status`, `doctor [--gpu]`, `init [--identity]`, `keyring password|reset`, `wrkbind [HOSTDIR [NAME] [--ro]]`, `wrkunbind NAME`, `config show`, `admin fetch|prune`, `self-update`, plus global `--profile NAME` and `--gpu`.
 
-### Install and distribution
-- **`install.sh`** (from the share or a local copy):
-  - checks host deps: a bwrap userns smoke test, the AppArmor userns restriction on 24.04, Xvfb, dbus-daemon, gnome-keyring, secret-tool, xauth, python3, and xpra or its dependencies;
-  - prints or installs missing packages through pkcon/aptdcon (reusing csbx logic);
-  - links `cwrap` into `~/.local/bin` or `~/bin` (reusing csbx logic);
-  - copies the user config template;
-  - writes host `.desktop` entries for Claude, VS Code and the sandbox browser that point at the install dir;
-  - runs `cwrap init`.
-- **`install.sh --local [DEST]`** (laptop): rsyncs the install tree from the share, with only the `current` app versions, to `~/.local/opt/claude-wrap`. Without the share it does a git clone plus `cwrap admin fetch all`.
-  - `cwrap self-update` re-syncs from the share when it is reachable, otherwise does a git pull and fetch.
+### Install and distribution (implemented 2026-11-27, phase 3)
+- **Apps: `cwrap admin fetch [APP...|all] [--check]`** (claude-desktop, vscode, firefox, xpra) downloads into `<install>/apps/APP/VERSION.partial` with the SHA-256 checked, extracts (`dpkg-deb -x` or `tar`), renames, then switches `apps/APP/current`. Sources: the Claude Desktop apt index, VS Code's update API, Firefox **ESR** (decided 2026-11-27) from product-details plus `SHA256SUMS`, with `distribution/policies.json` (no updates, no telemetry), and xpra.org's apt index per codename (the newest version that has all six packages). `[admin] xpra_codenames` (group.ini) lists the Ubuntu releases to fetch xpra for. An `.admin.lock` keeps one fetch at a time; umask 022 keeps the share readable.
+- **`cwrap admin prune [--keep N]`** (default 3, `[admin] keep`): keeps the current version and the newest others, plus versions this user's running instances use; removes `.partial` directories older than an hour. `cwrap admin [status]` lists the versions.
+- **`install.sh`** (share or local copy): checks host packages (bubblewrap, xvfb, dbus, xauth, gnome-keyring, libsecret-tools, python3-gi, gir1.2-gtk-3.0, python3-gi-cairo, python3-cairo, python3-pil; recommended rsync, bindfs, xclip) and offers to install them via aptdcon/pkcon; checks that bwrap can make a user namespace (explains the 24.04 AppArmor restriction); links `cwrap` into `~/.local/bin` (or `~/bin`); runs `cwrap init` and `cwrap menu install`.
+- **Laptops (decided 2026-11-27): rsync from a server that has the share mounted.** `install.sh --local [DEST] [--from SERVER:/path/claude-wrap]` copies the code (no `.git`, `apps/`, `spike/`) to `~/.local/opt/claude-wrap`, then only the current app versions (xpra only for the laptop's codename), and runs the copy's `install.sh`. Bootstrap without the share: `rsync SERVER:/path/claude-wrap/install.sh /tmp/ && bash /tmp/install.sh --local --from SERVER:/path/claude-wrap`.
+- **`cwrap self-update [--from SRC]`** (local copies only; a git checkout is refused): rsyncs the code from the source recorded in `<install>/.cwrap-install.json`, re-executes the new cwrap, which copies the source's current app versions (new versions hard-linked against the previous one with `--link-dest`), switches `current` only when every copy is complete, and prunes to 2 versions (sparing running instances).
+- **`cwrap menu [install|remove]`**: `~/.local/share/applications/cwrap-PROFILE-{claude,code,browser}.desktop` for installed apps, icons copied to `~/.local/share/icons/cwrap/`. Their `Exec` sets `CWRAP_GUI_ERRORS=1`, so errors of a menu launch show in a dialog (`lib/host/dialog.py --error`).
+- **`doctor`** also checks Xvfb, dbus-daemon, xauth, the keyring tools, which xpra is used and that its Python modules load, the installed apps and browser, and shows the install (share or local copy with its source).
 
 ## Code reused from `claude-cont` (copy, then strip podman)
 - **From `bin/csbx`:**

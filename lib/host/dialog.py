@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """cwrap: a question on the host desktop (run by the GUI instance's manager, outside the sandbox).
 
-    dialog.py TITLE TEXT BUTTON [BUTTON...]
+    dialog.py [--error] TITLE TEXT BUTTON [BUTTON...]
 
 Prints the label of the chosen button. The first button is the default (Enter) and is also the
 answer when the dialog is closed, so make it the safe choice. Uses the host's python3-gi GTK 3
@@ -12,13 +12,14 @@ import subprocess
 import sys
 
 
-def gtk_dialog(title, text, buttons):
+def gtk_dialog(title, text, buttons, error=False):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk
     if not Gtk.init_check(None)[0]:
         raise SystemExit("dialog.py: cannot open the display")
-    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR if error else Gtk.MessageType.QUESTION,
+                            buttons=Gtk.ButtonsType.NONE,
                             text=title)
     dlg.format_secondary_text(text)
     dlg.set_title(title)
@@ -33,9 +34,12 @@ def gtk_dialog(title, text, buttons):
     return buttons[resp] if 0 <= resp < len(buttons) else buttons[0]
 
 
-def zenity_dialog(title, text, buttons):
+def zenity_dialog(title, text, buttons, error=False):
     # zenity: closing the window gives the same answer as the cancel button, so the first (safe)
     # button is the cancel button, the second the OK button, the rest extra buttons
+    if error:
+        subprocess.run(["zenity", "--error", "--no-wrap", "--title=" + title, "--text=" + text])
+        return buttons[0]
     argv = ["zenity", "--question", "--no-wrap", "--title=" + title, "--text=" + text,
             "--cancel-label=" + buttons[0]]
     if len(buttons) > 1:
@@ -50,18 +54,21 @@ def zenity_dialog(title, text, buttons):
 
 
 def main(argv):
+    error = len(argv) > 1 and argv[1] == "--error"
+    if error:
+        argv = argv[1:]
     if len(argv) < 4:
-        print("usage: dialog.py TITLE TEXT BUTTON [BUTTON...]", file=sys.stderr)
+        print("usage: dialog.py [--error] TITLE TEXT BUTTON [BUTTON...]", file=sys.stderr)
         return 2
     title, text, buttons = argv[1], argv[2], argv[3:]
     try:
-        answer = gtk_dialog(title, text, buttons)
+        answer = gtk_dialog(title, text, buttons, error)
     except (ImportError, ValueError):
         if not any(os.access(os.path.join(d, "zenity"), os.X_OK)
                    for d in os.environ.get("PATH", "/usr/bin").split(":")):
             print("dialog.py: neither python3-gi (GTK 3) nor zenity is available", file=sys.stderr)
             return 1
-        answer = zenity_dialog(title, text, buttons)
+        answer = zenity_dialog(title, text, buttons, error)
     print(answer)
     return 0
 

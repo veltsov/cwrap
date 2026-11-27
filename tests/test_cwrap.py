@@ -822,5 +822,130 @@ class ArgParseTest(unittest.TestCase):
         self.assertEqual(a.ro, ["/data"])
 
 
+class AdminTest(Base):
+    PACKAGES = """Package: xpra-common
+Version: 6.5.6-r0-1
+Filename: dists/jammy/main/binary-amd64/xpra-common_6.5.6-r0-1_amd64.deb
+SHA256: aa
+Size: 10
+Description: first line
+ continuation line
+
+""" + "".join("""Package: %s
+Version: 7.0-r0-1
+Filename: dists/jammy/main/binary-amd64/%s_7.0-r0-1_amd64.deb
+SHA256: %s
+Size: 5
+
+""" % (n, n, "bb") for n in cw.XPRA_PACKAGES) + """Package: xpra-server
+Version: 7.1-r0-1
+Filename: dists/jammy/main/binary-amd64/xpra-server_7.1-r0-1_amd64.deb
+SHA256: cc
+"""
+
+    def patched(self, name, value):
+        orig = getattr(cw, name)
+        setattr(cw, name, value)
+        self.addCleanup(setattr, cw, name, orig)
+
+    def test_parse_and_latest_xpra(self):
+        stanzas = cw.parse_deb_packages(self.PACKAGES)
+        self.assertEqual(stanzas[0]["Description"], "first line")
+        self.patched("http_get", lambda url, timeout=60: self.PACKAGES.encode())
+        ver, files = cw.latest_xpra("jammy")
+        # 7.1 is incomplete (only xpra-server): the newest complete release wins
+        self.assertEqual(ver, "7.0-r0-1")
+        self.assertEqual(len(files), len(cw.XPRA_PACKAGES))
+        self.assertTrue(all(f[0].startswith("https://xpra.org/dists/jammy/") and f[3] == "deb" for f in files))
+
+    def test_version_key(self):
+        self.assertGreater(cw.version_key("7.0-r0-1"), cw.version_key("6.5.6-r0-1"))
+        self.assertGreater(cw.version_key("1.148.0"), cw.version_key("1.99.3"))
+
+    def _ctx_with_apps(self):
+        ctx = self.ctx(argv=("admin",))
+        ctx.apps = os.path.join(self.tmp, "apps")
+        return ctx
+
+    def _version(self, ctx, app, ver, current=False):
+        base = os.path.join(ctx.apps, app)
+        os.makedirs(os.path.join(base, ver))
+        if current:
+            cw.write_current(base, ver)
+
+    def test_fetch_check_and_current(self):
+        ctx = self._ctx_with_apps()
+        self.patched("latest_app", lambda app, code=None: ("2.0", [("https://x/y.tar.gz", "00", 0, "tar")]))
+        self._version(ctx, "vscode", "1.0", current=True)
+        self.assertTrue(cw.fetch_app(ctx, "vscode", check=True))       # newer one available
+        self.assertEqual(cw.read_current(os.path.join(ctx.apps, "vscode")), "1.0")
+        self._version(ctx, "vscode", "2.0")                             # already extracted earlier
+        self.assertTrue(cw.fetch_app(ctx, "vscode"))                   # only switches `current`
+        self.assertEqual(cw.read_current(os.path.join(ctx.apps, "vscode")), "2.0")
+        self.assertFalse(cw.fetch_app(ctx, "vscode"))
+
+    def test_fetch_refuses_odd_versions(self):
+        ctx = self._ctx_with_apps()
+        self.patched("latest_app", lambda app, code=None: ("../evil", []))
+        self.assertRaises(cw.CwrapError, cw.fetch_app, ctx, "vscode")
+
+    def test_prune_keeps_current_and_newest(self):
+        ctx = self._ctx_with_apps()
+        for v in ("1.0", "2.0", "3.0", "4.0"):
+            self._version(ctx, "vscode", v, current=(v == "2.0"))
+        os.makedirs(os.path.join(ctx.apps, "vscode", "5.0.partial"))
+        self.patched("versions_in_use", lambda c: "")
+        self.assertEqual(cw.prune_apps(ctx, 2), 2)
+        left = sorted(os.listdir(os.path.join(ctx.apps, "vscode")))
+        # current (2.0) and the newest other (4.0) stay; a fresh .partial is left alone
+        self.assertEqual(left, ["2.0", "4.0", "5.0.partial", "current"])
+
+    def test_prune_spares_versions_in_use(self):
+        ctx = self._ctx_with_apps()
+        for v in ("1.0", "2.0", "3.0"):
+            self._version(ctx, "vscode", v, current=(v == "3.0"))
+        self.patched("versions_in_use", lambda c: '{"code": "/run/cwrap/apps/vscode/1.0/VSCode-linux-x64"}')
+        cw.prune_apps(ctx, 1)
+        self.assertEqual(sorted(os.listdir(os.path.join(ctx.apps, "vscode"))), ["1.0", "3.0", "current"])
+
+
+class InstallTest(Base):
+    def test_self_update_refuses_git_checkouts(self):
+        ctx = self.ctx(argv=("self-update", "--from", "srv:/x"))
+        ctx.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(ctx.repo, ".git"))
+        self.assertRaises(cw.CwrapError, cw.cmd_self_update, ctx)
+
+    def test_self_update_needs_a_source(self):
+        ctx = self.ctx(argv=("self-update",))
+        ctx.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(ctx.repo)
+        with self.assertRaises(cw.CwrapError) as cm:
+            cw.cmd_self_update(ctx)
+        self.assertIn("--from", str(cm.exception))
+        cw.write_install_record(ctx, "srv:/share/claude-wrap")
+        self.assertEqual(cw.install_record(ctx)["source"], "srv:/share/claude-wrap")
+
+    def test_menu_entries(self):
+        ctx = self.ctx(argv=("--profile", "default", "menu"))
+        ctx.host.env["XDG_DATA_HOME"] = os.path.join(self.tmp, "data")
+        ctx.apps = os.path.join(self.tmp, "apps")
+        icon = os.path.join(ctx.apps, "vscode", "1.0", "VSCode-linux-x64/resources/app/resources/linux/code.png")
+        os.makedirs(os.path.dirname(icon))
+        open(icon, "w").close()
+        cw.write_current(os.path.join(ctx.apps, "vscode"), "1.0")
+        cw.cmd_menu(ctx)
+        apps = os.path.join(self.tmp, "data", "applications")
+        with open(os.path.join(apps, "cwrap-default-code.desktop")) as fh:
+            text = fh.read()
+        self.assertIn("Name=VS Code (cwrap)\n", text)
+        self.assertIn("Exec=env CWRAP_GUI_ERRORS=1 %s code %%F\n" % os.path.join(ctx.repo, "bin", "cwrap"), text)
+        self.assertIn("Icon=%s\n" % os.path.join(self.tmp, "data", "icons", "cwrap", "code.png"), text)
+        self.assertFalse(os.path.exists(os.path.join(apps, "cwrap-default-claude.desktop")))  # not installed
+        ctx.args.action = "remove"
+        cw.cmd_menu(ctx)
+        self.assertFalse(any(n.endswith(".desktop") for n in os.listdir(apps)))
+
+
 if __name__ == "__main__":
     unittest.main()

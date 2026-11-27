@@ -17,3 +17,8 @@ local_candidates = /l/$USER /var/tmp/$USER
 # (on Ubuntu 22.04 only Memory* and TasksMax take effect; CPU/IO need delegation by the admin)
 # MemoryMax = 75%
 # TasksMax = 4000
+
+[admin]
+# cwrap admin fetch (run by whoever maintains the share): xpra for every Ubuntu release in the group
+# xpra_codenames = jammy noble
+# keep = 3

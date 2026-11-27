@@ -1,3 +1,4 @@
 apps/
 __pycache__/
 *.pyc
+*.ini

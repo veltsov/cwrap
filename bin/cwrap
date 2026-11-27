@@ -33,6 +33,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 LAUNCHER_VERSION = "0.1.0"
 PROG = "cwrap"
@@ -70,7 +72,7 @@ NSS_DROP = {"sss", "winbind", "ldap", "nis", "nisplus", "hesiod"}
 TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vscode-ipc-*.sock",
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
-COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init",
+COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu",
             "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
@@ -164,6 +166,13 @@ copy_identity = yes
 [wrkbind]
 
 [env]
+
+[admin]
+# cwrap admin fetch|prune (for whoever maintains the install: the share, or a laptop copy)
+# distro codenames to fetch xpra for, e.g. "jammy noble"; empty: this computer's
+xpra_codenames =
+# versions of each app kept by cwrap admin prune, the current one included
+keep = 3
 
 [systemd]
 # systemd settings for the profile, e.g.  MemoryMax = 8G   TasksMax = 2000   RuntimeMaxSec = 12h
@@ -1611,6 +1620,53 @@ def cmd_doctor(ctx):
         res("FAIL", "[gui] idle_stop: %s" % exc)
     if not os.path.exists(os.path.join(ctx.repo, "lib", "host", "dialog.py")):
         res("FAIL", "lib/host/dialog.py is missing from the install")
+    # --- GUI instance: host programs, xpra, apps --------------------------------------------------
+    for prog, pkg, level in (("Xvfb", "xvfb", "FAIL"), ("dbus-daemon", "dbus", "FAIL"), ("xauth", "xauth", "FAIL"),
+                             ("gnome-keyring-daemon", "gnome-keyring", "WARN"),
+                             ("secret-tool", "libsecret-tools", "WARN")):
+        if not host.which(prog):
+            res(level, "%s is missing (package %s): %s" % (
+                prog, pkg, "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
+    try:
+        xp = find_xpra(ctx)
+        res("OK", "xpra %s (%s)" % (xp["version"], xp["kind"]))
+        env = dict(os.environ)
+        env.update(xp["host_env"])
+        probe = ("import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; "
+                 "gi.require_foreign('cairo'); import cairo, PIL; import xpra.client.gtk3")
+        try:
+            r = subprocess.run(["python3", "-c", probe], env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, timeout=60)
+            if r.returncode == 0:
+                res("OK", "xpra's Python modules load (GTK 3, cairo, PIL)")
+            else:
+                last = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
+                res("FAIL", "xpra's Python modules do not load: %s (packages python3-gi gir1.2-gtk-3.0 "
+                            "python3-gi-cairo python3-cairo python3-pil)" % last)
+        except (OSError, subprocess.SubprocessError) as exc:
+            res("FAIL", "cannot run python3 for the xpra check: %s" % exc)
+    except CwrapError as exc:
+        res("FAIL", "%s (admin: cwrap admin fetch xpra)" % exc)
+    for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
+        cur = app_current(ctx, app)
+        if found:
+            res("OK", "%s %s" % (app, cur[0]))
+        else:
+            res("WARN", "%s is not installed in %s (admin: cwrap admin fetch %s)" % (app, ctx.apps, app))
+    ff = firefox_path(ctx)
+    if ff == "/usr/bin/firefox":
+        res("OK", "browser: the host's Firefox")
+    elif ff:
+        res("OK", "browser: Firefox %s from the install" % app_current(ctx, "firefox")[0])
+    else:
+        res("WARN", "no browser for the sandbox (the host Firefox is missing or a snap/flatpak; admin: "
+                    "cwrap admin fetch firefox): signing in to Claude needs one")
+    rec = install_record(ctx)
+    if rec.get("source"):
+        res("INFO", "install: local copy %s, from %s (updated %s; update: cwrap self-update)"
+            % (ctx.repo, rec["source"], rec.get("updated", "?")))
+    else:
+        res("INFO", "install: %s" % ctx.repo)
     res("INFO", "sandbox root %s (%s); home %s; /tmp %s" % (
         ctx.sbx.base, ctx.sbx.reason, ctx.sbx.home, ctx.sbx.tmp or "tmpfs"))
     if host.is_network_fs(ctx.sbx.home):
@@ -1755,6 +1811,514 @@ def find_xpra(ctx):
                     "root": inside_apps(ctx, root)}
         problems.append("no bundled xpra for '%s' in %s" % (code or "this OS", os.path.join(ctx.apps, "xpra")))
     raise CwrapError("no usable xpra (%s); see `cwrap doctor`" % "; ".join(problems))
+
+
+# ---------------------------------------------------------------------------------------------------
+# admin: fetch app versions into <install>/apps (on the share, or in a laptop copy) and prune old ones.
+# Layout: apps/APP/VERSION/ plus apps/APP/current (a text file: the share has no symlinks); xpra
+# per distro: apps/xpra/CODENAME/VERSION/. A fetch extracts into VERSION.partial, then renames, then
+# switches `current`; running instances keep the version they started with.
+# ---------------------------------------------------------------------------------------------------
+
+CLAUDE_APT = "https://downloads.claude.ai/claude-desktop/apt/stable/"
+CLAUDE_PACKAGES = CLAUDE_APT + "dists/stable/main/binary-amd64/Packages"
+VSCODE_LATEST = "https://update.code.visualstudio.com/api/update/linux-x64/stable/latest"
+FIREFOX_VERSIONS = "https://product-details.mozilla.org/1.0/firefox_versions.json"
+FIREFOX_RELEASES = "https://ftp.mozilla.org/pub/firefox/releases/"
+XPRA_REPO = "https://xpra.org/"
+XPRA_PACKAGES = ("xpra-common", "xpra-server", "xpra-client", "xpra-client-gtk3", "xpra-x11", "xpra-codecs")
+FETCH_APPS = ("claude-desktop", "vscode", "firefox", "xpra")
+SAFE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*$")
+FIREFOX_POLICIES = {"policies": {"DisableAppUpdate": True, "DontCheckDefaultBrowser": True,
+                                 "DisableTelemetry": True}}
+
+
+def http_get(url, timeout=60):
+    req = urllib.request.Request(url, headers={"User-Agent": "cwrap-admin-fetch"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except OSError as exc:
+        raise CwrapError("cannot download %s: %s" % (url, exc))
+
+
+def http_download(url, path, sha256, size=0):
+    """Download url to path; raise unless its SHA-256 is sha256."""
+    req = urllib.request.Request(url, headers={"User-Agent": "cwrap-admin-fetch"})
+    h, n, shown = hashlib.sha256(), 0, -1
+    tty = sys.stderr.isatty()
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as out:
+            total = size or int(r.headers.get("Content-Length") or 0)
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                out.write(b)
+                h.update(b)
+                n += len(b)
+                if tty and total and n * 10 // total != shown:
+                    shown = n * 10 // total
+                    sys.stderr.write("\r  %3d%% of %s" % (shown * 10, human_bytes(total)))
+                    sys.stderr.flush()
+    except OSError as exc:
+        raise CwrapError("cannot download %s: %s" % (url, exc))
+    if tty and shown >= 0:
+        sys.stderr.write("\n")
+    if h.hexdigest() != sha256.lower():
+        raise CwrapError("checksum mismatch for %s (got %s, expected %s)" % (url, h.hexdigest(), sha256))
+
+
+def parse_deb_packages(text):
+    """The stanzas of an apt Packages index, as dicts (continuation lines are dropped)."""
+    res, cur = [], {}
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                res.append(cur)
+            cur = {}
+        elif line[0] not in " \t" and ":" in line:
+            k, _, v = line.partition(":")
+            cur[k.strip()] = v.strip()
+    if cur:
+        res.append(cur)
+    return res
+
+
+def version_key(v):
+    return [int(x) for x in re.findall(r"\d+", v)]
+
+
+def latest_claude_desktop():
+    pkgs = [p for p in parse_deb_packages(http_get(CLAUDE_PACKAGES).decode("utf-8", "replace"))
+            if p.get("Package") == "claude-desktop" and p.get("Version") and p.get("Filename")]
+    if not pkgs:
+        raise CwrapError("no claude-desktop package in %s" % CLAUDE_PACKAGES)
+    best = max(pkgs, key=lambda q: version_key(q["Version"]))
+    return best["Version"], [(CLAUDE_APT + best["Filename"], best["SHA256"], int(best.get("Size") or 0), "deb")]
+
+
+def latest_vscode():
+    try:
+        d = json.loads(http_get(VSCODE_LATEST))
+        return d["productVersion"], [(d["url"], d["sha256hash"], 0, "tar")]
+    except (ValueError, KeyError) as exc:
+        raise CwrapError("unexpected answer from %s: %s" % (VSCODE_LATEST, exc))
+
+
+def latest_firefox_esr():
+    try:
+        ver = json.loads(http_get(FIREFOX_VERSIONS))["FIREFOX_ESR"]
+    except (ValueError, KeyError) as exc:
+        raise CwrapError("unexpected answer from %s: %s" % (FIREFOX_VERSIONS, exc))
+    sums = http_get(FIREFOX_RELEASES + ver + "/SHA256SUMS").decode("utf-8", "replace")
+    for ext in ("tar.xz", "tar.bz2"):
+        name = "linux-x86_64/en-US/firefox-%s.%s" % (ver, ext)
+        for line in sums.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == name:
+                return ver, [(FIREFOX_RELEASES + ver + "/" + name, parts[0], 0, "tar")]
+    raise CwrapError("no Linux tarball of Firefox %s in its SHA256SUMS" % ver)
+
+
+def latest_xpra(codename):
+    url = XPRA_REPO + "dists/%s/main/binary-amd64/Packages" % codename
+    by_ver = {}
+    for q in parse_deb_packages(http_get(url).decode("utf-8", "replace")):
+        if q.get("Package") in XPRA_PACKAGES and q.get("Version") and q.get("Filename"):
+            by_ver.setdefault(q["Version"], {})[q["Package"]] = q
+    full = [v for v, d in by_ver.items() if len(d) == len(XPRA_PACKAGES)]
+    if not full:
+        raise CwrapError("no complete xpra release for '%s' in %s" % (codename, url))
+    v = max(full, key=version_key)
+    return v, [(XPRA_REPO + q["Filename"], q["SHA256"], int(q.get("Size") or 0), "deb")
+               for q in by_ver[v].values()]
+
+
+def app_base(ctx, app, codename=None):
+    return os.path.join(ctx.apps, app, codename) if app == "xpra" else os.path.join(ctx.apps, app)
+
+
+def read_current(base):
+    try:
+        with open(os.path.join(base, "current")) as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def write_current(base, ver):
+    tmp = os.path.join(base, "current.new")
+    with open(tmp, "w") as fh:
+        fh.write(ver + "\n")
+    os.replace(tmp, os.path.join(base, "current"))
+
+
+def xpra_codenames(ctx):
+    names = (ctx.cfg.get("admin", "xpra_codenames", "") or "").split()
+    return names or [n for n in [os_codename(ctx.host)] if n]
+
+
+def latest_app(app, codename=None):
+    return {"claude-desktop": latest_claude_desktop, "vscode": latest_vscode,
+            "firefox": latest_firefox_esr}[app]() if app != "xpra" else latest_xpra(codename)
+
+
+def fetch_app(ctx, app, codename=None, check=False):
+    """Make the latest version of app current. True if something changed (or would, with check)."""
+    label = app + (" (%s)" % codename if codename else "")
+    ver, files = latest_app(app, codename)
+    if not SAFE_VERSION.match(ver):
+        raise CwrapError("refusing the odd version name %r of %s" % (ver, label))
+    base = app_base(ctx, app, codename)
+    cur = read_current(base)
+    dest = os.path.join(base, ver)
+    if cur == ver and os.path.isdir(dest):
+        info("%s %s is current" % (label, ver))
+        return False
+    if check or ctx.dry_run:
+        print("%s: %s available (current: %s)%s" % (label, ver, cur or "none",
+              "" if check else "; would download %s" % ", ".join(f[0] for f in files)))
+        return True
+    os.makedirs(base, exist_ok=True)
+    if not os.path.isdir(dest):
+        part = dest + ".partial"
+        shutil.rmtree(part, ignore_errors=True)
+        dl = os.path.join(part, ".download")
+        os.makedirs(dl)
+        for url, sha, size, kind in files:
+            fn = os.path.join(dl, os.path.basename(urllib.parse.urlparse(url).path) or "download")
+            info("downloading %s" % url)
+            http_download(url, fn, sha, size)
+            argv = (["dpkg-deb", "-x", fn, part] if kind == "deb"
+                    else ["tar", "-xf", fn, "-C", part, "--no-same-owner", "--no-same-permissions"])
+            rc, out, err = ctx.host.run(argv, timeout=1800)
+            if rc != 0:
+                raise CwrapError("extracting %s failed: %s" % (fn, (err or out).strip() or "exit %d" % rc))
+        shutil.rmtree(dl)
+        if app == "firefox":
+            dist = os.path.join(part, "firefox", "distribution")
+            os.makedirs(dist, exist_ok=True)
+            with open(os.path.join(dist, "policies.json"), "w") as fh:
+                json.dump(FIREFOX_POLICIES, fh)
+        os.rename(part, dest)
+    write_current(base, ver)
+    info("%s %s is now current (was: %s)" % (label, ver, cur or "none"))
+    return True
+
+
+def fetch_lock(ctx):
+    """One fetch or prune at a time per install (best effort on network filesystems)."""
+    os.makedirs(ctx.apps, exist_ok=True)
+    fd = os.open(os.path.join(ctx.apps, ".admin.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise CwrapError("another `cwrap admin fetch|prune` is running on %s" % ctx.apps)
+    return fd
+
+
+def app_bases(ctx):
+    """[(label, base dir)] of every app (xpra: every codename present)."""
+    res = []
+    for app in FETCH_APPS:
+        if app == "xpra":
+            d = os.path.join(ctx.apps, "xpra")
+            names = sorted(n for n in (os.listdir(d) if os.path.isdir(d) else [])
+                           if os.path.isdir(os.path.join(d, n)))
+            res += [("xpra (%s)" % n, os.path.join(d, n)) for n in names]
+        else:
+            res.append((app, os.path.join(ctx.apps, app)))
+    return res
+
+
+def app_versions(base):
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    return sorted((n for n in names if SAFE_VERSION.match(n) and not n.endswith(".partial")
+                   and os.path.isdir(os.path.join(base, n))), key=version_key, reverse=True)
+
+
+def versions_in_use(ctx):
+    """Text of this user's running instances' records (their app paths and xpra version)."""
+    texts = []
+    try:
+        profs = os.listdir(ctx.sbx.run_base)
+    except OSError:
+        return ""
+    for prof in profs:
+        t = ctx.host.read_file(os.path.join(ctx.sbx.run_base, prof, "instance.json"))
+        if t and unit_state(ctx, prof)[0] in ("active", "activating", "deactivating", "reloading"):
+            texts.append(t)
+    return "\n".join(texts)
+
+
+def prune_apps(ctx, keep):
+    """Remove all but the `keep` newest versions of each app (the current one always stays), and
+    versions used by this user's running instances. Returns the number of directories removed."""
+    used = versions_in_use(ctx)
+    removed = 0
+    for label, base in app_bases(ctx):
+        cur = read_current(base)
+        vers = app_versions(base)
+        order = ([cur] if cur in vers else []) + [v for v in vers if v != cur]
+        gone = [v for v in order[max(keep, 1):]
+                if ("/%s/" % v) not in used and (" %s\"" % v) not in used]
+        try:
+            gone += [n for n in os.listdir(base) if n.endswith(".partial")
+                     and time.time() - os.path.getmtime(os.path.join(base, n)) > 3600]
+        except OSError:
+            pass
+        for v in gone:
+            path = os.path.join(base, v)
+            if ctx.dry_run:
+                print("would remove %s" % path)
+                continue
+            info("removing %s %s" % (label, v))
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def cmd_admin(ctx):
+    a = ctx.args
+    action = a.action or "status"
+    if action == "status":
+        for label, base in app_bases(ctx):
+            cur = read_current(base)
+            vers = app_versions(base)
+            print("%-22s current %-14s %s" % (label, cur or "-", ("also: " + " ".join(v for v in vers if v != cur))
+                                              if len(vers) > 1 else ""))
+        print("install: %s" % ctx.repo)
+        return 0
+    if action not in ("fetch", "prune"):
+        raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] | prune [--keep N]]")
+    lock = None if (ctx.dry_run or a.check) else fetch_lock(ctx)
+    old_umask = os.umask(0o022)               # the share: everyone reads what the admin fetched
+    try:
+        if action == "prune":
+            keep = a.keep if a.keep is not None else int(ctx.cfg.get("admin", "keep", "3") or 3)
+            n = prune_apps(ctx, keep)
+            if not ctx.dry_run:
+                info("removed %d old version(s)" % n)
+            return 0
+        names = a.names or ["all"]
+        apps = list(FETCH_APPS) if "all" in names else names
+        bad = [n for n in apps if n not in FETCH_APPS]
+        if bad:
+            raise CwrapError("unknown app %s (known: %s, all)" % (", ".join(bad), ", ".join(FETCH_APPS)))
+        rc = 0
+        for app in apps:
+            for code in (xpra_codenames(ctx) if app == "xpra" else [None]):
+                try:
+                    fetch_app(ctx, app, code, check=a.check)
+                except CwrapError as exc:
+                    warn("%s: %s" % (app + (" (%s)" % code if code else ""), exc))
+                    rc = 1
+        return rc
+    finally:
+        os.umask(old_umask)
+        if lock is not None:
+            os.close(lock)
+
+
+# ---------------------------------------------------------------------------------------------------
+# self-update: a local copy (laptop) is synchronised with rsync from the share, or from a server where
+# the share is mounted ("server:/path/claude-wrap"). install.sh --local makes the first copy.
+# ---------------------------------------------------------------------------------------------------
+
+INSTALL_RECORD = ".cwrap-install.json"
+# keep in sync with install.sh (rsync_code)
+RSYNC_CODE_EXCLUDES = ["--exclude=/apps/", "--exclude=/.git/", "--exclude=/" + INSTALL_RECORD,
+                       "--exclude=/spike/", "--exclude=__pycache__/", "--exclude=*.pyc"]
+
+
+def install_record(ctx):
+    try:
+        with open(os.path.join(ctx.repo, INSTALL_RECORD)) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_install_record(ctx, src):
+    d = install_record(ctx)
+    d.update({"source": src, "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
+    tmp = os.path.join(ctx.repo, INSTALL_RECORD + ".new")
+    with open(tmp, "w") as fh:
+        json.dump(d, fh, indent=1)
+    os.replace(tmp, os.path.join(ctx.repo, INSTALL_RECORD))
+
+
+def src_join(src, *parts):
+    return "/".join([src.rstrip("/")] + list(parts))
+
+
+def run_rsync(args):
+    """rsync with the terminal attached (ssh may ask for a password or a host key)."""
+    argv = ["rsync"] + args
+    info("+ " + shjoin(argv))
+    rc = subprocess.call(argv)
+    if rc != 0:
+        raise CwrapError("rsync failed (exit %d)" % rc)
+
+
+def self_update_apps(ctx, src):
+    """Copy the source's current app versions (xpra: for this computer's distro) and make them current;
+    then remove local versions no longer needed."""
+    incoming = os.path.join(ctx.apps, ".incoming")
+    shutil.rmtree(incoming, ignore_errors=True)
+    os.makedirs(incoming)
+    run_rsync(["-a", "--prune-empty-dirs", "--include=*/", "--include=current", "--exclude=*",
+               src_join(src, "apps") + "/", incoming + "/"])
+    code = os_codename(ctx.host)
+    rels = [app if app != "xpra" else "xpra/" + code for app in FETCH_APPS if app != "xpra" or code]
+    switch = []
+    for rel in rels:
+        ver = read_current(os.path.join(incoming, rel))
+        if not ver:
+            warn("%s has no current %s" % (src, rel))
+            continue
+        if not SAFE_VERSION.match(ver):
+            raise CwrapError("refusing the odd version name %r of %s" % (ver, rel))
+        base = os.path.join(ctx.apps, rel)
+        dest = os.path.join(base, ver)
+        os.makedirs(base, exist_ok=True)
+        if os.path.isdir(dest):
+            run_rsync(["-a", "--delete", src_join(src, "apps", rel, ver) + "/", dest + "/"])
+        else:
+            part = dest + ".partial"
+            # unchanged files of the version we have are hard-linked instead of copied
+            old = read_current(base)
+            link = ["--link-dest=" + os.path.join(base, old)] if old and os.path.isdir(os.path.join(base, old)) else []
+            run_rsync(["-a", "--delete"] + link + [src_join(src, "apps", rel, ver) + "/", part + "/"])
+            os.rename(part, dest)
+        switch.append((rel, base, ver))
+    for rel, base, ver in switch:            # only after every copy is complete
+        if read_current(base) != ver:
+            write_current(base, ver)
+            info("%s %s is now current" % (rel, ver))
+    shutil.rmtree(incoming, ignore_errors=True)
+    prune_apps(ctx, 2)
+
+
+def cmd_self_update(ctx):
+    a = ctx.args
+    src = a.source or install_record(ctx).get("source")
+    if os.path.isdir(os.path.join(ctx.repo, ".git")):
+        raise CwrapError("%s is a git checkout (the shared install, or a developer copy): update it with "
+                         "git pull and `cwrap admin fetch`, not with self-update" % ctx.repo)
+    if not src:
+        raise CwrapError("this install does not record where it came from; give the source once:\n"
+                         "  cwrap self-update --from SERVER:/path/to/claude-wrap   (or a mounted path)")
+    if ":" not in src and os.path.realpath(src) == os.path.realpath(ctx.repo):
+        raise CwrapError("the source %s is this install itself" % src)
+    if not ctx.host.which("rsync"):
+        raise CwrapError("rsync is not installed (needed for self-update)")
+    if ctx.dry_run:
+        print("would update %s from %s: the code, then the current app versions" % (ctx.repo, src))
+        return 0
+    if not a.apps_only:
+        info("updating cwrap in %s from %s" % (ctx.repo, src))
+        run_rsync(["-a", "--delete"] + RSYNC_CODE_EXCLUDES + [src.rstrip("/") + "/", ctx.repo + "/"])
+        write_install_record(ctx, src)
+        # continue with the new code
+        argv = [sys.executable, os.path.join(ctx.repo, "bin", "cwrap")] + list(a.global_argv) + \
+            ["self-update", "--apps-only", "--from", src]
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, argv)
+    self_update_apps(ctx, src)
+    write_install_record(ctx, src)
+    info("up to date with %s" % src)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------
+# menu: entries in the desktop's application menu (~/.local/share/applications) for a profile
+# ---------------------------------------------------------------------------------------------------
+
+MENU_APPS = (
+    # (key, name, cwrap command, icon inside the current app version, extra Exec arguments)
+    ("claude", "Claude", "desktop", ("claude-desktop", "usr/share/icons/hicolor/256x256/apps/claude-desktop.png"), " %U"),
+    ("code", "VS Code", "code", ("vscode", "VSCode-linux-x64/resources/app/resources/linux/code.png"), " %F"),
+    ("browser", "Firefox", "browser", ("firefox", "firefox/browser/chrome/icons/default/default128.png"), " %u"),
+)
+
+
+def menu_paths(host, profile, key):
+    data = host.env.get("XDG_DATA_HOME") or os.path.join(host.home, ".local", "share")
+    return (os.path.join(data, "applications", "cwrap-%s-%s.desktop" % (profile, key)),
+            os.path.join(data, "icons", "cwrap", "%s.png" % key))
+
+
+def cmd_menu(ctx):
+    host = ctx.host
+    action = ctx.args.action or "install"
+    if action not in ("install", "remove"):
+        raise CwrapError("usage: cwrap [--profile NAME] menu [install|remove]")
+    prof = ctx.profile
+    label = PROG if prof == "default" else "%s %s" % (PROG, prof)
+    launcher = os.path.join(ctx.repo, "bin", "cwrap")
+    done = []
+    for key, name, cmd, (app, icon_rel), exec_args in MENU_APPS:
+        entry, icon = menu_paths(host, prof, key)
+        if action == "remove":
+            if os.path.exists(entry):
+                if not ctx.dry_run:
+                    os.unlink(entry)
+                done.append(entry)
+            continue
+        cur = app_current(ctx, app)
+        if not (firefox_path(ctx) if key == "browser" else cur):
+            continue                          # not installed: no entry that can only fail
+        if cur and os.path.exists(os.path.join(cur[1], icon_rel)) and not ctx.dry_run:
+            os.makedirs(os.path.dirname(icon), exist_ok=True)
+            shutil.copyfile(os.path.join(cur[1], icon_rel), icon)
+        text = "\n".join([
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=%s (%s)" % (name, label),
+            "Comment=%s in the %s sandbox%s" % (name, PROG, "" if prof == "default" else " " + prof),
+            # CWRAP_GUI_ERRORS: errors are shown in a dialog (there is no terminal)
+            "Exec=env CWRAP_GUI_ERRORS=1 %s%s %s%s" % (
+                shlex.quote(launcher), "" if prof == "default" else " --profile " + shlex.quote(prof), cmd,
+                exec_args),
+            "Icon=%s" % (icon if os.path.exists(icon) else "application-x-executable"),
+            "Terminal=false",
+            "StartupNotify=false",
+            "Categories=%s;" % ("Development" if key != "browser" else "Network;WebBrowser"),
+            ""])
+        if ctx.dry_run:
+            print("would write %s:\n%s" % (entry, text))
+            continue
+        os.makedirs(os.path.dirname(entry), exist_ok=True)
+        with open(entry + ".new", "w") as fh:
+            fh.write(text)
+        os.replace(entry + ".new", entry)
+        done.append(entry)
+    if done and not ctx.dry_run and host.which("update-desktop-database"):
+        host.run(["update-desktop-database", os.path.dirname(done[0])], timeout=60)
+    for e in done:
+        info("%s %s" % ("removed" if action == "remove" else "wrote", e))
+    if not done and not ctx.dry_run:
+        info("nothing to %s" % action)
+    return 0
+
+
+def show_gui_error(msg):
+    """For menu launches (no terminal): the error in a dialog on the desktop."""
+    if not os.environ.get("CWRAP_GUI_ERRORS") or sys.stderr.isatty() or not os.environ.get("DISPLAY"):
+        return
+    try:
+        subprocess.run([sys.executable, "-I", os.path.join(repo_dir(), "lib", "host", "dialog.py"),
+                        "--error", "%s: error" % PROG, msg, "OK"], stdout=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2980,6 +3544,16 @@ commands:
   init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
   doctor                  check the host and the sandbox
   config [show|path]      show the effective configuration (with the origin of each value)
+  menu [install|remove]   entries for Claude, VS Code and Firefox of the profile in your desktop's
+                          application menu
+  self-update [--from SRC]
+                          update a local copy (laptop) with rsync from the share or a server that has
+                          it mounted (SRC like server:/path/claude-wrap; remembered after the first time)
+  admin [status]          the app versions in the install (Claude Desktop, VS Code, Firefox ESR, xpra)
+  admin fetch [APP...|all] [--check]
+                          download the latest versions into the install (checksums verified);
+                          --check: only show what is newer. Running sandboxes keep their version
+  admin prune [--keep N]  remove old app versions (default: keep 3, [admin] keep)
   version, help
 
 options (before the command; for run/claude put them before the command or end them with --):
@@ -3084,6 +3658,16 @@ def parse_args(argv):
         p.add_argument("--all", action="store_true")
     if cmd == "keyring":
         p.add_argument("action", nargs="?")
+    if cmd == "menu":
+        p.add_argument("action", nargs="?")
+    if cmd == "self-update":
+        p.add_argument("--from", dest="source")
+        p.add_argument("--apps-only", action="store_true")
+    if cmd == "admin":
+        p.add_argument("action", nargs="?")
+        p.add_argument("names", nargs="*")
+        p.add_argument("--check", action="store_true")
+        p.add_argument("--keep", type=int)
     if cmd == "browser":
         p.add_argument("url", nargs="?")
         p.add_argument("--from-clipboard", action="store_true")
@@ -3135,6 +3719,12 @@ def main(argv=None):
             return cmd_status(ctx)
         if c == "keyring":
             return cmd_keyring(ctx)
+        if c == "admin":
+            return cmd_admin(ctx)
+        if c == "self-update":
+            return cmd_self_update(ctx)
+        if c == "menu":
+            return cmd_menu(ctx)
         if c == "_instance":
             return cmd_instance_supervisor(ctx)
         if c == "init":
@@ -3150,6 +3740,7 @@ def main(argv=None):
         raise CwrapError("unknown command %s" % c)
     except CwrapError as exc:
         print(_c("1;31", PROG + ": error:") + " " + str(exc), file=sys.stderr)
+        show_gui_error(str(exc))
         return 2
     except KeyboardInterrupt:
         return 130
