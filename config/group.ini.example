@@ -12,6 +12,10 @@ local_candidates = /l/$USER /var/tmp/$USER
 /m/phys/rota/software = ro
 /m/scicomp            = ro
 
+[copy_from_host]
+# files from the real home copied once into each new sandbox home (users change the list in cwrap.ini)
+items = .config/mc .vimrc .tmux.conf .inputrc
+
 [systemd]
 # limits per profile and user, e.g. on shared experiment-control computers
 # (on Ubuntu 22.04 only Memory* and TasksMax take effect; CPU/IO need delegation by the admin)

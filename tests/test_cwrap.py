@@ -669,6 +669,8 @@ class SystemdTest(Base):
             self.assertIn(arg, run)
         self.assertNotIn("MemoryMax=8G", run)
         self.assertEqual(run[-3:], ["--profile", "default", "_instance"])
+        # the instance outlives the starting command: never in that command's directory
+        self.assertIn("--working-directory=" + ctx.sbx.home, run)
         # the environment goes through a private file, removed again
         self.assertFalse(any(a.startswith("DISPLAY") for a in run))
         envarg = [a for a in run if a.startswith("--setenv=CWRAP_ENV_FILE=")][0]
@@ -945,6 +947,72 @@ class InstallTest(Base):
         ctx.args.action = "remove"
         cw.cmd_menu(ctx)
         self.assertFalse(any(n.endswith(".desktop") for n in os.listdir(apps)))
+
+
+class ConfigSetTest(Base):
+    EXAMPLE = "[sandbox]\n# root = auto     ; comment\n# tmp_clean = stale\n\n[gui]\nclipboard = both\n\n[env]\n"
+
+    def test_ini_set_text(self):
+        t = cw.ini_set_text(self.EXAMPLE, "sandbox", "root", "/l/x")
+        self.assertIn("# root = auto     ; comment\nroot = /l/x\n# tmp_clean", t)
+        t = cw.ini_set_text(t, "sandbox", "root", "/l/y")
+        self.assertEqual(t.count("root = /l/"), 1)
+        self.assertIn("root = /l/y", t)
+        t = cw.ini_set_text(t, "gui", "clipboard", "off")
+        self.assertIn("[gui]\nclipboard = off\n", t)
+        t = cw.ini_set_text(t, "env", "EDITOR", "vim")
+        self.assertIn("[env]\nEDITOR = vim\n", t)
+        t = cw.ini_set_text(t, "network", "mode", "none")
+        self.assertTrue(t.endswith("\n[network]\nmode = none\n"))
+        self.assertIn("[gui]\nclipboard = off\n\n[env]", t)       # blank lines kept
+
+    def test_config_set_files_and_checks(self):
+        ctx = self.ctx(argv=("config", "set", "gui.clipboard", "to-sandbox"))
+        ctx.host.env["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "xdg")
+        cw.cmd_config(ctx)
+        with open(os.path.join(self.tmp, "xdg", "cwrap", "cwrap.ini")) as fh:
+            text = fh.read()
+        self.assertIn("\nclipboard = to-sandbox\n", text)
+        self.assertIn("# clipboard = both", text)                     # from the example
+        for bad in (["gui.clipboard", "sideways"], ["sandbox.root", "relative"],
+                    ["sandbox.root", ctx.host.home], ["nosuch.key", "1"], ["clipboard", "off"]):
+            ctx.args.rest = bad
+            self.assertRaises(cw.CwrapError, cw.cmd_config, ctx)
+        ctx = self.ctx(argv=("--profile", "default", "config", "set", "sandbox.home", "/l/alice/home"))
+        ctx.host.env["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "xdg")
+        cw.cmd_config(ctx)
+        with open(os.path.join(self.tmp, "xdg", "cwrap", "profiles", "default.ini")) as fh:
+            self.assertIn("[sandbox]\nhome = /l/alice/home\n", fh.read())
+
+    def test_xpra_codenames_note(self):
+        ctx = self.ctx(argv=("admin",), ini="[admin]\nxpra_codenames = jammy noble\n")
+        self.assertEqual(cw.xpra_codenames(ctx), ["jammy", "noble"])
+        self.assertIn("xpra for: jammy noble ([admin] xpra_codenames in", cw.xpra_codenames_note(ctx))
+        ctx = self.ctx(argv=("admin",), ini="[admin]\nxpra_codenames =\n")
+        self.assertIn("emptied in", cw.xpra_codenames_note(ctx))
+
+
+class CopyFromHostTest(Base):
+    def test_copy_once_and_refusals(self):
+        ctx = self.ctx(argv=("shell",), ini="[copy_from_host]\nitems = .config/mc .vimrc ~/.ssh .config "
+                                             ".local/share/keyrings ../x .missing\n")
+        home = ctx.host.home
+        os.makedirs(os.path.join(home, ".config", "mc"))
+        os.makedirs(os.path.join(home, ".ssh"))
+        with open(os.path.join(home, ".config", "mc", "ini"), "w") as fh:
+            fh.write("host")
+        with open(os.path.join(home, ".vimrc"), "w") as fh:
+            fh.write("set nu")
+        ctx.sbx.ensure()
+        self.assertEqual(cw.copy_from_host(ctx), [".config/mc", ".vimrc"])
+        sb = ctx.sbx.home
+        self.assertFalse(os.path.exists(os.path.join(sb, ".ssh")))
+        with open(os.path.join(sb, ".config", "mc", "ini"), "w") as fh:
+            fh.write("changed in sandbox")
+        self.assertEqual(cw.copy_from_host(ctx), [])                  # once: kept
+        self.assertEqual(cw.copy_from_host(ctx, overwrite=True), [".config/mc", ".vimrc"])
+        with open(os.path.join(sb, ".config", "mc", "ini")) as fh:
+            self.assertEqual(fh.read(), "host")
 
 
 if __name__ == "__main__":

@@ -1,12 +1,5 @@
 # ~/.bashrc.d/50-cwrap.sh - interactive shell settings for the cwrap sandbox.
-# Created once by cwrap; edit freely (it is not overwritten).
+# Created once by cwrap; edit freely (it is not overwritten). Add your own settings below.
 
-# Prompt marker so it is always obvious that you are inside the sandbox.
-if [ -n "${PS1:-}" ] && [ -z "${CWRAP_PS1_DONE:-}" ]; then
-    _cwrap_tag="cwrap"
-    [ -n "${CWRAP_PROFILE:-}" ] && [ "${CWRAP_PROFILE}" != default ] && _cwrap_tag="cwrap:${CWRAP_PROFILE}"
-    [ "${CWRAP_GPU:-0}" = 1 ] && _cwrap_tag="${_cwrap_tag}+gpu"
-    PS1="\[\e[1;35m\][${_cwrap_tag}]\[\e[0m\] ${PS1}"
-    export CWRAP_PS1_DONE=1
-    unset _cwrap_tag
-fi
+# [cwrap] in the prompt and the window title (delete this line to do without)
+[ -r "${CWRAP_LIB:-/run/cwrap/lib}/prompt.bash" ] && . "${CWRAP_LIB:-/run/cwrap/lib}/prompt.bash"

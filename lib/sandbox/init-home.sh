@@ -16,7 +16,7 @@ set -u
 
 CWRAP_LIB="${CWRAP_LIB:-/run/cwrap/lib}"
 CWRAP_SKEL="${CWRAP_SKEL:-/etc/skel}"
-INIT_VERSION=1
+INIT_VERSION=2
 STATE_DIR="${HOME}/.cwrap"
 MARKER="${STATE_DIR}/initialized"
 
@@ -45,12 +45,41 @@ else
     first_run=1
 fi
 
+# --- shell hooks: ~/.bashrc.d and ~/.zshrc.d with the [cwrap] prompt -----------------------------------
+# Checked at every start (cheap): `cwrap sync-config` may have replaced .bashrc or .zshrc by the
+# host's copy, which lacks the hook.
+add_hook() {  # add_hook RCFILE DIR GLOB
+    grep -q 'cwrap-rc-hook\|cwrap-bashrc-hook\|csbx-bashrc-hook' "$1" 2>/dev/null && return 0
+    printf '\n# >>> cwrap-rc-hook >>>\nif [ -d "$HOME/%s" ]; then\n    for _f in "$HOME"/%s/%s; do [ -r "$_f" ] && . "$_f"; done\n    unset _f\nfi\n# <<< cwrap-rc-hook <<<\n' \
+        "$2" "$2" "$3" >> "$1"
+}
+ensure_shell_hooks() {
+    mkdir -p "${HOME}/.bashrc.d"
+    [ -e "${HOME}/.bashrc" ] || : > "${HOME}/.bashrc"
+    add_hook "${HOME}/.bashrc" .bashrc.d '*.sh'
+    if [ -f "${HOME}/.bashrc.d/50-cwrap.sh" ] && grep -q CWRAP_PS1_DONE "${HOME}/.bashrc.d/50-cwrap.sh"; then
+        # the first version set PS1 once; startup files that set it later removed the marker
+        mv -f "${HOME}/.bashrc.d/50-cwrap.sh" "${HOME}/.bashrc.d/50-cwrap.sh.old"
+    fi
+    [ -e "${HOME}/.bashrc.d/50-cwrap.sh" ] || cp "${CWRAP_LIB}/bashrc-cwrap.sh" "${HOME}/.bashrc.d/50-cwrap.sh"
+    case "${CWRAP_SHELL:-}" in
+        */zsh) ;;
+        *) [ -e "${HOME}/.zshrc" ] || return 0 ;;
+    esac
+    mkdir -p "${HOME}/.zshrc.d"
+    # an existing .zshrc also keeps zsh's first-start configuration wizard away
+    [ -e "${HOME}/.zshrc" ] || : > "${HOME}/.zshrc"
+    add_hook "${HOME}/.zshrc" .zshrc.d '*.zsh(N)'
+    [ -e "${HOME}/.zshrc.d/50-cwrap.zsh" ] || cp "${CWRAP_LIB}/zshrc-cwrap.zsh" "${HOME}/.zshrc.d/50-cwrap.zsh"
+}
+
 # Fast path: everything done for this init version and the native claude still present.
 if [ "${first_run}" = 0 ] && [ "${prev_version}" -ge "${INIT_VERSION}" ] 2>/dev/null; then
     _failed="${STATE_DIR}/claude-install-failed"
     if [ "${CWRAP_CLAUDE_INSTALL:-native}" != native ] || [ -x "${HOME}/.local/bin/claude" ] \
        || [ "${CWRAP_OFFLINE:-0}" = 1 ] \
        || { [ -f "${_failed}" ] && [ -z "$(find "${_failed}" -mmin +1440 2>/dev/null)" ]; }; then
+        ensure_shell_hooks
         exit 0
     fi
 fi
@@ -70,24 +99,10 @@ if [ -d "${CWRAP_SKEL}" ]; then
         [ -e "${HOME}/${base}" ] || cp -a "$f" "${HOME}/${base}"
     done
 fi
-[ -e "${HOME}/.bashrc" ] || : > "${HOME}/.bashrc"
 [ -e "${HOME}/.profile" ] || printf '[ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "${HOME}/.profile"
 
-# --- 3. ~/.bashrc.d hook + cwrap snippet -----------------------------------------------------------
-if ! grep -q 'cwrap-bashrc-hook\|csbx-bashrc-hook' "${HOME}/.bashrc" 2>/dev/null; then
-    cat >> "${HOME}/.bashrc" <<'EOF'
-
-# >>> cwrap-bashrc-hook >>>
-if [ -d "$HOME/.bashrc.d" ]; then
-    for _f in "$HOME"/.bashrc.d/*.sh; do [ -r "$_f" ] && . "$_f"; done
-    unset _f
-fi
-# <<< cwrap-bashrc-hook <<<
-EOF
-fi
-if [ ! -e "${HOME}/.bashrc.d/50-cwrap.sh" ] && [ -r "${CWRAP_LIB}/bashrc-cwrap.sh" ]; then
-    cp "${CWRAP_LIB}/bashrc-cwrap.sh" "${HOME}/.bashrc.d/50-cwrap.sh"
-fi
+# --- 3. ~/.bashrc.d and ~/.zshrc.d hooks + cwrap snippets ---------------------------------------------
+ensure_shell_hooks
 
 # --- 4. ssh key --------------------------------------------------------------------------------------
 new_key=""

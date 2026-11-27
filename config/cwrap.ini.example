@@ -39,6 +39,12 @@
 # Live binds made at every start, shown as /wrk/NAME (also: cwrap wrkbind DIR [NAME] [--ro])
 # docs = ~/Documents/papers ro
 
+[copy_from_host]
+# Files and directories copied from your real home into the sandbox home, once (only what the
+# sandbox lacks). Copy again, overwriting: cwrap sync-config. Credentials are never copied.
+# items = .config/mc .vimrc .tmux.conf .inputrc .zshrc
+# overwrite = no
+
 [env]
 # EDITOR = vim
 # HTTPS_PROXY =        ; empty value: pass the host's value through

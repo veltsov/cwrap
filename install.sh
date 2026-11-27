@@ -16,6 +16,13 @@
 #   --install-packages   install missing packages without asking (aptdcon still asks to confirm)
 #   --no-packages        only report missing packages, never install
 #   --no-menu            no application menu entries (later: cwrap menu install)
+#   --cwrap-root DIR     where cwrap keeps the sandboxes (homes, /tmp, state) instead of the automatic
+#                        choice (~/cwrap, or a local disk when your home is on NFS); in cwrap.ini
+#   --default-home DIR   the sandbox home of the default profile, e.g. an existing sandbox home;
+#                        in ~/.config/cwrap/profiles/default.ini
+#   --clipboard MODE     clipboard between the sandbox and your desktop: both (default), to-sandbox,
+#                        from-sandbox or off; in cwrap.ini
+#   (all three can be changed later: cwrap [--profile NAME] config set SECTION.KEY VALUE)
 #
 # Packages are installed with aptdcon (aptdaemon) or pkcon (PackageKit). On Aalto workstations and
 # laptops these work without root for the computer's primary user; everyone else asks IT.
@@ -33,6 +40,10 @@ local_mode=no
 from=""
 dest=""
 pass=()
+cwrap_root=""
+default_home=""
+clipboard=""
+absdir() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --install-packages) pkg_mode=yes; pass+=("$1") ;;
@@ -42,7 +53,19 @@ while [ $# -gt 0 ]; do
                  if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then dest="$2"; shift; fi ;;
         --from) [ $# -gt 1 ] || { echo "--from needs a source" >&2; exit 2; }
                 from="$2"; shift ;;
-        -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --cwrap-root|--default-home|--clipboard)
+                [ $# -gt 1 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; }
+                case "$1" in
+                    --cwrap-root) cwrap_root="$(absdir "$2")"; pass+=("$1" "${cwrap_root}") ;;
+                    --default-home) default_home="$(absdir "$2")"; pass+=("$1" "${default_home}") ;;
+                    --clipboard)
+                        case "$2" in both|to-sandbox|from-sandbox|off) ;;
+                            *) echo "--clipboard: both, to-sandbox, from-sandbox or off" >&2; exit 2 ;;
+                        esac
+                        clipboard="$2"; pass+=("$1" "$2") ;;
+                esac
+                shift ;;
+        -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
     shift
@@ -218,6 +241,12 @@ if ! on_path "${bindir}"; then
     echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
     echo "and open a new terminal."
 fi
+
+# --- settings given on the command line ------------------------------------------------------------------
+
+[ -z "${cwrap_root}" ] || "${launcher}" config set sandbox.root "${cwrap_root}"
+[ -z "${clipboard}" ] || "${launcher}" config set gui.clipboard "${clipboard}"
+[ -z "${default_home}" ] || "${launcher}" --profile default config set sandbox.home "${default_home}"
 
 if [ ${#required[@]} -gt 0 ]; then
     echo

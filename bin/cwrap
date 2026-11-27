@@ -72,7 +72,7 @@ NSS_DROP = {"sss", "winbind", "ldap", "nis", "nisplus", "hesiod"}
 TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vscode-ipc-*.sock",
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
-COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu",
+COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
             "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
@@ -158,6 +158,14 @@ key_type = ed25519
 
 [git]
 copy_identity = yes
+
+[copy_from_host]
+# files and directories copied from your real home into the sandbox home, relative to the home,
+# e.g. .config/mc .vimrc .tmux.conf .inputrc .zshrc. Copied once (only what the sandbox home lacks);
+# again, overwriting: cwrap sync-config. Credentials (~/.ssh, ~/.gnupg, ...) are never copied.
+items = .config/mc
+# yes: overwrite at every start (the host copy wins; changes made in the sandbox are lost)
+overwrite = no
 
 [links]
 
@@ -1381,11 +1389,74 @@ def ensure_wrkbinds(ctx):
             warn("[wrkbind] %s: %s" % (name, exc))
 
 
+# never copied by [copy_from_host]: they hold credentials of the real account (the broad .config,
+# .local and .var stay allowed, so that e.g. .config/mc can be copied)
+COPY_REFUSED = [p for p in SENSITIVE_HOME_PATHS if p not in (".config", ".local", ".var")] + [
+    ".config/gh", ".config/hub", ".config/cwrap", ".local/share/keyrings", ".config/Code",
+    ".config/Claude", ".cache"]
+
+
+def copy_from_host(ctx, overwrite=None):
+    """[copy_from_host] items: from the real home into the sandbox home. Returns the copied items."""
+    host, sbx, cfg = ctx.host, ctx.sbx, ctx.cfg
+    if overwrite is None:
+        overwrite = cfg.getbool("copy_from_host", "overwrite", False)
+    if os.path.realpath(sbx.home) == os.path.realpath(host.home):
+        return []
+    copied = []
+    for item in cfg.get("copy_from_host", "items", "").split():
+        rel = item[2:] if item.startswith("~/") else item
+        rel = os.path.normpath(rel.strip("/")) if rel.strip("/") else ""
+        if not rel or rel == "." or rel.startswith(".."):
+            once(warn, "[copy_from_host] ignoring '%s' (give a path relative to your home)" % item)
+            continue
+        if any(rel == p or rel.startswith(p + "/") or p.startswith(rel + "/") for p in COPY_REFUSED):
+            once(warn, "[copy_from_host] '%s' holds (or contains) credentials of your real account; "
+                       "not copied" % item)
+            continue
+        src = os.path.join(host.home, rel)
+        dst = os.path.join(sbx.home, rel)
+        if not os.path.lexists(src):
+            debug("copy_from_host: %s missing on the host" % src)
+            continue
+        if os.path.lexists(dst) and not overwrite:
+            continue
+        if ctx.dry_run:
+            print("would copy %s -> %s" % (src, dst))
+            continue
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.isdir(src) and not os.path.islink(src):
+                shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+            else:
+                if os.path.lexists(dst) and not os.path.isdir(dst):
+                    os.remove(dst)
+                shutil.copy2(src, dst, follow_symlinks=False)
+            copied.append(rel)
+        except (OSError, shutil.Error) as exc:
+            warn("could not copy %s into the sandbox home: %s" % (src, exc))
+    if copied:
+        info("copied into the sandbox home: %s" % ", ".join(copied))
+    return copied
+
+
+def cmd_sync_config(ctx):
+    if not ctx.dry_run:
+        ctx.sbx.ensure()
+    if not ctx.cfg.get("copy_from_host", "items", "").split():
+        info("nothing to copy: [copy_from_host] items is empty")
+        return 0
+    if not copy_from_host(ctx, overwrite=True) and not ctx.dry_run:
+        info("nothing copied (the [copy_from_host] items do not exist in %s)" % ctx.host.home)
+    return 0
+
+
 def prepare_session(ctx):
     if not shutil.which("bwrap"):
         raise CwrapError("bwrap (bubblewrap) is not installed; see `cwrap doctor`")
     if not ctx.dry_run:
         ctx.sbx.ensure()
+        copy_from_host(ctx)
         ensure_wrkbinds(ctx)
 
 
@@ -1523,13 +1594,9 @@ def cmd_init(ctx):
                                                     else "check (and if needed write)", ctx.sbx.etc))
         print("would run lib/sandbox/init-home.sh in the sandbox")
         return 0
-    if not os.path.exists(cfg_path):
-        example = os.path.join(ctx.repo, "config", "cwrap.ini.example")
-        os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
-        if os.path.exists(example):
-            shutil.copy(example, cfg_path)
-            info("wrote %s (edit it to add mounts etc.)" % cfg_path)
+    ensure_user_config(ctx, cfg_path)
     ctx.sbx.ensure()
+    copy_from_host(ctx)
     ensure_identity(ctx, force=getattr(a, "identity", False))
     info("sandbox root %s (%s), profile %s, home %s" % (ctx.sbx.base, ctx.sbx.reason, ctx.profile, ctx.sbx.home))
     rc, out, err = run_in_sandbox(ctx, ["/bin/bash", SANDBOX_LIB + "/init-home.sh"], timeout=900)
@@ -1540,8 +1607,114 @@ def cmd_init(ctx):
     return 0
 
 
+def ensure_user_config(ctx, cfg_path):
+    """~/.config/cwrap/cwrap.ini from the commented example, if there is none yet."""
+    if os.path.exists(cfg_path):
+        return
+    example = os.path.join(ctx.repo, "config", "cwrap.ini.example")
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    if os.path.exists(example):
+        shutil.copy(example, cfg_path)
+        info("wrote %s (edit it to add mounts etc.)" % cfg_path)
+
+
+INI_LINE = re.compile(r"^\s*([#;]\s*)?([^=\[\]#;]+?)\s*=")
+
+
+def ini_set_text(text, section, key, value):
+    """text of an INI file with section.key = value: replaces the active line, else adds the line
+    below a commented-out example of the key, else at the end of the section (or a new section).
+    Comments and the rest of the file stay as they are."""
+    lines = text.splitlines()
+    new = "%s = %s" % (key, value)
+    start = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*\[([^\]]+)\]", line)
+        if m:
+            if start is not None:
+                break
+            if m.group(1).strip().lower() == section:
+                start = i
+    if start is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return "\n".join(lines + ["", "[%s]" % section, new]) + "\n"
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^\s*\[", lines[i]):
+            end = i
+            break
+    commented = None
+    for i in range(start + 1, end):
+        m = INI_LINE.match(lines[i])
+        if m and m.group(2).strip().lower() == key:
+            if not m.group(1):
+                lines[i] = new
+                return "\n".join(lines) + "\n"
+            if commented is None:
+                commented = i
+    if commented is not None:
+        at = commented + 1
+    else:
+        at = end
+        while at > start + 1 and not lines[at - 1].strip():
+            at -= 1
+    lines.insert(at, new)
+    return "\n".join(lines) + "\n"
+
+
+def check_config_value(ctx, section, key, value):
+    """The value as it is written (or a CwrapError for a value cwrap would reject later)."""
+    host = ctx.host
+    if (section, key) == ("gui", "clipboard") and value not in ("both", "to-sandbox", "from-sandbox", "off"):
+        raise CwrapError("[gui] clipboard must be both, to-sandbox, from-sandbox or off")
+    if section == "sandbox" and key in ("root", "home") and value not in ("", "auto"):
+        path = expand_value(value, host)
+        if key == "root" and not os.path.isabs(path):
+            raise CwrapError("[sandbox] root must be an absolute path (or auto)")
+        if os.path.isabs(path):
+            real = os.path.realpath(path)
+            if real == os.path.realpath(host.home) or is_under(os.path.realpath(host.home), real):
+                raise CwrapError("%s is your real home (or contains it); the sandbox needs a directory "
+                                 "of its own" % path)
+    if section not in FREEFORM and (section not in KNOWN_KEYS or key not in KNOWN_KEYS[section]):
+        raise CwrapError("unknown setting [%s] %s (see: cwrap config show)" % (section, key))
+    return value
+
+
+def cmd_config_set(ctx, rest):
+    if len(rest) != 2 or "." not in rest[0]:
+        raise CwrapError("usage: cwrap [--profile NAME] config set SECTION.KEY VALUE   (e.g. gui.clipboard "
+                         "to-sandbox; with --profile it goes into that profile's file, else cwrap.ini)")
+    section, key = rest[0].split(".", 1)
+    section = section.strip().lower()
+    key = key.strip() if section in FREEFORM else key.strip().lower()
+    value = check_config_value(ctx, section, key, rest[1].strip())
+    if getattr(ctx.args, "profile", None):
+        path = profile_config_path(ctx.host, ctx.profile)
+        text = (open(path).read() if os.path.exists(path) else
+                "# cwrap profile %s (settings for this profile only; see cwrap config show)\n" % ctx.profile)
+    else:
+        path = user_config_path(ctx.host)
+        if not ctx.dry_run:
+            ensure_user_config(ctx, path)
+        text = open(path).read() if os.path.exists(path) else ""
+    new = ini_set_text(text, section, key, value)
+    if ctx.dry_run:
+        print("would set [%s] %s = %s in %s" % (section, key, value, path))
+        return 0
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as fh:
+        fh.write(new)
+    os.replace(path + ".new", path)
+    info("[%s] %s = %s in %s" % (section, key, value, path))
+    return 0
+
+
 def cmd_config(ctx):
     action = ctx.args.action or "show"
+    if action == "set":
+        return cmd_config_set(ctx, list(getattr(ctx.args, "rest", []) or []))
     if action == "show":
         print("; profile: %s%s" % (ctx.profile, "   (--config: debugging)" if ctx.cfg.debug_config else ""))
         print("; files (later wins): %s" % (", ".join(ctx.cfg.sources) or "built-in defaults only"))
@@ -1555,7 +1728,7 @@ def cmd_config(ctx):
         print("shared:  %s" % user_config_path(ctx.host))
         print("profile: %s" % ctx.cfg.profile_file)
         return 0
-    raise CwrapError("usage: cwrap config [show|path]")
+    raise CwrapError("usage: cwrap config [show | path | set SECTION.KEY VALUE]")
 
 
 def cmd_doctor(ctx):
@@ -1959,6 +2132,17 @@ def xpra_codenames(ctx):
     return names or [n for n in [os_codename(ctx.host)] if n]
 
 
+def xpra_codenames_note(ctx):
+    """Which distro releases admin fetch gets xpra for, and why (an empty value in a later config
+    layer silently undoes group.ini's list, so say where the value comes from)."""
+    names = " ".join(xpra_codenames(ctx)) or "none"
+    src = ctx.cfg.origin.get(("admin", "xpra_codenames"))
+    if (ctx.cfg.get("admin", "xpra_codenames", "") or "").split():
+        return "xpra for: %s ([admin] xpra_codenames in %s)" % (names, src)
+    why = ("emptied in %s" % src) if src and src != "<built-in>" else "not set"
+    return "xpra for: %s (this computer's release; [admin] xpra_codenames %s)" % (names, why)
+
+
 def latest_app(app, codename=None):
     return {"claude-desktop": latest_claude_desktop, "vscode": latest_vscode,
             "firefox": latest_firefox_esr}[app]() if app != "xpra" else latest_xpra(codename)
@@ -2093,6 +2277,7 @@ def cmd_admin(ctx):
             print("%-22s current %-14s %s" % (label, cur or "-", ("also: " + " ".join(v for v in vers if v != cur))
                                               if len(vers) > 1 else ""))
         print("install: %s" % ctx.repo)
+        print(xpra_codenames_note(ctx))
         return 0
     if action not in ("fetch", "prune"):
         raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] | prune [--keep N]]")
@@ -2111,6 +2296,8 @@ def cmd_admin(ctx):
         if bad:
             raise CwrapError("unknown app %s (known: %s, all)" % (", ".join(bad), ", ".join(FETCH_APPS)))
         rc = 0
+        if "xpra" in apps:
+            info(xpra_codenames_note(ctx))
         for app in apps:
             for code in (xpra_codenames(ctx) if app == "xpra" else [None]):
                 try:
@@ -2696,6 +2883,7 @@ def ensure_instance(ctx, quiet=False):
             raise CwrapError("%s is not installed; see `cwrap doctor`" % tool)
     _, svc_props = systemd_properties(ctx)
     ctx.sbx.ensure()
+    copy_from_host(ctx)
     p = instance_paths(ctx)
     svc, slc = unit_names(ctx.profile)
     systemctl(ctx, "reset-failed", svc)        # a failed earlier start keeps the name otherwise
@@ -2718,7 +2906,7 @@ def ensure_instance(ctx, quiet=False):
         info("starting the GUI instance of profile %s ..." % ctx.profile)
     argv = ["systemd-run", "--user", "--quiet", "--collect", "--unit=" + svc, "--slice=" + slc,
             "--description=cwrap GUI instance of profile %s" % ctx.profile,
-            "--working-directory=" + host.cwd(), "--setenv=CWRAP_ENV_FILE=" + envfile,
+            "--working-directory=" + ctx.sbx.home, "--setenv=CWRAP_ENV_FILE=" + envfile,
             "-p", "Type=notify", "-p", "NotifyAccess=main", "-p", "KillMode=mixed",
             "-p", "TimeoutStartSec=90", "-p", "TimeoutStopSec=30",
             "-p", "StandardOutput=append:" + p["log"], "-p", "StandardError=append:" + p["log"]]
@@ -2898,8 +3086,10 @@ def cmd_instance_supervisor(ctx):
     extra = [Op("bind", ctx.sbx.run, ctx.sbx.run, origin="run dir (mmap)")] \
         if is_under(ctx.sbx.run, "/run/user/%d" % host.uid) else []
     r, w = os.pipe()
+    # the instance outlives the command that started it: it never takes that command's directory
+    # (apps get theirs through join_argv's start_dir and make_visible)
     argv, binfo = build_bwrap_argv(ctx, "instance", ["/bin/bash", SANDBOX_LIB + "/instance-init.sh"],
-                                   interactive=False, use_cwd=True, extra_env=env, info_fd=w,
+                                   interactive=False, use_cwd=False, extra_env=env, info_fd=w,
                                    extra_ops=extra)
     bw = subprocess.Popen(argv, pass_fds=(w, lockfd), stdin=subprocess.DEVNULL)
     os.close(w)
@@ -3542,8 +3732,13 @@ commands:
                           (also in already running ones)
   wrkunbind NAME|--all    remove a live bind
   init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
+  sync-config             copy the [copy_from_host] files (e.g. ~/.config/mc) from your real home
+                          into the sandbox home again, overwriting
   doctor                  check the host and the sandbox
   config [show|path]      show the effective configuration (with the origin of each value)
+  config set SECTION.KEY VALUE
+                          change a setting in cwrap.ini (with --profile: in that profile's file),
+                          e.g. cwrap config set gui.clipboard to-sandbox
   menu [install|remove]   entries for Claude, VS Code and Firefox of the profile in your desktop's
                           application menu
   self-update [--from SRC]
@@ -3645,6 +3840,7 @@ def parse_args(argv):
         p.add_argument("--identity", action="store_true")
     if cmd == "config":
         p.add_argument("action", nargs="?")
+        p.add_argument("rest", nargs="*")
     if cmd == "wrkbind":
         p.add_argument("src", nargs="?")
         p.add_argument("name", nargs="?")
@@ -3725,6 +3921,8 @@ def main(argv=None):
             return cmd_self_update(ctx)
         if c == "menu":
             return cmd_menu(ctx)
+        if c == "sync-config":
+            return cmd_sync_config(ctx)
         if c == "_instance":
             return cmd_instance_supervisor(ctx)
         if c == "init":
