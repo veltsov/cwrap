@@ -62,6 +62,18 @@ class FakeHost(cw.LinuxHost):
     def timezone(self):
         return "Europe/Helsinki"
 
+    # systemd is never asked for real: calls are recorded; answers come from self.systemd
+    systemd = {}
+
+    def run(self, argv, timeout=60, input_text=None):
+        if argv and argv[0] in ("systemctl", "systemd-run"):
+            self.__dict__.setdefault("calls", []).append(list(argv))
+            for key, answer in self.systemd.items():
+                if key in " ".join(argv):
+                    return answer
+            return 0, "", ""
+        return super().run(argv, timeout, input_text)
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -143,14 +155,137 @@ class ConfigTest(Base):
 
     def test_relative_and_tmpfs_paths(self):
         ctx = self.ctx(ini="home = h\ntmp = tmpfs\nvar = /abs/var\n")
-        self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "h"))
+        self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "default", "h"))
         self.assertIsNone(ctx.sbx.tmp)
         self.assertEqual(ctx.sbx.var, "/abs/var")
 
     def test_profile_dirs(self):
         ctx = self.ctx(argv=("--dry-run", "--profile", "lab", "shell"))
-        self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "profiles", "lab", "home"))
+        self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "lab", "home"))
         self.assertTrue(ctx.sbx.run.endswith("/cwrap/lab"))
+        self.assertTrue(ctx.sbx.wrkbind.endswith("/cwrap/lab/wrkbind"))
+
+
+class ProfileTest(Base):
+    """Profile selection and layering without --config (the normal case)."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = FakeHost(self.tmp)
+        self.host.env["CWRAP_GROUP_CONFIG"] = os.path.join(self.tmp, "group.ini")
+        self.cdir = os.path.join(self.host.home, ".config", "cwrap")
+        os.makedirs(os.path.join(self.cdir, "profiles"))
+
+    def write(self, rel, text):
+        path = os.path.join(self.tmp, rel) if rel == "group.ini" else os.path.join(self.cdir, rel)
+        with open(path, "w") as fh:
+            fh.write(text)
+        return path
+
+    def load(self, *argv):
+        args = cw.parse_args(list(argv) + ["shell"])
+        cfg = cw.load_config(self.host, args)
+        return cfg, cw.Context(self.host, cfg, args)
+
+    def test_selection_order(self):
+        self.write("profiles/lab.ini", "")
+        self.write("profiles/env.ini", "")
+        self.write("profiles/cli.ini", "")
+        self.assertEqual(self.load()[0].profile, "default")
+        self.write("cwrap.ini", "[general]\nprofile = lab\n")
+        self.assertEqual(self.load()[0].profile, "lab")
+        self.host.env["CWRAP_PROFILE"] = "env"
+        self.assertEqual(self.load()[0].profile, "env")
+        self.assertEqual(self.load("--profile", "cli")[0].profile, "cli")
+
+    def test_group_default_profile(self):
+        self.write("profiles/lab.ini", "")
+        self.write("group.ini", "[general]\nprofile = lab\n")
+        self.assertEqual(self.load()[0].profile, "lab")
+
+    def test_missing_profile_file(self):
+        with self.assertRaises(cw.CwrapError):
+            self.load("--profile", "typo")
+        cfg, ctx = self.load()                       # default needs no file
+        self.assertEqual(ctx.sbx.home, os.path.join(self.host.home, "cwrap", "default", "home"))
+
+    def test_layers_and_opt_out(self):
+        self.write("group.ini", "[gui]\nborder = red,1\nclipboard = off\n")
+        self.write("cwrap.ini", "[gui]\nclipboard = to-sandbox\n[mounts]\n/data = ro\n")
+        self.write("profiles/lab.ini", "[gui]\nborder = blue,3\n")
+        cfg, _ = self.load("--profile", "lab")
+        self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard")), ("blue,3", "to-sandbox"))
+        self.assertEqual(cfg.get("mounts", "/data"), "ro")
+        self.write("profiles/lab.ini", "[profile]\ninclude_user_config = no\n")
+        cfg, _ = self.load("--profile", "lab")
+        self.assertEqual(cfg.get("gui", "clipboard"), "off")         # from group.ini only
+        self.assertEqual(cfg.get("mounts", "/data", None), None)
+
+    def test_general_profile_in_profile_file_is_flagged(self):
+        self.write("profiles/lab.ini", "[general]\nprofile = other\n")
+        cfg, _ = self.load("--profile", "lab")
+        self.assertTrue(any("only works in cwrap.ini" in p for p in cfg.problems))
+
+    def test_config_layers(self):
+        self.write("group.ini", "[gui]\nborder = red,1\n")
+        self.write("cwrap.ini", "[gui]\nclipboard = off\n")
+        dbg = self.write("profiles/dbg.ini", "[gui]\nxpra_min = 6\n")
+        cfg, _ = self.load("--config", dbg)
+        self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard"), cfg.get("gui", "xpra_min")),
+                         ("red,1", "off", "6"))
+        self.assertTrue(cfg.debug_config)
+        cfg, _ = self.load("--config", dbg, "--config-layer", "user")
+        self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard")), ("red,1", "both"))
+        cfg, _ = self.load("--config", dbg, "--config-layer", "all")
+        self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard")), ("magenta,2", "both"))
+
+    def hold(self, ctx_or_dir, dirs):
+        """Pretend a sandbox of that profile runs: hold its active.lock, write its dirs.json."""
+        d = ctx_or_dir
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "dirs.json"), "w") as fh:
+            import json
+            json.dump(dirs, fh)
+        fd = os.open(os.path.join(d, "active.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        self.addCleanup(os.close, fd)
+
+    def test_collision_with_other_running_profile(self):
+        self.write("profiles/lab.ini", "")
+        _, ctx = self.load()
+        other = os.path.join(ctx.sbx.run_base, "lab")
+        self.hold(other, {"home": os.path.join(self.tmp, "elsewhere", "home"), "tmp": None, "var": None})
+        cw.check_running(ctx)                                    # different dirs: fine
+        self.hold(other, {"home": os.path.dirname(ctx.sbx.home), "tmp": None, "var": None})
+        with self.assertRaises(cw.CwrapError) as cm:             # their home contains ours
+            cw.check_running(ctx)
+        self.assertIn("profile lab is running", str(cm.exception))
+
+    def test_same_profile_running(self):
+        _, ctx = self.load()
+        self.hold(ctx.sbx.run, ctx.sbx.dirs())
+        cw.check_running(ctx)                                    # more sessions of one profile: fine
+        dbg = self.write("profiles/dbg.ini", "")
+        _, dctx = self.load("--config", dbg)
+        with self.assertRaises(cw.CwrapError):                   # --config: refused
+            cw.check_running(dctx)
+
+    def test_take_profile_lock_records_dirs(self):
+        _, ctx = self.load()
+        ctx.sbx.ensure()
+        fd = cw.take_profile_lock(ctx)
+        self.addCleanup(os.close, fd)
+        self.assertEqual([n for n, _ in cw.running_profiles(ctx)], ["default"])
+
+    def test_ask_keyring_password(self):
+        self.write("cwrap.ini", "[profile]\nask_keyring_password = yes\n")
+        _, ctx = self.load()
+        self.assertIsNone(cw.sandbox_keyring_password(ctx)[0])
+        self.assertEqual(cw.gui_env(ctx)["CWRAP_KEYRING"], "ask")
+        self.write("cwrap.ini", "")
+        _, ctx = self.load()
+        self.assertEqual(cw.gui_env(ctx)["CWRAP_KEYRING"], "password")
 
 
 class MountParseTest(Base):
@@ -228,7 +363,7 @@ class CwdTest(Base):
         self.assertEqual(start, ssh)
 
     def test_inside_sandbox_home(self):
-        d = self.mkdir("sbx", "home", "wrk", "x")
+        d = self.mkdir("sbx", "default", "home", "wrk", "x")
         m, chdir, start, ctx = self.plan(d)
         self.assertIsNone(m)
         self.assertEqual(start, ctx.host.home + "/wrk/x")
@@ -255,7 +390,7 @@ class CwdTest(Base):
         src = self.mkdir("docs")
         sub = self.mkdir("docs", "a")
         xrd = os.path.join(self.tmp, "xrd")
-        mi = ("100 50 0:77 / %s/cwrap/wrkbind/papers rw,nosuid,nodev - fuse %s rw\n" % (xrd, src))
+        mi = ("100 50 0:77 / %s/cwrap/default/wrkbind/papers rw,nosuid,nodev - fuse %s rw\n" % (xrd, src))
         ctx = self.ctx(cwd=sub, mountinfo=mi)
         self.assertEqual(cw.wrkbind_mounts(ctx), {"papers": src})
         mounts, chdir, start = cw.collect_mounts(ctx)
@@ -344,6 +479,249 @@ class ArgvTest(Base):
     def test_command_tail(self):
         argv, _ = cw.build_bwrap_argv(self.ctx(), "run", ["make", "-j4"], interactive=False)
         self.assertEqual(argv[-4:], ["/bin/bash", "/run/cwrap/lib/entry.sh", "make", "-j4"])
+
+
+class GuiTest(Base):
+    def apps(self, ctx):
+        ctx.apps = self.mkdir("apps")
+        return ctx.apps
+
+    def put_app(self, apps, rel, ver, files):
+        d = os.path.join(apps, *rel.split("/"))
+        os.makedirs(os.path.join(d, ver), exist_ok=True)
+        with open(os.path.join(d, "current"), "w") as fh:
+            fh.write(ver + "\n")
+        for f in files:
+            p = os.path.join(d, ver, f)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(p, 0o755)
+
+    def test_app_paths_inside(self):
+        ctx = self.ctx()
+        apps = self.apps(ctx)
+        self.assertIsNone(cw.desktop_bin(ctx))
+        self.put_app(apps, "claude-desktop", "6.1", ["usr/lib/claude-desktop/claude-desktop"])
+        self.put_app(apps, "vscode", "1.2", ["VSCode-linux-x64/bin/code"])
+        self.assertEqual(cw.desktop_bin(ctx), "/run/cwrap/apps/claude-desktop/6.1/usr/lib/claude-desktop/claude-desktop")
+        self.assertEqual(cw.code_dir(ctx), "/run/cwrap/apps/vscode/1.2/VSCode-linux-x64")
+
+    def test_firefox_detection(self):
+        snapwrap = os.path.join(self.tmp, "ff-snap")
+        with open(snapwrap, "w") as fh:
+            fh.write("#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n")
+        real = os.path.join(self.tmp, "ff-real")
+        with open(real, "wb") as fh:
+            fh.write(b"\x7fELF....")
+        self.assertFalse(cw.host_firefox_usable(snapwrap))
+        self.assertTrue(cw.host_firefox_usable(real))
+        self.assertFalse(cw.host_firefox_usable(os.path.join(self.tmp, "none")))
+        ctx = self.ctx(ini="[browser]\norder = bundled\n")
+        apps = self.apps(ctx)
+        self.assertIsNone(cw.firefox_path(ctx))
+        self.put_app(apps, "firefox", "161.0", ["firefox/firefox"])
+        self.assertEqual(cw.firefox_path(ctx), "/run/cwrap/apps/firefox/161.0/firefox/firefox")
+
+    def test_xpra_bundled_and_minimum(self):
+        class OldXpraHost(FakeHost):
+            def which(self, name):
+                return "/usr/bin/xpra" if name == "xpra" else super().which(name)
+
+            def run(self, argv, timeout=60, input_text=None):
+                if argv[:2] == ["xpra", "--version"]:
+                    return 0, "xpra v3.1-r0\n", ""
+                return super().run(argv, timeout, input_text)
+
+            def read_file(self, path):
+                if path == "/etc/os-release":
+                    return 'NAME="Ubuntu"\nVERSION_CODENAME=jammy\n'
+                return super().read_file(path)
+
+        ctx = self.ctx(host=OldXpraHost(self.tmp))
+        apps = self.apps(ctx)
+        with self.assertRaises(cw.CwrapError) as cm:
+            cw.find_xpra(ctx)
+        self.assertIn("older than 5", str(cm.exception))
+        self.put_app(apps, "xpra/jammy", "7.0", ["usr/bin/xpra"])
+        xp = cw.find_xpra(ctx)
+        self.assertEqual((xp["kind"], xp["root"]), ("bundled", "/run/cwrap/apps/xpra/jammy/7.0"))
+        self.assertTrue(xp["host_env"]["PYTHONPATH"].endswith("/usr/lib/python3/dist-packages"))
+        ctx.cfg.set("gui", "xpra_min", "3")
+        self.assertEqual(cw.find_xpra(ctx)["kind"], "host")
+
+    def test_gui_env(self):
+        ctx = self.ctx(ini="[gui]\ndisplay = :120\nclipboard = to-sandbox\n")
+        env = cw.gui_env(ctx)
+        self.assertEqual(env["DISPLAY"], ":120")
+        self.assertTrue(env["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:path=/run/user/"))
+        self.assertTrue(env["XAUTHORITY"].startswith("/run/user/"))
+        self.assertEqual(env["CWRAP_CLIPBOARD"], "to-sandbox")
+        for bad in ("[gui]\nclipboard = sometimes\n", "[gui]\ndisplay = x\n"):
+            with self.assertRaises(cw.CwrapError):
+                cw.gui_env(self.ctx(ini=bad))
+
+    def test_instance_mmap_bind_not_hidden(self):
+        ctx = self.ctx()
+        run = "/run/user/%d/cwrap/default" % ctx.host.uid
+        extra = [cw.Op("bind", run, ctx.sbx.run, origin="mmap")]
+        argv, info = cw.build_bwrap_argv(ctx, "instance", ["true"], interactive=False, extra_ops=extra,
+                                         info_fd=5)
+        self.assertEqual(cw.hidden_ops(info["ops"]), [])
+        self.assertEqual(argv[argv.index("--info-fd") + 1], "5")
+
+    def test_visible_path(self):
+        ctx = self.ctx()
+        data = self.mkdir("data", "sub")
+        inst = {"mounts": [[os.path.join(self.tmp, "data"), "/d"]]}
+        self.assertEqual(cw.visible_path(ctx, inst, data), "/d/sub")
+        inside_home = self.mkdir("sbx", "default", "home", "wrk")
+        self.assertEqual(cw.visible_path(ctx, inst, inside_home), ctx.host.home + "/wrk")
+        self.assertEqual(cw.visible_path(ctx, inst, "/usr/share"), "/usr/share")
+        self.assertIsNone(cw.visible_path(ctx, inst, self.mkdir("elsewhere")))
+
+    def test_code_args(self):
+        self.assertEqual(cw.code_path_args(["-n", "a.py", "--locale", "fi", "b"]), [1, 4])
+        self.assertEqual(cw.code_path_args(["--diff", "a", "b"]), [1, 2])
+        with self.assertRaises(cw.CwrapError):
+            cw.code_path_args(["--user-data-dir", "/x"])
+        self.assertEqual(cw.split_goto("/nonexistent/x.py:12:3"), ("/nonexistent/x.py", ":12:3"))
+
+    def test_browser_url(self):
+        self.assertEqual(cw.browser_url("claude.ai/login"), "https://claude.ai/login")
+        self.assertEqual(cw.browser_url(" https://x.org/a?b=1 "), "https://x.org/a?b=1")
+        for bad in ("file:///etc/passwd", "javascript:alert(1)", "-x", "two words", ""):
+            self.assertIsNone(cw.browser_url(bad), bad)
+
+    def test_keyring_password_file_mode(self):
+        ctx = self.ctx(argv=("shell",), ini="[desktop]\nkeyring = file\n")
+        self.assertTrue(cw.keyring_password_file(ctx).startswith(self.tmp))    # never the real config
+        pw, where = cw.sandbox_keyring_password(ctx)
+        self.assertEqual(len(pw), 43)
+        self.assertEqual(oct(os.stat(where).st_mode & 0o777), "0o600")
+        self.assertEqual(cw.sandbox_keyring_password(ctx)[0], pw)
+        self.assertIsNone(cw.sandbox_keyring_password(self.ctx(ini="[desktop]\nkeyring = off\n"))[0])
+
+    def test_no_display_is_an_error(self):
+        ctx = self.ctx()
+        ctx.dry_run = False
+        ctx.host.env.pop("DISPLAY", None)
+        with self.assertRaisesRegex(cw.CwrapError, "DISPLAY is not set"):
+            cw.ensure_instance(ctx)
+
+    def test_gui_commands_parse(self):
+        a = cw.parse_args(["browser", "--clipboard"])
+        self.assertTrue(a.from_clipboard)
+        a = cw.parse_args(["--profile", "lab", "code", "-n", "x.py"])
+        self.assertEqual((a.cmd, a.prog_args, a.global_argv), ("code", ["-n", "x.py"], ["--profile", "lab"]))
+        a = cw.parse_args(["--gui", "run", "xeyes"])
+        self.assertTrue(a.gui)
+        self.assertEqual(cw.parse_args(["stop", "--all"]).all, True)
+
+
+class SystemdTest(Base):
+    def test_properties_split_between_slice_and_service(self):
+        ctx = self.ctx(ini="[systemd]\nMemoryMax = 8G\nTasksMax = 2000\nCPUQuota = 200%\n"
+                           "RuntimeMaxSec = 12h\nNice = 5\nMemoryDenyWriteExecute = no\n"
+                           "IOSchedulingClass = idle\nOOMScoreAdjust =\n")
+        slc, svc = cw.systemd_properties(ctx)
+        self.assertEqual(slc, ["MemoryMax=8G", "TasksMax=2000", "CPUQuota=200%"])
+        self.assertEqual(svc, ["RuntimeMaxSec=12h", "Nice=5", "MemoryDenyWriteExecute=no",
+                               "IOSchedulingClass=idle"])
+
+    def test_reserved_and_bad_keys(self):
+        for ini, msg in (("KillMode = process", "set by cwrap"), ("ExecStart = /bin/true", "set by cwrap"),
+                         ("memorymax = 1G", "not a systemd setting")):
+            with self.assertRaisesRegex(cw.CwrapError, msg):
+                cw.systemd_properties(self.ctx(ini="[systemd]\n" + ini + "\n"))
+
+    def test_unit_names(self):
+        self.assertEqual(cw.unit_names("lab-gpu"), ("cwrap-lab-gpu.service", "cwrap-lab\\x2dgpu.slice"))
+
+    def test_group_value_can_be_unset(self):
+        ctx = self.ctx(ini="[systemd]\nMemoryMax =\n")
+        self.assertEqual(cw.systemd_properties(ctx), ([], []))
+
+    def gui_ctx(self, ini=""):
+        ctx = self.ctx(argv=("desktop",), ini="[desktop]\nkeyring = off\n" + ini)
+        ctx.host.env["DISPLAY"] = ":0"
+        ctx.host.which = lambda name: "/usr/bin/" + name
+        return ctx
+
+    def test_instance_starts_as_transient_service(self):
+        ctx = self.gui_ctx("[systemd]\nMemoryMax = 8G\nRuntimeMaxSec = 12h\n")
+        ctx.host.systemd = {"systemd-run --user --quiet": (1, "", "boom")}
+        orig = cw.find_xpra
+        cw.find_xpra = lambda c: {"root": None}
+        try:
+            with self.assertRaisesRegex(cw.CwrapError, "did not start \\(boom"):
+                cw.ensure_instance(ctx, quiet=True)
+        finally:
+            cw.find_xpra = orig
+        calls = ctx.host.calls
+        setprop = [c for c in calls if "set-property" in c]
+        self.assertEqual(setprop, [["systemctl", "--user", "set-property", "--runtime", "cwrap-default.slice",
+                                    "MemoryMax=8G"]])
+        run = [c for c in calls if c[0] == "systemd-run"][0]
+        for arg in ("--unit=cwrap-default.service", "--slice=cwrap-default.slice", "Type=notify",
+                    "KillMode=mixed", "RuntimeMaxSec=12h"):
+            self.assertIn(arg, run)
+        self.assertNotIn("MemoryMax=8G", run)
+        self.assertEqual(run[-3:], ["--profile", "default", "_instance"])
+        # the environment goes through a private file, removed again
+        self.assertFalse(any(a.startswith("DISPLAY") for a in run))
+        envarg = [a for a in run if a.startswith("--setenv=CWRAP_ENV_FILE=")][0]
+        self.assertIn(str(os.getpid()), envarg)
+        self.assertFalse(os.path.exists(envarg.split("=", 2)[2]))
+
+    def test_read_instance_needs_active_unit_with_its_supervisor(self):
+        ctx = self.gui_ctx()
+        ctx.sbx.ensure()
+        with open(cw.instance_paths(ctx)["json"], "w") as fh:
+            fh.write('{"pid": 7, "supervisor": 42, "home": "%s"}' % ctx.sbx.home)
+        orig = cw.pid_is_bwrap
+        cw.pid_is_bwrap = lambda pid: True
+        try:
+            ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=42\nActiveState=active\n", "")}
+            self.assertEqual(cw.read_instance(ctx)["pid"], 7)
+            ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=43\nActiveState=active\n", "")}
+            self.assertIsNone(cw.read_instance(ctx))
+            ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=0\nActiveState=inactive\n", "")}
+            self.assertIsNone(cw.read_instance(ctx))
+        finally:
+            cw.pid_is_bwrap = orig
+
+    def test_stop_uses_systemctl(self):
+        ctx = self.ctx(argv=("stop",))
+        ctx.host.systemd = {"show cwrap-default.service": (0, "ActiveState=active\nMainPID=42\n", "")}
+        cw.cmd_stop(ctx)
+        self.assertIn(["systemctl", "--user", "stop", "cwrap-default.service"], ctx.host.calls)
+
+    def test_instance_env_file(self):
+        saved = dict(os.environ)
+        path = os.path.join(self.tmp, "env.json")
+        with open(path, "w") as fh:
+            fh.write('{"DISPLAY": ":7", "HOME": "/h"}')
+        try:
+            os.environ["CWRAP_ENV_FILE"] = path
+            os.environ["NOTIFY_SOCKET"] = "@/x"
+            cw.load_instance_env()
+            self.assertEqual(dict(os.environ), {"DISPLAY": ":7", "HOME": "/h"})
+            self.assertEqual(cw._NOTIFY_SOCKET, "@/x")
+            self.assertFalse(os.path.exists(path))
+            os.environ["CWRAP_ENV_FILE"] = path          # gone: refuse rather than run with systemd's env
+            with self.assertRaises(cw.CwrapError):
+                cw.load_instance_env()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+            cw._NOTIFY_SOCKET = None
+
+    def test_session_argv_in_profile_scope(self):
+        ctx = self.ctx()
+        pre = cw.scope_argv(ctx, "shell")
+        self.assertEqual(pre[:3], ["systemd-run", "--user", "--scope"])
+        self.assertIn("--slice=cwrap-default.slice", pre)
 
 
 class ArgParseTest(unittest.TestCase):

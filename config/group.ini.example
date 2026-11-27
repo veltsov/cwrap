@@ -11,3 +11,9 @@ local_candidates = /l/$USER /var/tmp/$USER
 /m/phys/rota/programs = ro
 /m/phys/rota/software = ro
 /m/scicomp            = ro
+
+[systemd]
+# limits per profile and user, e.g. on shared experiment-control computers
+# (on Ubuntu 22.04 only Memory* and TasksMax take effect; CPU/IO need delegation by the admin)
+# MemoryMax = 75%
+# TasksMax = 4000

@@ -21,11 +21,14 @@ import fcntl
 import glob
 import grp
 import hashlib
+import json
 import os
 import pwd
 import re
+import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -67,16 +70,30 @@ NSS_DROP = {"sss", "winbind", "ldap", "nis", "nisplus", "hesiod"}
 TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vscode-ipc-*.sock",
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
-COMMANDS = ["shell", "run", "claude", "init", "doctor", "wrkbind", "wrkunbind", "config", "version", "help"]
-PASSTHRU_COMMANDS = {"run", "claude"}
+COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init",
+            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance"]
+PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
 DEFAULT_CONFIG = """
+[general]
+# profile used when neither --profile nor $CWRAP_PROFILE is given (honoured in group.ini and cwrap.ini)
+profile = default
+
+[profile]
+# no: this profile does not include ~/.config/cwrap/cwrap.ini (only group.ini and the profile file)
+include_user_config = yes
+# yes: the sandbox keyring asks for its password in a dialog; nothing is generated or stored on the
+# host (for shared computers)
+ask_keyring_password = no
+
 [sandbox]
-# where the sandbox lives: auto = ~/cwrap, or local disk (local_candidates) when the home is on NFS
+# where sandboxes live: auto = ~/cwrap, or local disk (local_candidates) when the home is on NFS;
+# each profile gets <root>/<profile>/
 root = auto
 local_candidates = /l/$USER /var/tmp/$USER
-# sandbox home, /tmp and /var: a path relative to root (per profile), an absolute path, or tmpfs
+# sandbox home, /tmp and /var: a path relative to <root>/<profile>, an absolute path, or tmpfs
+# (tmp and var only). Two running profiles may never share them.
 home = home
 tmp = tmp
 var = tmpfs
@@ -95,6 +112,33 @@ mode = host
 mode = off
 # extra read-only host directories for GPU work, e.g. /opt/cuda
 mounts =
+
+[gui]
+# xpra: auto (host xpra if at least xpra_min, else the copy in <install>/apps/xpra) | host | bundled
+xpra = auto
+xpra_min = 5
+# display number of the sandbox X server (inside the sandbox only)
+display = 100
+# clipboard between the sandbox and your desktop: both | to-sandbox | from-sandbox | off
+clipboard = both
+# colored frame around sandbox windows (xpra --border), or off
+border = magenta,2
+client_args =
+server_args =
+
+[desktop]
+# Chromium's own sandbox inside cwrap: auto (if nested user namespaces work) | yes (= --no-sandbox) | no
+no_sandbox = auto
+# sandbox keyring password: auto (host keyring, else a file) | file | off (no keyring, basic store)
+keyring = auto
+
+[code]
+# VS Code secret storage: auto (sandbox keyring if available) | gnome-libsecret | basic
+password_store = auto
+
+[browser]
+# which Firefox the sandbox uses, first usable wins: host (a real /usr/bin/firefox) | bundled
+order = host bundled
 
 [shell]
 # login shell inside the sandbox: auto = the user's shell from passwd (if present), else bash
@@ -118,9 +162,15 @@ copy_identity = yes
 [wrkbind]
 
 [env]
+
+[systemd]
+# systemd settings for the profile, e.g.  MemoryMax = 8G   TasksMax = 2000   RuntimeMaxSec = 12h
+# Resource limits (Memory*, Tasks*, CPU*, IO*, ...) apply to the profile's slice cwrap-PROFILE.slice:
+# the GUI instance, its apps and shells together. Other settings apply to the GUI instance service
+# cwrap-PROFILE.service. An empty value unsets a setting of a lower layer (group.ini).
 """
 
-FREEFORM = ("links", "mounts", "wrkbind", "env")
+FREEFORM = ("links", "mounts", "wrkbind", "env", "systemd")
 KNOWN_KEYS = {}
 _cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
 _cp.read_string(DEFAULT_CONFIG)
@@ -437,8 +487,10 @@ class SandboxPaths:
         self.base = base                       # sandbox root (shared by all profiles)
         self.profile = profile
         self.reason = reason
-        self.pdir = base if profile == "default" else os.path.join(base, "profiles", profile)
+        self.pdir = os.path.join(base, profile)            # default places of this profile's dirs
         self.home = self._sub(cfg.get("sandbox", "home", "home"), host, "home")
+        if self.home is None:
+            raise CwrapError("[sandbox] home cannot be tmpfs")
         self.tmp = self._sub(cfg.get("sandbox", "tmp", "tmp"), host, "tmp")
         self.var = self._sub(cfg.get("sandbox", "var", "tmpfs"), host, "var")
         self.state = os.path.join(base, ".cwrap")          # launcher state shared by profiles
@@ -446,7 +498,11 @@ class SandboxPaths:
         rd = host.runtime_dir()
         self.run_base = os.path.join(rd, "cwrap")
         self.run = os.path.join(self.run_base, profile)    # -> /run/cwrap
-        self.wrkbind = os.path.join(self.run_base, "wrkbind")  # -> /wrk
+        self.wrkbind = os.path.join(self.run, "wrkbind")   # -> /wrk (live binds of this profile)
+
+    def dirs(self):
+        """The directories that belong to this profile alone."""
+        return {"home": self.home, "tmp": self.tmp, "var": self.var}
 
     def _sub(self, value, host, what):
         v = (value or "").strip()
@@ -500,23 +556,84 @@ def user_config_dir(host):
 
 
 def user_config_path(host, args=None):
-    explicit = getattr(args, "config", None) if args is not None else None
-    return explicit or host.env.get("CWRAP_CONFIG") or os.path.join(user_config_dir(host), "cwrap.ini")
+    """~/.config/cwrap/cwrap.ini: included in every profile (unless it opts out)."""
+    return os.path.join(user_config_dir(host), "cwrap.ini")
+
+
+def profile_config_path(host, name):
+    return os.path.join(user_config_dir(host), "profiles", name + ".ini")
 
 
 def group_config_path(host):
     return host.env.get("CWRAP_GROUP_CONFIG") or os.path.join(repo_dir(), "group.ini")
 
 
+def _peek(path, section, key):
+    """A single value from one INI file (None if absent), without merging."""
+    if not path or not os.path.isfile(path):
+        return None
+    cp = _new_parser()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cp.read_file(fh, source=path)
+    except (configparser.Error, OSError, UnicodeDecodeError) as exc:
+        raise CwrapError("cannot read config %s: %s" % (path, exc))
+    for sec in cp.sections():
+        if sec.strip().lower() == section:
+            for k, v in cp.items(sec, raw=True):
+                if k.strip().lower() == key:
+                    return v.strip()
+    return None
+
+
+def _falsy(v):
+    return (v or "").strip().lower() in ("0", "no", "false", "off")
+
+
 def load_config(host, args):
-    cfg = Config()
-    cfg.load_file(group_config_path(host))
+    """Merge the configuration of the selected profile. Sets cfg.profile and cfg.debug_config.
+
+    Layers: built-in < group.ini < cwrap.ini (unless [profile] include_user_config = no) <
+    profiles/NAME.ini < command line. --config FILE (debugging) replaces the profile file
+    (--config-layer profile), cwrap.ini and the profile file (user), or everything but the built-in
+    defaults (all)."""
     explicit = getattr(args, "config", None)
-    cfg.load_file(user_config_path(host, args), required=bool(explicit))
-    profile = getattr(args, "profile", None)
-    if profile and profile != "default":
-        cfg.load_file(os.path.join(user_config_dir(host), "profiles", profile + ".ini"))
+    layer = getattr(args, "config_layer", None) or "profile"
+    if layer not in ("profile", "user", "all"):
+        raise CwrapError("--config-layer must be profile, user or all")
+    if explicit and not os.path.isfile(explicit):
+        raise CwrapError("config file not found: %s" % explicit)
+    group, user = group_config_path(host), user_config_path(host)
+    use_group = not (explicit and layer == "all")
+    # profile name: --profile > $CWRAP_PROFILE > [general] profile (group.ini, cwrap.ini) > default
+    name = getattr(args, "profile", None) or host.env.get("CWRAP_PROFILE")
+    if not name:
+        name = "default"
+        for path in ([group] if use_group else []) + ([user] if not (explicit and layer in ("user", "all")) else []):
+            v = _peek(path, "general", "profile")
+            if v:
+                name = v
+    if not re.match(r"^[A-Za-z0-9_.-]+$", name) or name in (".", ".."):
+        raise CwrapError("invalid profile name '%s' (letters, digits and _ . - only)" % name)
+    pfile = explicit if explicit else profile_config_path(host, name)
+    if not explicit and not os.path.isfile(pfile) and name != "default":
+        raise CwrapError("profile '%s' does not exist (create %s)" % (name, pfile))
+    include_user = not _falsy(_peek(pfile, "profile", "include_user_config"))
+
+    cfg = Config()
+    if use_group:
+        cfg.load_file(group)
+    if not explicit or layer == "profile":
+        if include_user:
+            cfg.load_file(user)
+    cfg.load_file(pfile, required=bool(explicit))
+    src = cfg.origin.get(("general", "profile"))
+    if src and src not in ("<built-in>", group, user):
+        cfg.problems.append("%s: [general] profile only works in cwrap.ini or group.ini" % src)
     apply_cli_overrides(cfg, args)
+    cfg.profile = name
+    cfg.profile_file = pfile
+    cfg.debug_config = bool(explicit)
     return cfg
 
 
@@ -536,9 +653,7 @@ class Context:
         self.host = host
         self.cfg = cfg
         self.args = args
-        self.profile = getattr(args, "profile", None) or "default"
-        if not re.match(r"^[A-Za-z0-9_.-]+$", self.profile):
-            raise CwrapError("invalid profile name '%s'" % self.profile)
+        self.profile = getattr(cfg, "profile", None) or "default"
         self.sbx = resolve_sandbox_root(cfg, host, self.profile)
         self.dry_run = getattr(args, "dry_run", False)
         self.force = getattr(args, "force", False)
@@ -567,6 +682,9 @@ class Context:
             raise CwrapError("[network] mode must be host or none (got '%s'; isolated is not "
                              "implemented yet)" % mode)
         return mode
+
+    def ask_keyring_password(self):
+        return self.cfg.getbool("profile", "ask_keyring_password", False)
 
     def hostname(self):
         h = self.cfg.get("sandbox", "hostname", "").strip()
@@ -671,10 +789,14 @@ def is_system_dir(path):
 
 
 def wrkbind_mounts(ctx):
-    """Active live binds: {name: source} from the host mount table."""
+    """Active live binds of the profile: {name: source} from the host mount table."""
+    return wrkbind_mounts_in(ctx.host, ctx.sbx.wrkbind)
+
+
+def wrkbind_mounts_in(host, wrkbind_dir):
     res = {}
-    base = ctx.sbx.wrkbind.rstrip("/") + "/"
-    for mp, fstype, source in ctx.host.mounts():
+    base = wrkbind_dir.rstrip("/") + "/"
+    for mp, fstype, source in host.mounts():
         if mp.startswith(base) and "/" not in mp[len(base):] and fstype.startswith("fuse"):
             res[mp[len(base):]] = source
     return res
@@ -1001,7 +1123,7 @@ def gpu_ops(ctx):
     return res
 
 
-def sandbox_ops(ctx, mounts, links, etc_dir):
+def sandbox_ops(ctx, mounts, links, etc_dir, extra_ops=()):
     host, sbx = ctx.host, ctx.sbx
     ops = system_ops(ctx, etc_dir)
     ops.append(Op("tmpfs", "/run"))
@@ -1022,6 +1144,7 @@ def sandbox_ops(ctx, mounts, links, etc_dir):
         ops.extend(gpu_ops(ctx))
     for m in mounts:
         ops.append(Op("bind" if m.mode == "rw" else "ro-bind", m.dst, m.src, origin=m.origin))
+    ops.extend(extra_ops)
     return order_ops(ops, links)
 
 
@@ -1086,15 +1209,18 @@ def namespace_args(ctx, interactive):
     return a
 
 
-def build_bwrap_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra_env=None):
-    """Complete bwrap command line for a standalone session. Returns (argv, info dict)."""
+def build_bwrap_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra_env=None,
+                     info_fd=None, extra_ops=()):
+    """Complete bwrap command line for a session or the GUI instance. Returns (argv, info dict)."""
     if interactive is None:
         interactive = sys.stdin.isatty()
     mounts, chdir, start_dir = collect_mounts(ctx, use_cwd)
     links = parse_links(ctx)
     etc_dir = ensure_identity(ctx)
-    ops = sandbox_ops(ctx, mounts, links, etc_dir)
+    ops = sandbox_ops(ctx, mounts, links, etc_dir, extra_ops)
     argv = ["bwrap"] + namespace_args(ctx, interactive)
+    if info_fd is not None:
+        argv += ["--info-fd", str(info_fd)]
     for op in ops:
         argv += op.args()
     env = session_env(ctx, kind)
@@ -1138,9 +1264,77 @@ def clean_tmp(ctx, mode):
         debug("removed %d stale /tmp entries" % len(victims))
 
 
+def lock_held(path):
+    """True if some process holds a flock on `path` (that we cannot take exclusively)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def running_profiles(ctx):
+    """[(profile, dirs)] of all profiles with at least one running sandbox."""
+    res = []
+    try:
+        names = sorted(os.listdir(ctx.sbx.run_base))
+    except OSError:
+        return res
+    for name in names:
+        d = os.path.join(ctx.sbx.run_base, name)
+        if not lock_held(os.path.join(d, "active.lock")):
+            continue
+        try:
+            with open(os.path.join(d, "dirs.json")) as fh:
+                dirs = json.load(fh)
+        except (OSError, ValueError):
+            dirs = {}
+        res.append((name, dirs))
+    return res
+
+
+def dirs_overlap(mine, theirs):
+    """[(my key, their key, their path)] where a directory equals, contains or lies inside another."""
+    res = []
+    for k, a in mine.items():
+        for k2, b in theirs.items():
+            if a and b and (is_under(os.path.realpath(a), os.path.realpath(b)) or
+                            is_under(os.path.realpath(b), os.path.realpath(a))):
+                res.append((k, k2, b))
+    return res
+
+
+def check_running(ctx):
+    """Refuse to start when another running profile uses our directories, or (with --config, a debug
+    option) when this profile or any profile with the same directories runs."""
+    mine = ctx.sbx.dirs()
+    for name, dirs in running_profiles(ctx):
+        if name == ctx.profile:
+            if getattr(ctx.cfg, "debug_config", False):
+                raise CwrapError("--config: profile %s is running; stop it first (cwrap --profile %s stop)"
+                                 % (name, name))
+            continue
+        clash = dirs_overlap(mine, dirs)
+        if clash:
+            k, k2, path = clash[0]
+            raise CwrapError("profile %s is running and its %s (%s) collides with the %s of profile %s; "
+                             "give each profile its own directories, or stop it first (cwrap --profile %s stop)"
+                             % (name, k2, path, k, ctx.profile, name))
+
+
 def take_profile_lock(ctx):
-    """Shared lock held by every running sandbox of the profile (inherited by bwrap). If nothing else
-    holds it, this is the first sandbox: clean the persistent /tmp first. Returns the fd."""
+    """Shared lock held by every running sandbox of the profile (inherited by bwrap), after checking
+    for collisions with other running profiles. If nothing else holds it, this is the first sandbox:
+    clean the persistent /tmp first. Records the profile's directories for the checks of others.
+    Returns the fd."""
+    check_running(ctx)
     path = os.path.join(ctx.sbx.run, "active.lock")
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -1149,6 +1343,10 @@ def take_profile_lock(ctx):
     except OSError:
         pass                       # another sandbox of this profile runs: leave /tmp alone
     fcntl.flock(fd, fcntl.LOCK_SH)
+    tmp = os.path.join(ctx.sbx.run, "dirs.json.new")
+    with open(tmp, "w") as fh:
+        json.dump(ctx.sbx.dirs(), fh)
+    os.replace(tmp, os.path.join(ctx.sbx.run, "dirs.json"))
     os.set_inheritable(fd, True)
     return fd
 
@@ -1197,7 +1395,9 @@ def cmd_session(ctx, kind, prog_args):
     if ctx.dry_run:
         print(shjoin(argv))
         return 0
+    apply_slice_properties(ctx)
     take_profile_lock(ctx)
+    argv = scope_argv(ctx, kind) + argv
     debug(shjoin(argv))
     sys.stdout.flush()
     sys.stderr.flush()
@@ -1209,6 +1409,8 @@ def run_in_sandbox(ctx, prog, timeout=60):
     prepare_session(ctx)
     argv, _ = build_bwrap_argv(ctx, "run", prog, interactive=False, use_cwd=False,
                                extra_env={"CWRAP_SKIP_INIT": "1"})
+    if getattr(ctx, "_lockfd", None) is None:
+        ctx._lockfd = take_profile_lock(ctx)    # held by this process until it exits
     return ctx.host.run(argv, timeout=timeout)
 
 
@@ -1315,14 +1517,17 @@ def cmd_init(ctx):
 def cmd_config(ctx):
     action = ctx.args.action or "show"
     if action == "show":
-        print("; sources: %s" % (", ".join(ctx.cfg.sources) or "built-in defaults only"))
+        print("; profile: %s%s" % (ctx.profile, "   (--config: debugging)" if ctx.cfg.debug_config else ""))
+        print("; files (later wins): %s" % (", ".join(ctx.cfg.sources) or "built-in defaults only"))
         print("; sandbox root: %s (%s)" % (ctx.sbx.base, ctx.sbx.reason))
+        print("; home %s, /tmp %s, /var %s" % (ctx.sbx.home, ctx.sbx.tmp or "tmpfs", ctx.sbx.var or "tmpfs"))
         print(ctx.cfg.dump())
         for p in ctx.cfg.problems:
             warn(p)
         return 0
     if action == "path":
-        print(user_config_path(ctx.host, ctx.args))
+        print("shared:  %s" % user_config_path(ctx.host))
+        print("profile: %s" % ctx.cfg.profile_file)
         return 0
     raise CwrapError("usage: cwrap config [show|path]")
 
@@ -1357,6 +1562,30 @@ def cmd_doctor(ctx):
             err.strip(), " (AppArmor restricts unprivileged user namespaces; bwrap needs its profile)"
             if restricted else ""))
         return 1
+    rc, out, err = systemctl(ctx, "is-system-running", timeout=10)
+    if out.strip() in ("running", "degraded", "starting", "initializing"):
+        res("OK", "systemd user manager: %s" % out.strip())
+    else:
+        res("FAIL", "the systemd user manager is not reachable (%s): GUI instances cannot start"
+            % (err.strip() or out.strip() or "exit %d" % rc))
+    if not host.which("systemd-run"):
+        res("FAIL", "systemd-run is missing")
+    try:
+        slc_props, svc_props = systemd_properties(ctx)
+    except CwrapError as exc:
+        res("FAIL", str(exc))
+        slc_props, svc_props = [], []
+    ctrl = host.read_file("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/cgroup.controllers"
+                          % (host.uid, host.uid))
+    for prop in slc_props:
+        key = prop.split("=", 1)[0]
+        need = next((c for pre, c in sorted(SYSTEMD_CONTROLLERS, key=lambda x: -len(x[0]))
+                     if key.startswith(pre)), None)
+        if need and ctrl is not None and need not in ctrl.split():
+            res("WARN", "[systemd] %s has no effect here: the cgroup controller '%s' is not delegated to "
+                        "your user manager (only: %s)" % (key, need, ctrl.strip() or "none"))
+    if slc_props or svc_props:
+        res("INFO", "[systemd] %s" % " ".join(slc_props + svc_props))
     res("INFO", "sandbox root %s (%s); home %s; /tmp %s" % (
         ctx.sbx.base, ctx.sbx.reason, ctx.sbx.home, ctx.sbx.tmp or "tmpfs"))
     if host.is_network_fs(ctx.sbx.home):
@@ -1395,6 +1624,1004 @@ def cmd_doctor(ctx):
 
 
 # ---------------------------------------------------------------------------------------------------
+# apps in <install>/apps (run from there, read-only, inside the sandbox at /run/cwrap/apps)
+# ---------------------------------------------------------------------------------------------------
+
+def app_current(ctx, *parts):
+    """(version, host dir) of apps/<parts...>/<current>, or None."""
+    base = os.path.join(ctx.apps, *parts)
+    try:
+        with open(os.path.join(base, "current")) as fh:
+            ver = fh.read().strip()
+    except OSError:
+        return None
+    d = os.path.join(base, ver)
+    return (ver, d) if ver and os.path.isdir(d) else None
+
+
+def inside_apps(ctx, host_path):
+    """The sandbox path of something below <install>/apps."""
+    return SANDBOX_APPS + host_path[len(ctx.apps.rstrip("/")):]
+
+
+def desktop_bin(ctx):
+    cur = app_current(ctx, "claude-desktop")
+    if not cur:
+        return None
+    exe = os.path.join(cur[1], "usr", "lib", "claude-desktop", "claude-desktop")
+    return inside_apps(ctx, exe) if os.path.exists(exe) else None
+
+
+def code_dir(ctx):
+    cur = app_current(ctx, "vscode")
+    if not cur:
+        return None
+    d = os.path.join(cur[1], "VSCode-linux-x64")
+    return inside_apps(ctx, d) if os.path.isdir(d) else None
+
+
+def host_firefox_usable(path="/usr/bin/firefox"):
+    """A real Firefox in /usr (deb/rpm/tarball), not a wrapper around a snap or flatpak, which cannot
+    run inside bwrap."""
+    if not os.path.exists(path):
+        return False
+    real = os.path.realpath(path)
+    if real.startswith(("/snap/", "/var/lib/snapd/", "/var/lib/flatpak/")):
+        return False
+    try:
+        with open(real, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    if head.startswith(b"#!") and (b"snap" in head or b"flatpak" in head):
+        return False
+    return True
+
+
+def firefox_path(ctx):
+    """Browser for the sandbox, by [browser] order: host (a real /usr/bin/firefox) | bundled."""
+    for kind in ctx.cfg.get("browser", "order", "host bundled").split():
+        if kind == "host" and host_firefox_usable():
+            return "/usr/bin/firefox"
+        if kind == "bundled":
+            cur = app_current(ctx, "firefox")
+            if cur and os.path.exists(os.path.join(cur[1], "firefox", "firefox")):
+                return inside_apps(ctx, os.path.join(cur[1], "firefox", "firefox"))
+    return None
+
+
+def os_codename(host):
+    text = host.read_file("/etc/os-release") or ""
+    m = re.search(r'^VERSION_CODENAME="?([A-Za-z0-9]+)', text, re.M) or \
+        re.search(r'^UBUNTU_CODENAME="?([A-Za-z0-9]+)', text, re.M)
+    return m.group(1) if m else ""
+
+
+def find_xpra(ctx):
+    """Which xpra to use. Returns dict(kind, version, host_cmd, host_env, root) where root is the
+    extracted tree inside the sandbox (None: host xpra from /usr). Raises if none is usable."""
+    host = ctx.host
+    want = (ctx.cfg.get("gui", "xpra", "auto") or "auto").lower()
+    try:
+        minimum = int(ctx.cfg.get("gui", "xpra_min", "5") or 5)
+    except ValueError:
+        raise CwrapError("[gui] xpra_min must be a number")
+    problems = []
+    if want in ("auto", "host"):
+        if host.which("xpra"):
+            rc, out, _ = host.run(["xpra", "--version"], timeout=30)
+            m = re.search(r"v?(\d+)\.(\d+)", out or "")
+            if rc == 0 and m and int(m.group(1)) >= minimum:
+                return {"kind": "host", "version": m.group(0).lstrip("v"), "host_cmd": ["xpra"],
+                        "host_env": {}, "root": None}
+            problems.append("host xpra %s is older than %d" % (m.group(0) if m else "?", minimum))
+        else:
+            problems.append("no host xpra")
+    if want in ("auto", "bundled"):
+        code = os_codename(host)
+        cur = app_current(ctx, "xpra", code) if code else None
+        if cur:
+            root = cur[1]
+            env = {"PYTHONPATH": os.path.join(root, "usr", "lib", "python3", "dist-packages"),
+                   "XDG_CONFIG_DIRS": "/etc/xdg:" + os.path.join(root, "etc"),
+                   "XPRA_INSTALL_PREFIX": os.path.join(root, "usr")}
+            return {"kind": "bundled", "version": cur[0], "host_env": env,
+                    "host_cmd": ["python3", os.path.join(root, "usr", "bin", "xpra")],
+                    "root": inside_apps(ctx, root)}
+        problems.append("no bundled xpra for '%s' in %s" % (code or "this OS", os.path.join(ctx.apps, "xpra")))
+    raise CwrapError("no usable xpra (%s); see `cwrap doctor`" % "; ".join(problems))
+
+
+# ---------------------------------------------------------------------------------------------------
+# sandbox keyring (Claude Desktop, VS Code): unlocked with a random password kept in the host keyring
+# ---------------------------------------------------------------------------------------------------
+
+def keyring_password_file(ctx):
+    """Fallback store of the password when the host has no usable keyring (outside the sandbox)."""
+    return os.path.join(user_config_dir(ctx.host), "keyring-%s.password" % ctx.profile)
+
+
+def sandbox_keyring_files(ctx):
+    d = os.path.join(ctx.sbx.home, ".local", "share", "keyrings")
+    return [os.path.join(d, f) for f in ("login.keyring", "user.keystore") if os.path.exists(os.path.join(d, f))]
+
+
+def move_sandbox_keyring_aside(ctx, why):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    moved = []
+    for f in sandbox_keyring_files(ctx):
+        os.rename(f, "%s.old-%s" % (f, stamp))
+        moved.append(os.path.basename(f))
+    if moved:
+        warn("%s: moved the sandbox keyring aside (%s.old-%s). Apps that kept secrets there (Claude "
+             "Desktop's sign-in) have to be signed in again." % (why, " ".join(moved), stamp))
+
+
+def _read_or_create_password_file(path, create):
+    try:
+        with open(path) as fh:
+            pw = fh.read().strip()
+        if pw:
+            return pw
+    except OSError:
+        pass
+    if not create:
+        return None
+    pw = secrets.token_urlsafe(32)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(pw + "\n")
+    return pw
+
+
+def sandbox_keyring_password(ctx, create=True):
+    """(password, where) for the sandbox keyring; password None when [desktop] keyring = off (or,
+    with create=False, when there is none yet).
+
+    auto: a password file from earlier wins (switching would lock the sandbox keyring); otherwise the
+    host keyring (Secret Service via secret-tool); if the host has none, a new password file."""
+    host, mode = ctx.host, (ctx.cfg.get("desktop", "keyring", "auto") or "auto").lower()
+    if mode not in ("auto", "file", "off"):
+        raise CwrapError("[desktop] keyring must be auto, file or off (got '%s')" % mode)
+    if mode == "off":
+        return None, "off ([desktop] keyring = off)"
+    if ctx.ask_keyring_password():
+        return None, "not stored: the sandbox keyring asks for it ([profile] ask_keyring_password = yes)"
+    pf = keyring_password_file(ctx)
+    if mode == "file" or os.path.exists(pf):
+        return _read_or_create_password_file(pf, create and not ctx.dry_run), pf
+    problem = None
+    if not host.which("secret-tool"):
+        problem = "secret-tool is not installed (package libsecret-tools)"
+    else:
+        attrs = ["service", PROG, "profile", ctx.profile]
+        rc, out, err = host.run(["secret-tool", "lookup"] + attrs, timeout=60)
+        if rc == 0 and out.strip():
+            return out.strip(), "host keyring"
+        if rc in (0, 1) and not err.strip():                 # the host keyring works, no entry yet
+            if not create or ctx.dry_run:
+                return None, "none yet (created in your host keyring on the next GUI start)"
+            if sandbox_keyring_files(ctx):
+                move_sandbox_keyring_aside(ctx, "the sandbox keyring password is not in your host keyring")
+            pw = secrets.token_urlsafe(32)
+            rc, _, err = host.run(["secret-tool", "store", "--label",
+                                   "cwrap sandbox keyring (profile %s)" % ctx.profile] + attrs,
+                                  timeout=180, input_text=pw)
+            if rc == 0:
+                info("created the sandbox keyring password and stored it in your host keyring")
+                return pw, "host keyring"
+        problem = ((err or "").strip().splitlines()[-1:] or ["secret-tool failed"])[0]
+        if sandbox_keyring_files(ctx):
+            # the sandbox keyring exists, so its password is (probably) in the host keyring, which is
+            # just not reachable now (locked, cancelled): do not invent a new password
+            raise CwrapError("cannot read the sandbox keyring password from your host keyring (%s). "
+                             "Unlock your keyring and try again, or see `cwrap keyring`" % problem)
+    if not create or ctx.dry_run:
+        return None, "none yet (no usable host keyring: %s; would be kept in %s)" % (problem, pf)
+    once(info, "your host keyring is not usable (%s); the sandbox keyring password is kept in %s"
+         % (problem, pf))
+    return _read_or_create_password_file(pf, True), pf
+
+
+def cmd_keyring(ctx):
+    action = ctx.args.action or "status"
+    if action == "status":
+        pw, where = sandbox_keyring_password(ctx, create=False)
+        files = sandbox_keyring_files(ctx)
+        print("password: %s" % (("kept in " + where) if pw else where))
+        print("sandbox keyring: %s" % (", ".join(files) if files else "not created yet (first GUI start)"))
+        return 0
+    if action == "password":
+        pw, where = sandbox_keyring_password(ctx, create=False)
+        if not pw:
+            raise CwrapError("no sandbox keyring password (%s)" % where)
+        print(pw)
+        return 0
+    if action == "reset":
+        if read_instance(ctx):
+            raise CwrapError("the GUI instance of profile %s runs; stop it first: cwrap stop" % ctx.profile)
+        if not sandbox_keyring_files(ctx):
+            info("no sandbox keyring to reset")
+            return 0
+        move_sandbox_keyring_aside(ctx, "reset")
+        return 0
+    raise CwrapError("usage: cwrap keyring [status|password|reset]")
+
+
+# ---------------------------------------------------------------------------------------------------
+# GUI instance: one long-running sandbox per profile with xpra, D-Bus and keyring; apps join it
+# ---------------------------------------------------------------------------------------------------
+
+NS_GET_PARENT = 0xb702          # ioctl on /proc/PID/ns/user: the parent user namespace
+
+
+def instance_paths(ctx):
+    r = ctx.sbx.run
+    return {"json": os.path.join(r, "instance.json"), "ready": os.path.join(r, "ready"),
+            "sock": os.path.join(r, "xpra.sock"), "log": os.path.join(r, "instance.log"),
+            "client_log": os.path.join(r, "client.log"), "mmap": os.path.join(r, "xpra.mmap"),
+            "keyring": os.path.join(r, "keyring-password"), "launch_log": os.path.join(r, "launch.log")}
+
+
+def pid_is_bwrap(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            return os.path.basename(fh.read().split(b"\0")[0]) == b"bwrap"
+    except (OSError, ValueError):
+        return False
+
+
+def read_instance(ctx, profile=None):
+    """The running instance of the profile (dict from instance.json) or None. Running means: its
+    service is active, the service's main process is the supervisor that wrote the file, and the
+    sandbox (bwrap) still lives."""
+    profile = profile or ctx.profile
+    try:
+        with open(os.path.join(ctx.sbx.run_base, profile, "instance.json")) as fh:
+            inst = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not pid_is_bwrap(int(inst.get("pid", 0))):
+        return None
+    state, main = unit_state(ctx, profile)
+    if state != "active" or main != int(inst.get("supervisor", -1)):
+        return None
+    return inst
+
+
+# ---------------------------------------------------------------------------------------------------
+# systemd: the GUI instance is a transient user service cwrap-PROFILE.service; it and every other
+# sandbox of the profile run in the slice cwrap-PROFILE.slice (resource limits, `cwrap stop`)
+# ---------------------------------------------------------------------------------------------------
+
+# [systemd] keys cwrap sets itself, or that would break starting, stopping or readiness
+SYSTEMD_RESERVED = {"Type", "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
+                    "ExecReload", "ExecCondition", "KillMode", "KillSignal", "SendSIGKILL", "NotifyAccess",
+                    "Environment", "EnvironmentFile", "UnsetEnvironment", "PassEnvironment", "StandardInput",
+                    "StandardOutput", "StandardError", "WorkingDirectory", "RootDirectory", "Slice", "User",
+                    "Group", "RemainAfterExit", "Restart", "TimeoutStartSec", "TimeoutSec", "PIDFile",
+                    "Delegate", "BusName"}
+# resource-control settings (systemd.resource-control(5)): they go to the slice
+SYSTEMD_SLICE_KEY = re.compile(
+    r"^(CPU(Accounting|Weight|Quota|QuotaPeriodSec|Shares)|StartupCPU(Weight|Shares)|"
+    r"(Startup)?Allowed(CPUs|MemoryNodes)|Memory(Accounting|Min|Low|High|Max|SwapMax|ZSwapMax|Limit)|"
+    r"Tasks(Accounting|Max)|IO(Accounting|Weight|DeviceWeight|ReadBandwidthMax|WriteBandwidthMax|"
+    r"ReadIOPSMax|WriteIOPSMax|DeviceLatencyTargetSec)|StartupIOWeight|BlockIO\w+|IP\w+|"
+    r"Device(Allow|Policy)|ManagedOOM\w+|SocketBind(Allow|Deny)|RestrictNetworkInterfaces|BPFProgram|"
+    r"DisableControllers)$")
+# cgroup controller a slice setting needs (the user manager may not have it delegated)
+SYSTEMD_CONTROLLERS = (("CPU", "cpu"), ("StartupCPU", "cpu"), ("IO", "io"), ("StartupIO", "io"),
+                       ("BlockIO", "io"), ("Allowed", "cpuset"), ("StartupAllowed", "cpuset"),
+                       ("Memory", "memory"), ("Tasks", "pids"))
+
+
+def unit_names(profile):
+    """(service, slice) of a profile. Profile names only have characters valid in unit names, but
+    "-" in a slice name means nesting (cwrap-a-b.slice would sit inside cwrap-a.slice and share its
+    limits), so it is escaped there. All slices sit in cwrap.slice."""
+    return "cwrap-%s.service" % profile, "cwrap-%s.slice" % profile.replace("-", "\\x2d")
+
+
+def systemd_properties(ctx):
+    """([slice "Key=value"], [service "Key=value"]) from the [systemd] section."""
+    slc, svc = [], []
+    for key, value in ctx.cfg.items("systemd"):
+        value = value.strip()
+        if not value:
+            continue
+        if not re.match(r"^[A-Z][A-Za-z0-9]*$", key):
+            raise CwrapError("[systemd] %s: not a systemd setting name (like MemoryMax)" % key)
+        if key in SYSTEMD_RESERVED:
+            raise CwrapError("[systemd] %s is set by cwrap itself and cannot be changed" % key)
+        (slc if SYSTEMD_SLICE_KEY.match(key) else svc).append("%s=%s" % (key, value))
+    return slc, svc
+
+
+def systemctl(ctx, *args, timeout=30):
+    return ctx.host.run(["systemctl", "--user"] + list(args), timeout=timeout)
+
+
+def unit_state(ctx, profile=None):
+    """(ActiveState, MainPID) of the profile's instance service; ("inactive", 0) if unknown."""
+    rc, out, _ = systemctl(ctx, "show", unit_names(profile or ctx.profile)[0], "-p", "ActiveState",
+                           "-p", "MainPID")
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    try:
+        pid = int(props.get("MainPID") or 0)
+    except ValueError:
+        pid = 0
+    return props.get("ActiveState") or "inactive", pid
+
+
+def wait_unit_settled(ctx, timeout=90.0):
+    """Wait while another cwrap starts the instance or `cwrap stop` ends it. Returns the state."""
+    deadline = time.time() + timeout
+    state, _ = unit_state(ctx)
+    while state in ("activating", "deactivating", "reloading") and time.time() < deadline:
+        time.sleep(0.3)
+        state, _ = unit_state(ctx)
+    return state
+
+
+def apply_slice_properties(ctx):
+    """Give the profile's slice the [systemd] resource settings (--runtime: gone at logout). Settings
+    left from an earlier start are dropped first, while nothing of the profile runs."""
+    slc_props, _ = systemd_properties(ctx)
+    slc = unit_names(ctx.profile)[1]
+    xrd = ctx.host.env.get("XDG_RUNTIME_DIR") or "/run/user/%d" % ctx.host.uid
+    if (os.path.isdir(os.path.join(xrd, "systemd", "user.control", slc + ".d")) and
+            not lock_held(os.path.join(ctx.sbx.run, "active.lock"))):
+        systemctl(ctx, "revert", slc)
+    if slc_props:
+        rc, _, err = systemctl(ctx, "set-property", "--runtime", slc, *slc_props)
+        if rc != 0:
+            raise CwrapError("systemd rejected the [systemd] settings %s: %s"
+                             % (" ".join(slc_props), err.strip() or "exit %d" % rc))
+
+
+def scope_argv(ctx, what):
+    """Prefix that runs a command in a scope of the profile's slice. The command stays a child of the
+    caller (same terminal, environment and open files); only its cgroup changes."""
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "--slice=" + unit_names(ctx.profile)[1], "--description=cwrap %s: %s" % (ctx.profile, what)]
+
+
+_NOTIFY_SOCKET = None
+
+
+def load_instance_env():
+    """In `_instance` started by systemd: take the caller's environment from the file cwrap wrote,
+    and keep systemd's notify socket aside (only the supervisor itself talks to it)."""
+    global _NOTIFY_SOCKET
+    _NOTIFY_SOCKET = os.environ.pop("NOTIFY_SOCKET", None)
+    path = os.environ.get("CWRAP_ENV_FILE")
+    if not path:
+        return
+    try:
+        with open(path) as fh:
+            env = json.load(fh)
+    except (OSError, ValueError) as exc:
+        # never run with the user manager's environment (other DISPLAY, no XDG_CONFIG_HOME, ...)
+        raise CwrapError("cannot read the environment of the starting cwrap (%s)" % exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    os.environ.clear()
+    os.environ.update(env)
+
+
+def sd_notify(msg):
+    addr = _NOTIFY_SOCKET
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.connect(addr)
+        sock.sendall(msg.encode())
+    except OSError:
+        pass
+    finally:
+        sock.close()
+
+
+def gui_env(ctx, xp=None):
+    """Environment of the instance and of everything that joins it."""
+    uid = ctx.host.uid
+    disp = ctx.cfg.get("gui", "display", "100").strip().lstrip(":") or "100"
+    if not disp.isdigit():
+        raise CwrapError("[gui] display must be a number (got '%s')" % disp)
+    env = {
+        "DISPLAY": ":" + disp,
+        "XAUTHORITY": "/run/user/%d/Xauthority" % uid,
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/%d/bus" % uid,
+        "CWRAP_INSTANCE": "1",
+        "CWRAP_CLIPBOARD": ctx.cfg.get("gui", "clipboard", "both") or "both",
+        "CWRAP_XPRA_SERVER_ARGS": ctx.cfg.get("gui", "server_args", ""),
+        "CWRAP_NO_SANDBOX": ctx.cfg.get("desktop", "no_sandbox", "auto") or "auto",
+        "CWRAP_CODE_PASSWORD_STORE": ctx.cfg.get("code", "password_store", "auto") or "auto",
+        "CWRAP_DESKTOP_BIN": desktop_bin(ctx) or "",
+        "CWRAP_CODE_DIR": code_dir(ctx) or "",
+        "CWRAP_FIREFOX": firefox_path(ctx) or "",
+        # how instance-init.sh starts the sandbox keyring: password (unlock with the file the launcher
+        # wrote), ask (gnome-keyring's own dialogs), off (no keyring: apps use the basic store)
+        "CWRAP_KEYRING": ("off" if (ctx.cfg.get("desktop", "keyring", "auto") or "").lower() == "off"
+                          else "ask" if ctx.ask_keyring_password() else "password"),
+    }
+    if xp is not None:
+        env["CWRAP_XPRA_ROOT"] = xp["root"] or ""
+    if env["CWRAP_CLIPBOARD"] not in ("off", "both", "to-sandbox", "from-sandbox"):
+        raise CwrapError("[gui] clipboard must be off, both, to-sandbox or from-sandbox")
+    return env
+
+
+def write_keyring_password_file(ctx):
+    pw, _ = sandbox_keyring_password(ctx)
+    path = instance_paths(ctx)["keyring"]
+    if not pw:
+        if os.path.exists(path):
+            os.unlink(path)
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(pw)
+
+
+def ensure_instance(ctx, quiet=False):
+    """Start the profile's GUI instance unless it runs. Returns its instance dict."""
+    if not ctx.dry_run:
+        check_running(ctx)
+        wait_unit_settled(ctx)
+    inst = read_instance(ctx)
+    want_gpu = ctx.gpu()
+    if inst and os.path.realpath(inst.get("home", "")) != os.path.realpath(ctx.sbx.home):
+        raise CwrapError("the GUI instance of profile %s runs with another sandbox (home %s, not %s); "
+                         "stop it first (cwrap stop) or use another --profile"
+                         % (ctx.profile, inst.get("home"), ctx.sbx.home))
+    if inst:
+        if want_gpu and not inst.get("gpu"):
+            warn("the GUI instance of profile %s runs without the GPU; for GPU apps: cwrap stop, then "
+                 "start again with --gpu" % ctx.profile)
+        return inst
+    if ctx.dry_run:
+        raise CwrapError("--dry-run: the GUI instance of profile %s is not running (nothing to join)" % ctx.profile)
+    host = ctx.host
+    if not host.env.get("DISPLAY"):
+        raise CwrapError("no display (DISPLAY is not set): the sandbox windows need a graphical session. "
+                         "Run this from a terminal on your desktop (or over ssh -X)")
+    for tool in ("bwrap", "systemd-run"):
+        if not host.which(tool):
+            raise CwrapError("%s is not installed; see `cwrap doctor`" % tool)
+    find_xpra(ctx)            # fail early with a clear message
+    for tool in ("Xvfb", "dbus-daemon"):
+        if not host.which(tool):
+            raise CwrapError("%s is not installed; see `cwrap doctor`" % tool)
+    _, svc_props = systemd_properties(ctx)
+    ctx.sbx.ensure()
+    p = instance_paths(ctx)
+    svc, slc = unit_names(ctx.profile)
+    systemctl(ctx, "reset-failed", svc)        # a failed earlier start keeps the name otherwise
+    for k in ("ready", "json", "sock"):
+        if os.path.exists(p[k]):
+            os.unlink(p[k])
+    write_keyring_password_file(ctx)
+    apply_slice_properties(ctx)
+    # the supervisor gets this shell's environment (DISPLAY, XAUTHORITY, LANG, ...) through a private
+    # file of this start, not the user manager's environment and not the command line
+    envfile = os.path.join(ctx.sbx.run, "instance-env.%d.json" % os.getpid())
+    fd = os.open(envfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(dict(host.env), fh)
+    with open(p["log"], "a") as log:
+        log.write("=== %s starting instance (cwrap pid %d)\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                                  os.getpid()))
+        log_start = log.tell()
+    if not quiet:
+        info("starting the GUI instance of profile %s ..." % ctx.profile)
+    argv = ["systemd-run", "--user", "--quiet", "--collect", "--unit=" + svc, "--slice=" + slc,
+            "--description=cwrap GUI instance of profile %s" % ctx.profile,
+            "--working-directory=" + host.cwd(), "--setenv=CWRAP_ENV_FILE=" + envfile,
+            "-p", "Type=notify", "-p", "NotifyAccess=main", "-p", "KillMode=mixed",
+            "-p", "TimeoutStartSec=90", "-p", "TimeoutStopSec=30",
+            "-p", "StandardOutput=append:" + p["log"], "-p", "StandardError=append:" + p["log"]]
+    for prop in svc_props:
+        argv += ["-p", prop]
+    argv += (["--", sys.executable, os.path.realpath(__file__)] + ctx.args.global_argv +
+             ["--profile", ctx.profile, "_instance"])
+    debug(shjoin(argv))
+    rc, _, err = host.run(argv, timeout=120)
+    if os.path.exists(envfile):
+        os.unlink(envfile)
+    if rc != 0 and wait_unit_settled(ctx) == "active":
+        rc = 0                                 # another cwrap started it at the same moment
+    if rc == 0:
+        inst = read_instance(ctx)
+        if inst:
+            return inst
+    tail = ""
+    try:
+        with open(p["log"], errors="replace") as fh:
+            fh.seek(log_start)
+            tail = "".join(fh.readlines()[-15:])
+    except OSError:
+        pass
+    raise CwrapError("the GUI instance did not start (%s; log %s):\n%s"
+                     % (err.strip() or "systemd-run exit %d" % rc, p["log"], tail))
+
+
+def instance_processes(pid1):
+    """Host pids of all processes in the instance's PID namespace (pid1 included)."""
+    try:
+        ns = os.readlink("/proc/%d/ns/pid" % pid1)
+    except OSError:
+        return []
+    res = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if os.readlink("/proc/%s/ns/pid" % d) == ns:
+                    res.append(int(d))
+            except OSError:
+                pass
+    return res
+
+
+def stop_instance_processes(pid1, timeout=8.0):
+    """Ask every app of the instance to quit (TERM), then end the instance (KILL on its pid 1, which
+    takes the whole PID namespace down)."""
+    others = [p for p in instance_processes(pid1) if p != pid1]
+    for p in others:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + timeout
+    while time.time() < deadline and any(q != pid1 and os.path.exists("/proc/%d" % q)
+                                         for q in instance_processes(pid1)):
+        time.sleep(0.2)
+    try:
+        os.kill(pid1, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def cmd_instance_supervisor(ctx):
+    """Hidden command `_instance`: the main process of the service cwrap-PROFILE.service (systemd
+    keeps it unique per profile). Owns the instance's bwrap and the host xpra client; tells systemd
+    when the instance is ready; on stop (SIGTERM) lets the apps quit first."""
+    host, p = ctx.host, instance_paths(ctx)
+    ctx.sbx.ensure()
+    lockfd = take_profile_lock(ctx)
+    xp = find_xpra(ctx)
+    env = gui_env(ctx, xp)
+    # the run dir also at its host path inside: xpra's mmap file is passed between client and
+    # server by path
+    extra = [Op("bind", ctx.sbx.run, ctx.sbx.run, origin="run dir (mmap)")] \
+        if is_under(ctx.sbx.run, "/run/user/%d" % host.uid) else []
+    r, w = os.pipe()
+    argv, binfo = build_bwrap_argv(ctx, "instance", ["/bin/bash", SANDBOX_LIB + "/instance-init.sh"],
+                                   interactive=False, use_cwd=True, extra_env=env, info_fd=w,
+                                   extra_ops=extra)
+    bw = subprocess.Popen(argv, pass_fds=(w, lockfd), stdin=subprocess.DEVNULL)
+    os.close(w)
+    with os.fdopen(r) as fh:
+        data = fh.read()
+    try:
+        child = int(json.loads(data)["child-pid"])
+    except (ValueError, KeyError):
+        print("cwrap: bwrap did not report the sandbox pid: %r" % data, file=sys.stderr)
+        bw.wait()
+        return 1
+    inst = {"pid": child, "supervisor": os.getpid(), "profile": ctx.profile, "gpu": ctx.gpu(),
+            "network": ctx.network(), "started": time.time(), "home": ctx.sbx.home,
+            "mounts": [[m.src, m.dst] for m in binfo["mounts"]], "xpra": xp["kind"] + " " + xp["version"],
+            "display": env["DISPLAY"], "desktop": env["CWRAP_DESKTOP_BIN"], "code": env["CWRAP_CODE_DIR"]}
+    tmp = p["json"] + ".new"
+    with open(tmp, "w") as fh:
+        json.dump(inst, fh, indent=1)
+    os.replace(tmp, p["json"])
+
+    state = {"stop": False, "client": None}
+
+    def on_term(signum, frame):
+        state["stop"] = True
+        c = state["client"]
+        if c and c.poll() is None:
+            c.terminate()
+        stop_instance_processes(child)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    while bw.poll() is None and not os.path.exists(p["ready"]) and not state["stop"]:
+        time.sleep(0.2)
+    if bw.poll() is not None:
+        print("cwrap: the sandbox ended before it was ready (exit %s)" % bw.returncode, file=sys.stderr)
+        return 1
+    sd_notify("READY=1")
+    cb = env["CWRAP_CLIPBOARD"]
+    cb_opts = {"off": ["--clipboard=no"], "both": ["--clipboard=yes", "--clipboard-direction=both"],
+               "to-sandbox": ["--clipboard=yes", "--clipboard-direction=to-server"],
+               "from-sandbox": ["--clipboard=yes", "--clipboard-direction=to-client"]}[cb]
+    client = xp["host_cmd"] + ["attach", "socket://" + p["sock"], "--mmap=" + p["mmap"],
+                               "--opengl=no", "--splash=no", "--tray=yes", "--notifications=yes",
+                               "--speaker=off", "--microphone=off", "--webcam=no", "--file-transfer=no",
+                               "--open-files=no", "--open-url=no", "--printing=no",
+                               "--title=@title@ [%s]" % (PROG if ctx.profile == "default" else PROG + ":" + ctx.profile)]
+    border = ctx.cfg.get("gui", "border", "magenta,2").strip()
+    if border and border != "off":
+        client.append("--border=" + border)
+    client += cb_opts + shlex.split(ctx.cfg.get("gui", "client_args", ""))
+    cenv = dict(os.environ)
+    cenv.update(xp["host_env"])
+    while bw.poll() is None and not state["stop"]:
+        with open(p["client_log"], "a") as log:
+            log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(client)))
+            log.flush()
+            state["client"] = subprocess.Popen(client, env=cenv, stdin=subprocess.DEVNULL, stdout=log,
+                                               stderr=log, start_new_session=True)
+        while bw.poll() is None and state["client"].poll() is None and not state["stop"]:
+            time.sleep(0.5)
+        if bw.poll() is None and not state["stop"]:
+            time.sleep(3)                     # the user disconnected the client: re-attach
+    sd_notify("STOPPING=1")
+    c = state["client"]
+    if c and c.poll() is None:
+        c.terminate()
+    bw.wait()
+    # clean up only if the run dir still describes this instance (a new one may have started)
+    try:
+        with open(p["json"]) as fh:
+            mine = json.load(fh).get("pid") == child
+    except (OSError, ValueError):
+        mine = True
+    if mine:
+        for k in ("json", "ready", "sock", "mmap", "keyring"):
+            try:
+                os.unlink(p[k])
+            except OSError:
+                pass
+    return 0
+
+
+def join_argv(ctx, inst, prog, env, start_dir=None):
+    """(argv, fd) that run `prog` inside the running instance: enter its outer user namespace
+    (which owns the mount/pid/ipc/uts namespaces), then the inner one bwrap made for the payload."""
+    pid = int(inst["pid"])
+    try:
+        ufd = os.open("/proc/%d/ns/user" % pid, os.O_RDONLY)
+        outer = fcntl.ioctl(ufd, NS_GET_PARENT)
+        os.close(ufd)
+    except OSError as exc:
+        raise CwrapError("cannot reach the GUI instance (pid %d): %s" % (pid, exc))
+    os.set_inheritable(outer, True)
+    ns = ["-m", "-p", "-i", "-u"]
+    try:
+        if os.readlink("/proc/%d/ns/net" % pid) != os.readlink("/proc/self/ns/net"):
+            ns.append("-n")
+    except OSError:
+        pass
+    env = dict(env)
+    # no nsenter --wd: util-linux opens that path before entering the mount namespace (so it would
+    # be the host's directory); entry.sh changes to CWRAP_START_DIR instead
+    env["CWRAP_START_DIR"] = start_dir or ctx.host.home
+    argv = (["nsenter", "--user=/proc/self/fd/%d" % outer, "-t", str(pid)] + ns +
+            ["--preserve-credentials", "-r", "--",
+             "nsenter", "-t", "1", "-U", "--preserve-credentials", "--",
+             "/usr/bin/env", "-i"] + ["%s=%s" % (k, env[k]) for k in sorted(env)] +
+            ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog))
+    return argv, outer
+
+
+def join_env(ctx):
+    env = session_env(ctx, "gui")
+    env.update(gui_env(ctx))
+    return env
+
+
+def join_detached(ctx, inst, prog, what):
+    """Start a GUI app in the instance and return; report an early failure."""
+    argv, fd = join_argv(ctx, inst, prog, join_env(ctx))
+    if ctx.dry_run:
+        print(shjoin(argv))
+        return 0
+    path = instance_paths(ctx)["launch_log"]
+    argv = scope_argv(ctx, what) + argv
+    with open(path, "w") as log:
+        proc = subprocess.Popen(argv, pass_fds=(fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                start_new_session=True)
+    os.close(fd)
+    for _ in range(15):
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    if proc.returncode not in (None, 0):
+        with open(path, errors="replace") as fh:
+            msg = fh.read().strip()
+        raise CwrapError("%s did not start: %s" % (what, msg or "exit %d" % proc.returncode))
+    return 0
+
+
+def visible_path(ctx, inst, path):
+    """Where a host path appears inside the running instance, or None."""
+    rp = os.path.realpath(os.path.abspath(path))
+    sh = os.path.realpath(ctx.sbx.home)
+    if is_under(rp, sh):
+        return ctx.host.home + rp[len(sh.rstrip("/")):]
+    best = None
+    for src, dst in inst.get("mounts", []):
+        s = os.path.realpath(src)
+        if s != "/" and is_under(rp, s) and (best is None or len(s) > len(best[0])):
+            best = (s, dst)
+    if best:
+        return best[1].rstrip("/") + rp[len(best[0].rstrip("/")):]
+    for name, source in wrkbind_mounts(ctx).items():
+        s = os.path.realpath(source)
+        if source and is_under(rp, s):
+            return os.path.join(WRK_DIR, name) + rp[len(s.rstrip("/")):]
+    if is_under(rp, "/usr") or is_under(rp, "/etc"):
+        return rp
+    return None
+
+
+def make_visible(ctx, inst, path):
+    """Inside path for a host path; binds its directory live into /wrk when the instance cannot see it
+    (a running sandbox cannot get new ordinary mounts)."""
+    vp = visible_path(ctx, inst, path)
+    if vp:
+        return vp
+    rp = os.path.realpath(os.path.abspath(path))
+    d = rp if os.path.isdir(rp) else os.path.dirname(rp)
+    if is_under(ctx.host.home, d):
+        raise CwrapError("%s is your home or one of its parents; give a project directory instead" % d)
+    base = re.sub(r"[^A-Za-z0-9_.+-]", "_", os.path.basename(d.rstrip("/")) or "root")
+    active = wrkbind_mounts(ctx)
+    name, i = base, 2
+    while name in active:
+        name, i = "%s-%d" % (base, i), i + 1
+    do_wrkbind(ctx, d, name, ro=False, quiet=True)
+    info("%s is now %s/%s in the sandbox (remove with: cwrap wrkunbind %s)" % (d, WRK_DIR, name, name))
+    return os.path.join(WRK_DIR, name) + rp[len(d.rstrip("/")):]
+
+
+# VS Code options whose next argument is not a path
+CODE_VALUE_OPTIONS = {"--locale", "--profile", "--install-extension", "--uninstall-extension", "--log",
+                      "--category", "--sync", "--folder-uri", "--file-uri", "--enable-proposed-api",
+                      "--disable-extension", "--inspect-extensions", "--inspect-brk-extensions",
+                      "--user-data-dir", "--extensions-dir"}
+CODE_REFUSED_OPTIONS = {"--user-data-dir", "--extensions-dir"}
+
+
+def code_path_args(prog_args):
+    """Indices of the arguments that VS Code takes as paths (files, folders, --diff/--add operands)."""
+    idx, skip, opts_done = [], False, False
+    for i, a in enumerate(prog_args):
+        if skip:
+            skip = False
+            continue
+        if a == "--":
+            opts_done = True
+            continue
+        if not opts_done and a.startswith("-"):
+            if a.split("=", 1)[0] in CODE_REFUSED_OPTIONS:
+                raise CwrapError("cwrap code: %s is managed by cwrap (the sandbox home keeps VS Code's data)"
+                                 % a.split("=", 1)[0])
+            if a in CODE_VALUE_OPTIONS:
+                skip = True
+            continue
+        idx.append(i)
+    return idx
+
+
+def split_goto(path):
+    """'file.py:12:3' (code -g) -> ('file.py', ':12:3') unless the whole string is an existing path."""
+    m = re.match(r"^(.*?)((:\d+){1,2})$", path)
+    if m and not os.path.exists(path):
+        return m.group(1), m.group(2)
+    return path, ""
+
+
+def cmd_desktop(ctx):
+    if not desktop_bin(ctx):
+        raise CwrapError("Claude Desktop is not installed in %s (admin: cwrap admin fetch claude-desktop)"
+                         % os.path.join(ctx.apps, "claude-desktop"))
+    inst = ensure_instance(ctx)
+    join_detached(ctx, inst, [SANDBOX_LIB + "/desktop-launch.sh"] + list(ctx.args.prog_args), "Claude Desktop")
+    info("Claude Desktop is starting (windows are marked [%s])" % PROG)
+    return 0
+
+
+def cmd_code(ctx):
+    if not code_dir(ctx):
+        raise CwrapError("VS Code is not installed in %s (admin: cwrap admin fetch vscode)"
+                         % os.path.join(ctx.apps, "vscode"))
+    args = list(ctx.args.prog_args)
+    if not code_path_args(args) and ctx.host.cwd() != ctx.host.home:
+        args.append(".")
+    inst = ensure_instance(ctx)
+    for i in code_path_args(args):
+        p, suffix = split_goto(args[i])
+        hp = os.path.join(ctx.host.cwd(), os.path.expanduser(p))
+        if not os.path.exists(hp) and not os.path.isdir(os.path.dirname(hp)):
+            raise CwrapError("%s does not exist" % p)
+        args[i] = make_visible(ctx, inst, hp) + suffix
+    join_detached(ctx, inst, [SANDBOX_LIB + "/code-launch.sh"] + args, "VS Code")
+    info("VS Code is starting")
+    return 0
+
+
+CLIPBOARD_READERS = [("WAYLAND_DISPLAY", ["wl-paste", "--no-newline"]),
+                     ("DISPLAY", ["xclip", "-o", "-selection", "clipboard"]),
+                     ("DISPLAY", ["xsel", "--clipboard", "--output"])]
+
+
+def read_host_clipboard(host):
+    """Text of the host clipboard, read once."""
+    tried = []
+    for var, argv in CLIPBOARD_READERS:
+        if not host.env.get(var):
+            continue
+        tried.append(argv[0])
+        if not host.which(argv[0]):
+            continue
+        rc, out, _ = host.run(argv, timeout=10)
+        if rc == 0:
+            return out
+    if not tried:
+        raise CwrapError("no display: cannot read the clipboard (give the URL instead: cwrap browser URL)")
+    raise CwrapError("cannot read the clipboard: install xclip (X11) or wl-clipboard (Wayland), or give "
+                     "the URL instead: cwrap browser URL")
+
+
+def browser_url(text):
+    """A web address to hand to the browser, or None. A bare host (claude.ai/login) gets https://."""
+    t = (text or "").strip()
+    if not t or re.search(r"\s", t) or t.startswith("-"):
+        return None
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", t):
+        return t if re.match(r"^https?://[^/\s]", t, re.I) else None
+    if re.match(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:[0-9]+)?(/|$)", t):
+        return "https://" + t
+    return None
+
+
+def cmd_browser(ctx):
+    a = ctx.args
+    url = None
+    if a.from_clipboard:
+        if a.url:
+            raise CwrapError("give either a URL or --clipboard, not both")
+        text = read_host_clipboard(ctx.host)
+        url = browser_url(text)
+        if not url:
+            shown = " ".join(text.split())
+            raise CwrapError("the clipboard does not hold a web address (%s)"
+                             % (repr(shown[:60] + ("..." if len(shown) > 60 else "")) if shown else "empty"))
+    elif a.url:
+        url = browser_url(a.url)
+        if not url:
+            raise CwrapError("not a web address: %s (use https://...)" % a.url)
+    if not firefox_path(ctx):
+        raise CwrapError("no usable browser for the sandbox: the host Firefox is missing or a snap/flatpak, "
+                         "and %s has none (admin: cwrap admin fetch firefox)" % os.path.join(ctx.apps, "firefox"))
+    inst = ensure_instance(ctx)
+    join_detached(ctx, inst, [SANDBOX_LIB + "/browser-launch.sh"] + ([url] if url else []), "the browser")
+    info("opening %s in the sandbox browser" % (url or "the browser"))
+    return 0
+
+
+def cmd_gui_session(ctx, kind, prog):
+    """shell/run with --gui: inside the GUI instance (its display, bus and keyring)."""
+    inst = ensure_instance(ctx)
+    mounts = [Mount(s, d, "rw", "instance") for s, d in inst.get("mounts", [])]
+    m, chdir, start_dir = cwd_plan(ctx, mounts)
+    if m is not None:
+        start_dir = make_visible(ctx, inst, m.src)
+    argv, fd = join_argv(ctx, inst, prog, join_env(ctx), start_dir=start_dir)
+    if ctx.dry_run:
+        print(shjoin(argv))
+        return 0
+    argv = scope_argv(ctx, kind) + argv
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)
+
+
+def cmd_stop(ctx):
+    profiles = [ctx.profile]
+    if ctx.args.all:
+        try:
+            profiles = sorted(os.listdir(ctx.sbx.run_base))
+        except OSError:
+            profiles = []
+    stopped = 0
+    for prof in profiles:
+        state, _ = unit_state(ctx, prof)
+        if state not in ("active", "activating", "reloading", "deactivating"):
+            continue
+        info("stopping the GUI instance of profile %s (apps are asked to quit)" % prof)
+        # waits until the service is gone: its supervisor asks the apps to quit, then ends the
+        # sandbox; systemd kills whatever is left after TimeoutStopSec
+        rc, _, err = systemctl(ctx, "stop", unit_names(prof)[0], timeout=90)
+        if rc != 0:
+            warn("could not stop %s: %s" % (unit_names(prof)[0], err.strip() or "exit %d" % rc))
+        stopped += 1
+    if not stopped:
+        info("no GUI instance running" + ("" if ctx.args.all else " for profile %s" % ctx.profile))
+    return 0
+
+
+def human_bytes(n):
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            return ("%d%s" if unit == "B" else "%.1f%s") % (n, unit)
+        n /= 1024.0
+
+
+def slice_usage(ctx, prof):
+    """'memory 1.2G of 8.0G, 230 tasks' for the profile's slice, or ''."""
+    rc, out, _ = systemctl(ctx, "show", unit_names(prof)[1], "-p", "MemoryCurrent", "-p", "MemoryMax",
+                           "-p", "TasksCurrent", "-p", "TasksMax")
+    v = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    parts = []
+    if v.get("MemoryCurrent", "").isdigit():
+        parts.append("memory %s" % human_bytes(int(v["MemoryCurrent"])) +
+                     (" of %s" % human_bytes(int(v["MemoryMax"])) if v.get("MemoryMax", "").isdigit() else ""))
+    if v.get("TasksCurrent", "").isdigit():
+        parts.append("%s tasks" % v["TasksCurrent"] +
+                     (" (max %s)" % v["TasksMax"] if v.get("TasksMax", "").isdigit() else ""))
+    return ", ".join(parts)
+
+
+def cmd_status(ctx):
+    try:
+        profiles = sorted(os.listdir(ctx.sbx.run_base))
+    except OSError:
+        profiles = []
+    shown = 0
+    for prof in profiles:
+        d = os.path.join(ctx.sbx.run_base, prof)
+        active = lock_held(os.path.join(d, "active.lock"))
+        binds = wrkbind_mounts_in(ctx.host, os.path.join(d, "wrkbind"))
+        if not active and not binds:
+            continue
+        shown += 1
+        line = "profile %-12s" % prof
+        inst = read_instance(ctx, prof)
+        if inst:
+            pid = int(inst["pid"])
+            up = int(time.time() - inst.get("started", time.time()))
+            line += " GUI instance up %dh%02dm, %d processes, display %s, %s, xpra %s%s" % (
+                up // 3600, up % 3600 // 60, len(instance_processes(pid)), inst.get("display"),
+                "gpu" if inst.get("gpu") else "no gpu", inst.get("xpra"),
+                "" if inst.get("network") == "host" else ", network " + inst.get("network"))
+        elif active:
+            line += " running (sessions without GUI instance)"
+        else:
+            line += " not running"
+        print(line)
+        try:
+            with open(os.path.join(d, "dirs.json")) as fh:
+                dirs = json.load(fh)
+            print("  home %s, /tmp %s" % (dirs.get("home"), dirs.get("tmp") or "tmpfs"))
+        except (OSError, ValueError):
+            pass
+        usage = slice_usage(ctx, prof) if (inst or active) else ""
+        if usage:
+            print("  %s: %s" % (unit_names(prof)[1], usage))
+        for name, source in sorted(binds.items()):
+            print("  live bind %s/%s <- %s" % (WRK_DIR, name, source))
+    if not shown:
+        print("no sandbox running")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------
 # command line
 # ---------------------------------------------------------------------------------------------------
 
@@ -1407,6 +2634,15 @@ commands:
   shell [-c CMD]          interactive shell in the sandbox (or run CMD with bash -c)
   run CMD [ARGS...]       run a program in the sandbox
   claude [ARGS...]        Claude Code (installed into the sandbox home on first use)
+  desktop [ARGS...]       Claude Desktop (in the profile's GUI instance, started on demand)
+  code [PATH...]          VS Code in the GUI instance (paths it cannot see are bound into /wrk)
+  browser [URL|--clipboard]
+                          the sandbox's Firefox (for signing in: claude:// links reach Claude Desktop)
+  stop [--all]            stop the GUI instance (apps are asked to quit first)
+  status                  running sandboxes, GUI instances, memory use and live binds
+                          (the GUI instance is the user service cwrap-PROFILE.service)
+  keyring [status|password|reset]
+                          the sandbox keyring that holds Claude Desktop's sign-in
   wrkbind [DIR [NAME] [--ro]]
                           show live binds, or make host DIR appear as /wrk/NAME in all sandboxes
                           (also in already running ones)
@@ -1417,21 +2653,32 @@ commands:
   version, help
 
 options (before the command; for run/claude put them before the command or end them with --):
-  --profile NAME          use profile NAME (~/.config/cwrap/profiles/NAME.ini, own home and /tmp)
+  --profile NAME          use profile NAME (~/.config/cwrap/profiles/NAME.ini: its own sandbox, i.e.
+                          home, /tmp, GUI instance, keyring and live binds). Without it: $CWRAP_PROFILE,
+                          else [general] profile in cwrap.ini, else "default"
   --gpu / --no-gpu        give the sandbox the GPU devices
+  --gui                   shell/run/claude inside the GUI instance (its display, bus, keyring)
   --net host|none         network mode
   --ro PATH[:DST]         mount a host path read-only     --rw PATH[:DST]   read-write
   -v SRC[:DST][:ro|rw]    mount a host path
   --no-cwd                do not mount the current directory   --cwd-ro  mount it read-only
   --env KEY=VALUE         set a variable in the sandbox
-  --config FILE           use FILE instead of ~/.config/cwrap/cwrap.ini
   --force                 allow mounts that are normally refused
   --dry-run               print the bwrap command instead of running it
 
-configuration: <install>/group.ini (group defaults), ~/.config/cwrap/cwrap.ini (yours), profiles.
+debugging:
+  --config FILE           use FILE in place of the profile file; refuses to run while the profile (or
+                          one with the same directories) runs
+  --config-layer profile|user|all
+                          what FILE replaces: the profile file (default), also cwrap.ini, or also
+                          group.ini (only built-in defaults stay)
+
+configuration (later wins): built-in < <install>/group.ini < ~/.config/cwrap/cwrap.ini (all profiles)
+  < ~/.config/cwrap/profiles/NAME.ini < command line.   See it with: cwrap config show
 """
 
-VALUE_OPTIONS = {"--profile", "--ro", "--rw", "-v", "--volume", "--net", "--env", "--config", "-c", "--command"}
+VALUE_OPTIONS = {"--profile", "--ro", "--rw", "-v", "--volume", "--net", "--env", "--config", "--config-layer",
+                 "-c", "--command"}
 
 
 def common_parser():
@@ -1447,6 +2694,8 @@ def common_parser():
     p.add_argument("--cwd-ro", action="store_true")
     p.add_argument("--env", action="append", metavar="KEY=VALUE")
     p.add_argument("--config", metavar="FILE")
+    p.add_argument("--config-layer", choices=["profile", "user", "all"])
+    p.add_argument("--gui", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p
@@ -1500,7 +2749,17 @@ def parse_args(argv):
     if cmd == "wrkunbind":
         p.add_argument("name", nargs="?")
         p.add_argument("--all", action="store_true")
+    if cmd == "stop":
+        p.add_argument("--all", action="store_true")
+    if cmd == "keyring":
+        p.add_argument("action", nargs="?")
+    if cmd == "browser":
+        p.add_argument("url", nargs="?")
+        p.add_argument("--from-clipboard", action="store_true")
+        # after `browser`, --clipboard means "open the URL in the clipboard"
+        cmd_opts = ["--from-clipboard" if t == "--clipboard" else t for t in cmd_opts]
     args = p.parse_args(pre + cmd_opts)
+    args.global_argv = pre
     args.cmd = cmd or ("help" if args.help or not argv else None)
     args.prog_args = prog_args
     if args.cmd is None:
@@ -1518,6 +2777,8 @@ def main(argv=None):
         if args.cmd == "version":
             print("cwrap %s" % LAUNCHER_VERSION)
             return 0
+        if args.cmd == "_instance":
+            load_instance_env()
         host = get_host()
         cfg = load_config(host, args)
         ctx = Context(host, cfg, args)
@@ -1525,7 +2786,26 @@ def main(argv=None):
             debug(p)
         c = args.cmd
         if c in SESSION_COMMANDS:
+            if args.gui:
+                prog = {"shell": [], "run": list(args.prog_args), "claude": ["claude"] + list(args.prog_args)}[c]
+                if c == "shell" and getattr(args, "command", None):
+                    prog = ["/bin/bash", "-c", args.command]
+                return cmd_gui_session(ctx, c, prog)
             return cmd_session(ctx, c, args.prog_args)
+        if c == "desktop":
+            return cmd_desktop(ctx)
+        if c == "code":
+            return cmd_code(ctx)
+        if c == "browser":
+            return cmd_browser(ctx)
+        if c == "stop":
+            return cmd_stop(ctx)
+        if c == "status":
+            return cmd_status(ctx)
+        if c == "keyring":
+            return cmd_keyring(ctx)
+        if c == "_instance":
+            return cmd_instance_supervisor(ctx)
         if c == "init":
             return cmd_init(ctx)
         if c == "doctor":

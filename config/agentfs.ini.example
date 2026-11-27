@@ -1,14 +1,20 @@
-# cwrap profile reusing the agrun tree in ~/agentfs (no directory shuffling).
-# Use it as your main config:  cp config/agentfs.ini.example ~/.config/cwrap/cwrap.ini
-# or as a profile:             cp config/agentfs.ini.example ~/.config/cwrap/profiles/agentfs.ini
-#                              cwrap --profile agentfs shell
-# (as a profile, set home/tmp to absolute paths, otherwise they go to ~/agentfs/profiles/agentfs/)
+# cwrap profile "agentfs": reuses the agrun tree in ~/agentfs (no directory shuffling).
+#   mkdir -p ~/.config/cwrap/profiles
+#   cp config/agentfs.ini.example ~/.config/cwrap/profiles/agentfs.ini
+#   cwrap --profile agentfs shell          (or: export CWRAP_PROFILE=agentfs, or put
+#                                           [general] profile = agentfs into ~/.config/cwrap/cwrap.ini)
+# home/tmp/var are absolute here: by default they would be ~/agentfs/agentfs/{home,tmp}.
+# No other profile may use these directories while this one runs (cwrap refuses to start it).
 
 [sandbox]
 root = ~/agentfs
 home = ~/agentfs/home         ; appears as /home/$USER, as with agrun
 tmp  = ~/agentfs/tmp          ; agrun's root/tmp is left alone
 var  = ~/agentfs/root/var     ; keep agrun's /var (texmf cache, var/tmp)
+
+[code]
+# ~/agentfs/home/.vscode/argv.json uses the basic store; keep it so VS Code keeps its saved logins
+password_store = basic
 
 [links]
 /rota = /m/phys/rota

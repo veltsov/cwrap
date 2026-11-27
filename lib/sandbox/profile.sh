@@ -15,7 +15,12 @@ fi
 _cwrap_path_prepend "${HOME}/.cargo/bin"
 _cwrap_path_prepend "${HOME}/bin"
 _cwrap_path_prepend "${HOME}/.local/bin" force
+# cwrap's xdg-open (claude:// -> Claude Desktop, web pages -> sandbox browser) wins over all
+_cwrap_path_prepend "${CWRAP_LIB:-/run/cwrap/lib}/bin"
 export PATH
+if [ -n "${DISPLAY:-}" ] && [ -z "${BROWSER:-}" ]; then
+    export BROWSER="${CWRAP_LIB:-/run/cwrap/lib}/browser-launch.sh"
+fi
 unset -f _cwrap_path_prepend
 
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"

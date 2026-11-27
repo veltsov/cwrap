@@ -98,7 +98,7 @@ tests/test_cwrap.py (fake host, argv snapshot tests)  tests/verify-host.sh (e2e)
 
 ### Runtime model
 - **Instance per profile.** `cwrap desktop|code|browser` makes sure an instance is running.
-  - The instance is a detached (`setsid`) `bwrap --unshare-pid --unshare-ipc --unshare-uts --info-fd` whose PID is recorded in `/run/cwrap/instance.json`.
+  - The instance is `bwrap --unshare-pid --unshare-ipc --unshare-uts --info-fd`, run by a supervisor (`cwrap _instance`) that is the main process of the transient user service `cwrap-NAME.service`. The sandbox PID is recorded in `/run/cwrap/instance.json`.
   - `instance-init.sh` starts a private `dbus-daemon --session` on `/run/user/$UID/bus`, then `keyring-unlock.sh`, then `xpra start :100 --bind=/run/cwrap/xpra.sock`. The server flags come from claude-cont's `xpra-helper.sh`.
   - Xvfb and the apps share the IPC namespace, so the MIT-SHM `BadAccess` crash is solved structurally.
 - **Host GUI client.** A supervised `xpra attach socket://$XDG_RUNTIME_DIR/cwrap/<profile>/xpra.sock` with the border, title, clipboard direction, `--opengl=no` and re-attach loop from csbx.
@@ -123,15 +123,56 @@ tests/test_cwrap.py (fake host, argv snapshot tests)  tests/verify-host.sh (e2e)
 - **Claude Code CLI:** per-user native self-updating install in the sandbox home (as now in agentfs and csbx `init-home.sh`). A shared pinned copy is a later option.
 - **Electron sandbox:** use the `unshare -Ur true` probe, else `--no-sandbox`. A setuid `chrome-sandbox` isn't possible on the share.
 
-### Config and agentfs mapping
-- Reuse csbx `Config` layering: built-in defaults, then `<install>/group.ini`, then `~/.config/cwrap/cwrap.ini`, then `profiles/NAME.ini`, then CLI flags. Also reuse `KNOWN_KEYS` warnings and `config show` with the origin of each value.
-- The default state root is `~/cwrap`, or `/l/$USER/cwrap` when the home is on NFS (`resolve_sandbox_root`).
-- Your profile (`config/agentfs.ini.example`) needs no directory shuffling:
+### Profiles and configuration (decided 2026-11-26, replaces the earlier layering)
+**A profile is a sandbox.** One profile has one home, one `/tmp`, one `/var`, at most one GUI instance, one keyring password entry and its own live binds. Profiles never share directories.
+
+- **Selecting the profile**, first match wins: `--profile NAME`, the environment variable `CWRAP_PROFILE`, `[general] profile` in `cwrap.ini`, then `default`.
+- **Profile files**: `~/.config/cwrap/profiles/NAME.ini`, for every profile including `default`. A missing file is fine for `default` (built-in values apply). For any other name it is an error, since that is probably a typo.
+- **Layering** (later layers win; `cwrap config show` gives the origin of each value):
+  1. built-in defaults;
+  2. `<install>/group.ini`;
+  3. `~/.config/cwrap/cwrap.ini`, shared by all profiles; left out when the profile sets `[profile] include_user_config = no`;
+  4. `profiles/NAME.ini`;
+  5. command line options.
+- **Directories:**
+  - The default root is `~/cwrap`, or `/l/$USER/cwrap` when the home is on NFS.
+  - Profile dir is `<root>/<NAME>/`, holding `home/`, `tmp/` and `var/` when var is not tmpfs. The default profile is in `~/cwrap/default/`.
+  - `[sandbox] home`, `tmp` and `var` can be relative to the profile dir, absolute, or (for tmp and var) `tmpfs`.
+- **Host runtime dir**: `$XDG_RUNTIME_DIR/cwrap/<NAME>/`. It holds the instance state (`instance.json`, `xpra.sock`, logs), the locks, `dirs.json` (the profile's home, tmp and var), and **`wrkbind/`**, which appears as `/wrk`. Live binds are per profile.
+- **Running checks** (at every start: shell, run, claude and the GUI instance):
+  - Every running sandbox of a profile holds a shared lock on `active.lock` and records its directories in `dirs.json`.
+  - Starting a profile whose home, tmp or var equals, contains, or lies inside those of *another running* profile is refused. The error names that profile.
+  - Several sandboxes of the *same* profile may run at once, e.g. a few shells. **At most one GUI instance per profile**: it is the systemd user service `cwrap-NAME.service`, which systemd keeps unique (see "systemd units").
+- **`--config FILE`** is for debugging only. `--config-layer profile|user|all` (default `profile`) chooses what FILE replaces:
+  - `profile`: FILE replaces `profiles/NAME.ini`;
+  - `user`: FILE replaces both `cwrap.ini` and `profiles/NAME.ini`;
+  - `all`: only built-in defaults and FILE are used.
+
+  With `--config`, cwrap refuses to run if *any* sandbox of the same profile, or with the same directories, is running.
+- **`[profile] ask_keyring_password = no|yes`** (default `no`). With `yes`, no password is generated or stored, neither in the host keyring nor in a file. gnome-keyring in the sandbox asks with its own dialog, first to set a password and then at each GUI start. This is meant for shared experiment-control computers.
+- `[general] profile` is honoured only in `group.ini` and `cwrap.ini`.
+
+### systemd units (decided 2026-11-27, replaces the hand-made supervisor locking)
+All target machines run systemd; there is no fallback.
+- **GUI instance** = transient service `cwrap-NAME.service`, started with `systemd-run --user --unit=… --slice=… --collect` and `Type=notify`, `NotifyAccess=main`, `KillMode=mixed`, `TimeoutStartSec=90`, `TimeoutStopSec=30`, stdout/stderr appended to `instance.log`. No unit files are installed: cwrap passes its own path, so share, laptop copy and self-update need nothing extra.
+  - The supervisor sends `READY=1` when `instance-init.sh` reports ready, so `systemd-run` returns only when the instance is usable (or failed).
+  - The caller's environment (DISPLAY, XAUTHORITY, LANG, XDG_CONFIG_HOME, ...) goes through a 0600 file of that start (`instance-env.PID.json`, deleted by the supervisor), never the user manager's environment: with `ssh -X`, the windows go to the ssh display. A supervisor without that file refuses to run.
+  - Uniqueness: systemd refuses a second unit of the same name. A cwrap that loses a start race waits until the unit is active and joins it.
+  - `cwrap stop` = `systemctl --user stop cwrap-NAME.service`: `KillMode=mixed` sends TERM to the supervisor only, which asks the apps to quit and ends the sandbox; after `TimeoutStopSec` systemd kills the rest. The user manager stops the units at logout.
+- **Slice per profile** `cwrap-NAME.slice` (inside `cwrap.slice`; `-` in NAME is escaped as `\x2d`, because a dash means nesting). The service, every app joined to it (`systemd-run --user --scope`) and every standalone shell/run/claude run in it, so resource limits cover the whole profile. `cwrap status` shows its memory and task use.
+- **`[systemd]` profile section**, layered like every other section; an empty value unsets a lower layer's value:
+  - resource-control keys (`MemoryMax`, `MemoryHigh`, `TasksMax`, `CPUQuota`, `IOWeight`, ...) are set on the slice with `systemctl --user set-property --runtime`. Leftover settings from an earlier start are reverted while nothing of the profile runs;
+  - other keys (`RuntimeMaxSec`, `Nice`, `OOMScoreAdjust`, ...) become `-p KEY=VALUE` of the service; systemd itself rejects unknown keys;
+  - keys cwrap relies on (`Type`, `ExecStart*`, `KillMode`, `NotifyAccess`, `Environment*`, `Standard*`, `Slice`, `Restart`, `TimeoutStartSec`, ...) are refused.
+  - On Ubuntu 22.04 the user manager has only the `memory` and `pids` controllers delegated: `CPU*`/`IO*` limits have no effect unless the admin delegates them. `doctor` warns.
+
+### agentfs mapping
+- agentfs is a profile, `~/.config/cwrap/profiles/agentfs.ini` (from `config/agentfs.ini.example`). Use it as `cwrap --profile agentfs …`, or set `CWRAP_PROFILE=agentfs`, or `[general] profile = agentfs` in `cwrap.ini`. It needs no directory shuffling:
 ```ini
 [sandbox]
 root = ~/agentfs
-home = home            ; ~/agentfs/home -> $HOME (Claude Code, .claude, .config/Code, .vscode reused)
-tmp  = tmp             ; new ~/agentfs/tmp; agrun's root/tmp left untouched
+home = ~/agentfs/home  ; -> $HOME (Claude Code, .claude, .config/Code, .vscode reused)
+tmp  = ~/agentfs/tmp   ; new; agrun's root/tmp left untouched
 [links]
 /rota                 = /m/phys/rota
 [mounts]

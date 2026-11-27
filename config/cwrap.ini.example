@@ -1,9 +1,19 @@
-# Your cwrap configuration (~/.config/cwrap/cwrap.ini). Only list what you want to change:
+# ~/.config/cwrap/cwrap.ini: your settings for ALL profiles (a profile can leave this file out with
+# [profile] include_user_config = no). Settings of one sandbox go into
+# ~/.config/cwrap/profiles/NAME.ini ("default" included). Only list what you want to change:
 # defaults come from cwrap itself and from the group config (<install>/group.ini).
-# See the effective configuration with:  cwrap config show
+# See the effective configuration with:  cwrap config show      (or: cwrap --profile NAME config show)
+
+[general]
+# profile used when you give no --profile and $CWRAP_PROFILE is not set
+# profile = default
+
+[profile]
+# yes: the sandbox keyring asks for its password in a dialog; nothing is stored on this computer
+# ask_keyring_password = no
 
 [sandbox]
-# root = auto          ; ~/cwrap, or local disk when your home is on NFS
+# root = auto          ; ~/cwrap (each profile in ~/cwrap/NAME/), or local disk when your home is on NFS
 # tmp_clean = stale    ; never | stale | all
 
 [network]
@@ -11,6 +21,9 @@
 
 [gpu]
 # mode = off           ; on: always give the sandbox the GPU (or use cwrap --gpu)
+
+[gui]
+# clipboard = both     ; both | to-sandbox | from-sandbox | off
 
 [links]
 # /rota = /m/phys/rota
@@ -28,3 +41,10 @@
 [env]
 # EDITOR = vim
 # HTTPS_PROXY =        ; empty value: pass the host's value through
+
+[systemd]
+# Limits for everything of a profile (its slice cwrap-PROFILE.slice), and settings of its GUI
+# instance service cwrap-PROFILE.service. See them with: cwrap status / systemctl --user status cwrap-PROFILE
+# MemoryMax = 8G
+# TasksMax = 2000
+# RuntimeMaxSec = 12h  ; end the GUI instance after 12 hours

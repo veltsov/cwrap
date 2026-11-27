@@ -16,8 +16,62 @@ Start here when continuing in a new session. The full design is in `docs/PLAN.md
   - in a throwaway root: DNS, identity, `/rota` link, cwd rules, `wrkbind` (read-only enforced, cwd mapped, `~/.ssh` refused), `doctor` and `--gpu` (Quadro P2000 visible);
   - with the agentfs layout (`config/agentfs.ini.example` plus `--env CWRAP_SKIP_INIT=1`, so `~/agentfs/home` was not modified): existing `~/.claude`, VS Code extensions and Claude Code 2.1.316 are visible, and the read-only mounts are read-only.
   - Unit tests: `python3 -m unittest discover -s tests` (30 tests, all pass).
-- **Not done yet**: an interactive shell session tried by the user; `init-home.sh` run against the real `~/agentfs/home` (it appends a `~/.bashrc.d` hook to `.bashrc` and writes `~/.cwrap/`).
-- Command name is `cwrap` (provisional). Project dir: `~/agentfs/home/wrk/claude-wrap`, a git repo with `apps/` ignored. Nothing is committed yet.
+- The user tried an interactive `cwrap shell` with the agentfs config, and it works. Phase 0 and 1 were committed as `435daf6`.
+- **Phase 2 (GUI instance) works on this host, but is not committed yet.**
+  - New commands: `desktop`, `code`, `browser [URL|--clipboard]`, `stop [--all]`, `status`, `keyring [status|password|reset]`, and the global `--gui` for shell/run/claude. The hidden `_instance` is the supervisor.
+  - **Instance:** `ensure_instance` spawns `cwrap <global args> _instance` detached. That supervisor:
+    - holds the profile lock;
+    - runs bwrap with `--info-fd` and `--die-with-parent` (the supervisor is the parent and stays);
+    - writes `instance.json` (pid, supervisor, mounts, gpu, …) to `$XDG_RUNTIME_DIR/cwrap/<profile>/`;
+    - waits for `ready`, then runs the host xpra client in a re-attach loop.
+    `cwrap stop` sends TERM to the supervisor, which TERMs every process in the instance's PID namespace, waits up to 8 s, then KILLs pid 1.
+  - **Inside** (`lib/sandbox/instance-init.sh`):
+    - removes stale Electron/Firefox locks;
+    - starts one `dbus-daemon` on `unix:path=/run/user/$UID/bus`;
+    - runs `keyring-unlock.sh` (the password file is deleted after use);
+    - writes the `claude://` and http(s) handler desktop files (including one named `com.anthropic.Claude.desktop`, because Desktop registers that name and the host may have its own install);
+    - creates an X cookie in `/run/user/$UID/Xauthority`, so the display refuses clients without it;
+    - starts the xpra server with `-nolisten local` and `--mmap` via the run dir, which is also mounted at its host path.
+  - **Join** (`join_argv`): `nsenter --user=<outer userns fd> -t PID -m -p -i -u [-n] --preserve-credentials -r -- nsenter -t 1 -U --preserve-credentials -- env -i … entry.sh`.
+    - Don't use `--wd`: util-linux 2.37 opens that path before entering the mount namespace. `entry.sh` changes to `CWRAP_START_DIR` instead.
+  - **Paths a running instance can't see** (`cwrap code PATH`, `--gui` from another cwd) are bound live into `/wrk/NAME` automatically (`make_visible`, which uses wrkbind).
+  - **In-sandbox launchers:** `desktop-launch.sh`, `code-launch.sh`, `browser-launch.sh`, and `bin/xdg-open`, a shim that sends `claude://` to Desktop and http(s) to the sandbox browser. `profile.sh` puts `lib/bin` first in PATH and sets `BROWSER`.
+  - **Config:**
+    - `[gui] xpra=auto xpra_min=5 display=100 clipboard=both border=magenta,2 client_args server_args`. **The clipboard default `both` differs from csbx (`off`); confirm with the user.**
+    - `[desktop] no_sandbox=auto keyring=auto|file|off`, `[code] password_store`, `[browser] order = host bundled`.
+  - **Apps fetched by hand for testing** (admin fetch is phase 3): VS Code 1.148.0 (`apps/vscode/`, from update.code.visualstudio.com, sha256 checked) and Firefox 161.0 (`apps/firefox/`, Mozilla SHA256SUMS checked, plus `distribution/policies.json` with DisableAppUpdate).
+  - **Tested live** with a throwaway config:
+    - Desktop starts in about 3 s with the keyring unlocked and no D-Bus timeout;
+    - VS Code opens the cwd, and a path the instance couldn't see becomes `/wrk/proj2`;
+    - Firefox shows the claude.ai sign-in page;
+    - `xdg-open claude://…` reaches the running Desktop, whose single instance forwards it;
+    - `--gui run` sees the same bus, display and keyring;
+    - stop and status work.
+  - Unit tests: 40, all pass.
+  - **Not done:**
+    - a full Claude sign-in through the sandbox browser (needs the user);
+    - committing phase 2;
+    - trying it with the agentfs config.
+- **Incident (2026-11-26):** a `python3 - <<'EOF'` edit whose body contained a bare `EOF` line ended early, and zsh ran the rest *on the host*. It deleted and rewrote `~/.Xauthority` with a wrong cookie. The user restored it from the old csbx copy (`~/csbx/run/gui-host/host.xauth`). **Lesson: edit files with the editor tool, never with shell heredocs that contain shell code.** `instance-init.sh` now refuses an `XAUTHORITY` outside `/run/user`.
+- **Second incident, the same day:** while reproducing a stop/start race with a throwaway `--config`, I left two GUI supervisors running. My test config and the user's agentfs config were both profile `default`, so they shared `$XDG_RUNTIME_DIR/cwrap/default/xpra.sock`. The orphaned clients kept kicking each other off, which made the tray icons flash. The user also asked for no further changes without agreement on the model; I had acted on a guess about a missing `$DISPLAY` that was in fact a wrong terminal. That resulted in:
+  - **The profile model** (spec in `docs/PLAN.md`, "Profiles and configuration"): one profile is one sandbox.
+    - Every profile, `default` included, has `profiles/NAME.ini`. `cwrap.ini` is shared by all profiles, and a profile can opt out with `[profile] include_user_config = no`.
+    - The profile is selected by `--profile`, then `$CWRAP_PROFILE`, then `[general] profile` in cwrap.ini or group.ini, then `default`.
+    - Directories are `<root>/<NAME>/{home,tmp}`. The run dir and **wrkbind** are `$XDG_RUNTIME_DIR/cwrap/<NAME>/`.
+    - Collisions with other running profiles are refused (`check_running`, `dirs.json`, `active.lock`). One GUI instance per profile: since 2026-11-27 systemd enforces it (see below).
+    - `--config FILE` together with `--config-layer profile|user|all` is a debugging option, refused while the same profile or the same directories run.
+    - New option `[profile] ask_keyring_password` (default no), which starts gnome-keyring without a password so gcr-prompter asks.
+  - **Race fixes:**
+    - `cwrap stop` waits for the supervisor's cleanup;
+    - the supervisor cleans up only if `instance.json` is still its own;
+    - a stale `xpra.sock` is removed before each start.
+  - **systemd move (2026-11-27, user's proposal):** the GUI instance is the transient user service `cwrap-NAME.service`, in the slice `cwrap-NAME.slice`, together with joined apps and standalone sessions (scopes). `instance.lock`, the supervisor-PID checks and the kill/wait logic are gone. A `[systemd]` profile section sets limits (slice) and service settings (option A of the discussion: `-p KEY=VALUE`, reserved keys refused). Spec: `docs/PLAN.md`, "systemd units". Live-tested with throwaway profiles t1/t2: start ~13 s with a fresh home, `MemoryMax`/`TasksMax`/`RuntimeMaxSec` applied, two simultaneous starts join one instance, collision refused, Firefox counted in the slice, stop 0.5 s with no leftovers.
+  - **No DISPLAY lookup:** a missing `$DISPLAY` is an error when an instance has to start (decided 2026-11-27: no guessing via loginctl or X sockets, to avoid surprises such as windows opening on the office screen from an ssh login). Joining a running instance needs no host display.
+  - **DPI warning:** `Xvfb -dpi 96` silences it (0 warnings in the log).
+  - **Live test** with `XDG_CONFIG_HOME` in the scratchpad: profile `t1` runs; a second supervisor exits with 3; profile `t2` with t1's home is refused; `--config` is refused while t1 runs; stop leaves no processes.
+  - **Not tested live:** `ask_keyring_password = yes`, which would pop up dialogs on the user's screen.
+  - **Test leftovers in the user's host keyring:** entries "cwrap sandbox keyring" for profiles `default` and `t1`, created by my tests.
+- Command name is `cwrap` (provisional). Project dir: `~/agentfs/home/wrk/claude-wrap`, a git repo with `apps/` ignored.
 
 ## Sources examined
 - **`~/agentfs/home/wrk/claude-cont`**: the old podman-based `csbx` (Python, `bin/csbx`, about 2.9k lines). The code to reuse is listed in the PLAN section "Code reused from claude-cont". The most valuable parts:
@@ -129,6 +183,7 @@ Start here when continuing in a new session. The full design is in `docs/PLAN.md
 
 ## Next steps
 1. Remaining phase 0 checks on other machines: one Ubuntu 24.04 machine (AppArmor userns restriction, Chromium sandbox probe, noble xpra `.deb`s) and one AD/SSSD machine (identity files).
-2. Phase 2 (instance and GUI) as in the PLAN, using the spike results above.
+2. Finish phase 2. The user is testing the agentfs profile (`~/.config/cwrap/profiles/agentfs.ini`). Then commit. The Claude sign-in will be tested by the user on a new machine, at deployment.
+3. Phase 3: `admin fetch|prune` (automate the manual downloads described in the status above), `install.sh` (share and `--local`), host desktop entries, `doctor` checks for xpra, Xvfb, keyring and apps, and `self-update`.
 
 Host tools present: bwrap 0.12, Xvfb, gnome-keyring-daemon, dbus-daemon, xdg-dbus-proxy, slirp4netns, secret-tool, nsenter (util-linux 2.37), xauth, bindfs, fusermount. Missing: xpra, pasta, and a host Firefox (it is a flatpak here).

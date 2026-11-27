@@ -1,0 +1,9 @@
+#!/bin/bash
+# cwrap: xdg-open inside the sandbox. Sign-in links (claude://) go to Claude Desktop, web pages to
+# the sandbox browser, everything else to the system xdg-open.
+lib="${CWRAP_LIB:-/run/cwrap/lib}"
+case "${1:-}" in
+    claude:*)            exec "${lib}/desktop-launch.sh" "$1" ;;
+    http://*|https://*)  exec "${lib}/browser-launch.sh" "$1" ;;
+esac
+exec /usr/bin/xdg-open "$@"
