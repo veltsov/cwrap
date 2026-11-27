@@ -119,19 +119,23 @@ if [ -n "${CWRAP_XPRA_ROOT:-}" ]; then
     xpra=(env PYTHONPATH="${CWRAP_XPRA_ROOT}/usr/lib/python3/dist-packages"
           XDG_CONFIG_DIRS="/etc/xdg:${CWRAP_XPRA_ROOT}/etc"
           XPRA_INSTALL_PREFIX="${CWRAP_XPRA_ROOT}/usr"
-          python3 "${CWRAP_XPRA_ROOT}/usr/bin/xpra")
+          python3 "${LIB}/xpra-server.py" "${CWRAP_XPRA_ROOT}/usr/bin/xpra")
 else
-    xpra=(xpra)
+    xpra=(python3 "${LIB}/xpra-server.py" "$(command -v xpra)")
 fi
+# xpra-server.py: plain xpra without the false "DPI Issue" desktop notification after it resizes
+# the screen to the client's size (see the file)
 # -nolisten local: no abstract X socket (it would be visible in the host network namespace)
-# -dpi 96: Xvfb's own physical size for the huge virtual screen gives ~51x35 DPI, and xpra then
-# warns ("DPI set to 51 x 35 (wanted 96 x 96)") on every client connection
+# -dpi 96: a sane physical size for the virtual screen (Xvfb's default gives ~51x35 DPI)
 xvfb="Xvfb -screen 0 8192x4096x24 -dpi 96 +extension GLX +extension RANDR +extension RENDER +extension Composite -extension DOUBLE-BUFFER -nolisten tcp -nolisten local -noreset -auth ${XAUTHORITY}"
 # shellcheck disable=SC2086
-"${xpra[@]}" start "${DISPLAY}" --daemon=no --bind="${RUN}/xpra.sock" --xvfb="${xvfb}" \
+# XPRA_CLIENT_CAN_SHUTDOWN=0: the tray's "Shutdown Session" is greyed out (it would kill the apps
+# without letting them save); --start-new-commands=no: no "Run Command"/"Start" menu (programs
+# started there would bypass cwrap's tracking of running apps)
+XPRA_CLIENT_CAN_SHUTDOWN=0 "${xpra[@]}" start "${DISPLAY}" --daemon=no --bind="${RUN}/xpra.sock" --xvfb="${xvfb}" \
     --mdns=no --pulseaudio=no --speaker=off --microphone=off --webcam=no --printing=no \
     --file-transfer=no --open-files=no --open-url=no --html=off --systemd-run=no \
-    --start-via-proxy=no --dbus-launch= --notifications=yes --exit-with-children=no \
+    --start-via-proxy=no --dbus-launch= --notifications=yes --exit-with-children=no --start-new-commands=no \
     --dpi=96 --ssh-upgrade=no --clipboard="${CB}" --clipboard-direction="${CBDIR}" \
     ${CWRAP_XPRA_SERVER_ARGS:-} &
 srv=$!

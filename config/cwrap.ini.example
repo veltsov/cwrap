@@ -24,6 +24,7 @@
 
 [gui]
 # clipboard = both     ; both | to-sandbox | from-sandbox | off
+# idle_stop = 15m      ; end the GUI instance after this long without apps: 30m, 2h, never
 
 [links]
 # /rota = /m/phys/rota

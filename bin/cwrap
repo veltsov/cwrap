@@ -123,6 +123,8 @@ display = 100
 clipboard = both
 # colored frame around sandbox windows (xpra --border), or off
 border = magenta,2
+# end the GUI instance when no app (or shell) of the profile has run for this long: 15m, 1h, never
+idle_stop = 15m
 client_args =
 server_args =
 
@@ -1433,10 +1435,13 @@ def do_wrkbind(ctx, src, name, ro, quiet=False):
     active = wrkbind_mounts(ctx)
     if name in active:
         raise CwrapError("/wrk/%s is already bound (to %s); `cwrap wrkunbind %s` first" % (name, active[name], name))
-    ctx.sbx.ensure()
     mp = os.path.join(ctx.sbx.wrkbind, name)
-    os.makedirs(mp, exist_ok=True)
     argv = [bindfs, "--no-allow-other"] + (["-r"] if ro else []) + [src, mp]
+    if ctx.dry_run:
+        print("would run: %s" % shjoin(argv))
+        return
+    ctx.sbx.ensure()
+    os.makedirs(mp, exist_ok=True)
     rc, out, err = host.run(argv, timeout=30)
     if rc != 0:
         try:
@@ -1476,6 +1481,9 @@ def cmd_wrkunbind(ctx):
             rc_all = 1
             continue
         mp = os.path.join(ctx.sbx.wrkbind, name)
+        if ctx.dry_run:
+            print("would run: %s" % shjoin([fuser, "-u", mp]))
+            continue
         rc, out, err = ctx.host.run([fuser, "-u", mp], timeout=30)
         if rc != 0:
             warn("could not unbind /wrk/%s: %s" % (name, (err or out).strip()))
@@ -1497,6 +1505,15 @@ def cmd_init(ctx):
     a = ctx.args
     host = ctx.host
     cfg_path = user_config_path(host, a)
+    if ctx.dry_run:
+        if not os.path.exists(cfg_path):
+            print("would write %s from config/cwrap.ini.example" % cfg_path)
+        print("would create the sandbox directories under %s (profile %s, home %s)"
+              % (ctx.sbx.base, ctx.profile, ctx.sbx.home))
+        print("would %s the identity files in %s" % ("regenerate" if getattr(a, "identity", False)
+                                                    else "check (and if needed write)", ctx.sbx.etc))
+        print("would run lib/sandbox/init-home.sh in the sandbox")
+        return 0
     if not os.path.exists(cfg_path):
         example = os.path.join(ctx.repo, "config", "cwrap.ini.example")
         os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
@@ -1586,6 +1603,14 @@ def cmd_doctor(ctx):
                         "your user manager (only: %s)" % (key, need, ctrl.strip() or "none"))
     if slc_props or svc_props:
         res("INFO", "[systemd] %s" % " ".join(slc_props + svc_props))
+    try:
+        idle = parse_duration(ctx.cfg.get("gui", "idle_stop", "15m"))
+        res("INFO", "the GUI instance ends after %s without apps" % ctx.cfg.get("gui", "idle_stop", "15m")
+            if idle else "the GUI instance never ends by itself ([gui] idle_stop = never)")
+    except CwrapError as exc:
+        res("FAIL", "[gui] idle_stop: %s" % exc)
+    if not os.path.exists(os.path.join(ctx.repo, "lib", "host", "dialog.py")):
+        res("FAIL", "lib/host/dialog.py is missing from the install")
     res("INFO", "sandbox root %s (%s); home %s; /tmp %s" % (
         ctx.sbx.base, ctx.sbx.reason, ctx.sbx.home, ctx.sbx.tmp or "tmpfs"))
     if host.is_network_fs(ctx.sbx.home):
@@ -1844,6 +1869,10 @@ def cmd_keyring(ctx):
         if not sandbox_keyring_files(ctx):
             info("no sandbox keyring to reset")
             return 0
+        if ctx.dry_run:
+            print("would move the sandbox keyring aside (a new one is made at the next GUI start): %s"
+                  % ", ".join(sandbox_keyring_files(ctx)))
+            return 0
         move_sandbox_keyring_aside(ctx, "reset")
         return 0
     raise CwrapError("usage: cwrap keyring [status|password|reset]")
@@ -1861,7 +1890,8 @@ def instance_paths(ctx):
     return {"json": os.path.join(r, "instance.json"), "ready": os.path.join(r, "ready"),
             "sock": os.path.join(r, "xpra.sock"), "log": os.path.join(r, "instance.log"),
             "client_log": os.path.join(r, "client.log"), "mmap": os.path.join(r, "xpra.mmap"),
-            "keyring": os.path.join(r, "keyring-password"), "launch_log": os.path.join(r, "launch.log")}
+            "keyring": os.path.join(r, "keyring-password"), "launch_log": os.path.join(r, "launch.log"),
+            "quit": os.path.join(r, "quit-state")}
 
 
 def pid_is_bwrap(pid):
@@ -2189,6 +2219,107 @@ def stop_instance_processes(pid1, timeout=8.0):
         pass
 
 
+QUIT_BUTTON = "Quit sandbox"
+QUIT_WAIT = 15            # seconds the apps get to close their windows before cwrap asks the user
+QUIT_WAIT_MORE = 30       # after "Wait"
+IDLE_CHECK_EVERY = 5.0
+
+
+def parse_duration(text):
+    """'15m', '1h', '90s', '600' -> seconds; 'never', 'off', '0' or empty -> 0 (disabled)."""
+    t = (text or "").strip().lower()
+    if t in ("", "never", "off", "no", "0"):
+        return 0
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h)?$", t)
+    if not m:
+        raise CwrapError("invalid duration %r (examples: 15m, 1h, 600s, never)" % text)
+    return float(m.group(1)) * {None: 1, "s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600}[m.group(2)]
+
+
+def own_slice_dir(cgroup_file="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """cgroupfs directory of the slice that holds the calling process's unit (cgroup v2), or None."""
+    try:
+        with open(cgroup_file) as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    return os.path.dirname(root + line[3:].strip())
+    except OSError:
+        pass
+    return None
+
+
+def slice_app_pids(slice_dir):
+    """Pids in the scopes of a profile's slice: everything users started (joined apps and shells,
+    standalone sandboxes, and whatever those started, background jobs included: a process cannot
+    leave its cgroup, /sys/fs/cgroup is read-only in the sandbox). The GUI instance's own processes
+    (bus, keyring, xpra) are in its service, not in a scope."""
+    pids = []
+    try:
+        entries = os.listdir(slice_dir)
+    except (OSError, TypeError):
+        return pids
+    for e in entries:
+        if e.endswith(".scope"):
+            try:
+                with open(os.path.join(slice_dir, e, "cgroup.procs")) as fh:
+                    pids += [int(x) for x in fh.read().split()]
+            except (OSError, ValueError):
+                pass
+    return pids
+
+
+def instance_windows(ctx, inst, env, action="list"):
+    """The app windows on the instance's display ([{id, title, closable}]), via lib/sandbox/windows.py;
+    action "close" first asks each window to close (as its close button does). None on failure."""
+    argv, fd = join_argv(ctx, inst, ["/usr/bin/python3", "-I", SANDBOX_LIB + "/windows.py", action], env)
+    try:
+        r = subprocess.run(argv, pass_fds=(fd,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        os.close(fd)
+    for line in reversed(r.stdout.splitlines()):
+        if line.startswith("{"):
+            try:
+                return json.loads(line)["windows"]
+            except (ValueError, KeyError):
+                break
+    print("cwrap: cannot list the windows: %s" % (r.stderr.strip() or "exit %d" % r.returncode),
+          file=sys.stderr)
+    return None
+
+
+def start_dialog(ctx, title, text, buttons):
+    """A question on the host desktop (lib/host/dialog.py), running on its own; its stdout gives the
+    chosen button. The first button is the default and the answer when the dialog is closed."""
+    path = os.path.join(ctx.repo, "lib", "host", "dialog.py")
+    try:
+        return subprocess.Popen([sys.executable, "-I", path, title, text] + list(buttons),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                                start_new_session=True)
+    except OSError as exc:
+        print("cwrap: cannot show a dialog: %s" % exc, file=sys.stderr)
+        return None
+
+
+def dialog_answer(proc):
+    try:
+        return proc.stdout.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def end_proc(proc, timeout=3):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def cmd_instance_supervisor(ctx):
     """Hidden command `_instance`: the main process of the service cwrap-PROFILE.service (systemd
     keeps it unique per profile). Owns the instance's bwrap and the host xpra client; tells systemd
@@ -2219,23 +2350,39 @@ def cmd_instance_supervisor(ctx):
     inst = {"pid": child, "supervisor": os.getpid(), "profile": ctx.profile, "gpu": ctx.gpu(),
             "network": ctx.network(), "started": time.time(), "home": ctx.sbx.home,
             "mounts": [[m.src, m.dst] for m in binfo["mounts"]], "xpra": xp["kind"] + " " + xp["version"],
-            "display": env["DISPLAY"], "desktop": env["CWRAP_DESKTOP_BIN"], "code": env["CWRAP_CODE_DIR"]}
+            "display": env["DISPLAY"], "desktop": env["CWRAP_DESKTOP_BIN"], "code": env["CWRAP_CODE_DIR"],
+            # its manager quits gracefully on SIGUSR1 (an older manager would just die of it)
+            "graceful_quit": 1}
     tmp = p["json"] + ".new"
     with open(tmp, "w") as fh:
         json.dump(inst, fh, indent=1)
     os.replace(tmp, p["json"])
 
-    state = {"stop": False, "client": None}
+    try:
+        idle_after = parse_duration(ctx.cfg.get("gui", "idle_stop", "15m"))
+    except CwrapError as exc:
+        print("cwrap: [gui] idle_stop: %s; not stopping when idle" % exc, file=sys.stderr)
+        idle_after = 0
+    jenv = join_env(ctx)
+    name = ctx.profile
+    state = {"stop": False, "quit": False}
+    cl = {"proc": None, "next": 0.0, "dialog": None, "quitting": False}
 
     def on_term(signum, frame):
+        # systemd's stop (logout, RuntimeMaxSec, cwrap stop --force): no questions
         state["stop"] = True
-        c = state["client"]
+        end_proc(cl["dialog"], 0)
+        c = cl["proc"]
         if c and c.poll() is None:
             c.terminate()
         stop_instance_processes(child)
 
+    def on_quit(signum, frame):
+        state["quit"] = True                  # cwrap stop: quit like the dialog's "Quit sandbox"
+
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
+    signal.signal(signal.SIGUSR1, on_quit)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     while bw.poll() is None and not os.path.exists(p["ready"]) and not state["stop"]:
@@ -2259,20 +2406,129 @@ def cmd_instance_supervisor(ctx):
     client += cb_opts + shlex.split(ctx.cfg.get("gui", "client_args", ""))
     cenv = dict(os.environ)
     cenv.update(xp["host_env"])
+
+    def write_quit_state(text):
+        try:
+            with open(p["quit"], "w") as fh:
+                fh.write(text + "\n")
+        except OSError:
+            pass
+
+    def tend():
+        """Keep the host client attached. After the tray's Disconnect (the client exits with 0; a lost
+        connection exits otherwise) re-attach at once, so the windows and any "save?" questions come
+        back, and ask whether to quit the sandbox."""
+        now = time.time()
+        c = cl["proc"]
+        if c is not None and c.poll() is not None:
+            cl["proc"] = None
+            cl["next"] = now + 3
+            if c.returncode == 0 and not cl["quitting"] and cl["dialog"] is None:
+                cl["next"] = now
+                cl["dialog"] = start_dialog(
+                    ctx, "Quit the cwrap sandbox %s?" % name,
+                    "You disconnected from the windows of the sandbox %s. The sandbox is still "
+                    "running and its windows come back.\n\n"
+                    "%s: its apps are asked to close (they may ask you to save your work), then the "
+                    "sandbox ends.\nKeep running: nothing changes." % (name, QUIT_BUTTON),
+                    ["Keep running", QUIT_BUTTON])
+        if cl["proc"] is None and now >= cl["next"] and bw.poll() is None and not state["stop"]:
+            with open(p["client_log"], "a") as log:
+                log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(client)))
+                log.flush()
+                cl["proc"] = subprocess.Popen(client, env=cenv, stdin=subprocess.DEVNULL, stdout=log,
+                                              stderr=log, start_new_session=True)
+        d = cl["dialog"]
+        if d is not None and d.poll() is not None:
+            cl["dialog"] = None
+            if dialog_answer(d) == QUIT_BUTTON:
+                state["quit"] = True
+
+    def graceful_quit():
+        """Ask the apps to close as if the user closed their windows (they may ask to save), wait
+        for that (asking the user when windows stay open), then end the rest. False: cancelled."""
+        cl["quitting"] = True
+        end_proc(cl["dialog"], 0)
+        cl["dialog"] = None
+        write_quit_state("closing")
+        wins = instance_windows(ctx, inst, jenv, "close")
+        print("cwrap: quitting: asked %s window(s) to close" % ("?" if wins is None else
+              sum(1 for w in wins if w["closable"])), file=sys.stderr)
+        wait_until = time.time() + QUIT_WAIT
+        next_check = time.time() + 1
+        ask = None
+        try:
+            while not state["stop"] and bw.poll() is None:
+                tend()
+                now = time.time()
+                if ask is not None:
+                    if ask.poll() is not None:
+                        ans = dialog_answer(ask)
+                        ask = None
+                        if ans == "Quit anyway":
+                            break
+                        if ans == "Cancel quit":
+                            print("cwrap: quitting cancelled by the user", file=sys.stderr)
+                            write_quit_state("cancelled")
+                            return False
+                        wait_until = now + QUIT_WAIT_MORE        # "Wait" (or the dialog closed)
+                elif now >= next_check:
+                    next_check = now + 1
+                    wins = instance_windows(ctx, inst, jenv, "list")
+                    still = [w for w in wins or [] if w["closable"]]
+                    if wins is not None and not still:
+                        break
+                    if now >= wait_until:
+                        titles = "\n".join("  " + (w["title"] or "(untitled window)") for w in still[:8])
+                        ask = start_dialog(
+                            ctx, "Apps of the sandbox %s are still open" % name,
+                            "These windows are still open:\n%s\n\nThey may be waiting for you, for "
+                            "example to decide whether to save your work.\n\n"
+                            "Quit anyway: end them now (unsaved work is lost)." % (titles or "  ?"),
+                            ["Wait", "Quit anyway", "Cancel quit"])
+                        if ask is None:
+                            wait_until = now + QUIT_WAIT_MORE
+                time.sleep(0.5)
+            if state["stop"] or bw.poll() is not None:
+                return True
+            # the windows are gone: give their apps a moment to exit, then end what is left (tray
+            # apps, background jobs) and the instance itself
+            deadline = time.time() + 5
+            mine = set(instance_processes(child))
+            while time.time() < deadline and mine & set(slice_app_pids(sdir)):
+                tend()
+                time.sleep(0.3)
+            stop_instance_processes(child)
+            return True
+        finally:
+            end_proc(ask, 0)
+            cl["quitting"] = False
+
+    sdir = own_slice_dir()
+    idle_since = time.time()
+    next_idle = 0.0
     while bw.poll() is None and not state["stop"]:
-        with open(p["client_log"], "a") as log:
-            log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(client)))
-            log.flush()
-            state["client"] = subprocess.Popen(client, env=cenv, stdin=subprocess.DEVNULL, stdout=log,
-                                               stderr=log, start_new_session=True)
-        while bw.poll() is None and state["client"].poll() is None and not state["stop"]:
-            time.sleep(0.5)
-        if bw.poll() is None and not state["stop"]:
-            time.sleep(3)                     # the user disconnected the client: re-attach
+        tend()
+        if state["quit"]:
+            state["quit"] = False
+            graceful_quit()
+            state["quit"] = False
+            idle_since = time.time()
+            continue
+        now = time.time()
+        if idle_after and sdir and now >= next_idle:
+            next_idle = now + IDLE_CHECK_EVERY
+            if slice_app_pids(sdir) or cl["dialog"] is not None:
+                idle_since = now
+            elif now - idle_since >= idle_after:
+                print("cwrap: no app ran in the sandbox for %s: ending the GUI instance ([gui] "
+                      "idle_stop)" % ctx.cfg.get("gui", "idle_stop", "15m"), file=sys.stderr)
+                stop_instance_processes(child)
+                continue
+        time.sleep(0.5)
     sd_notify("STOPPING=1")
-    c = state["client"]
-    if c and c.poll() is None:
-        c.terminate()
+    end_proc(cl["dialog"], 0)
+    end_proc(cl["proc"])
     bw.wait()
     # clean up only if the run dir still describes this instance (a new one may have started)
     try:
@@ -2281,7 +2537,7 @@ def cmd_instance_supervisor(ctx):
     except (OSError, ValueError):
         mine = True
     if mine:
-        for k in ("json", "ready", "sock", "mmap", "keyring"):
+        for k in ("json", "ready", "sock", "mmap", "keyring", "quit"):
             try:
                 os.unlink(p[k])
             except OSError:
@@ -2532,6 +2788,66 @@ def cmd_gui_session(ctx, kind, prog):
     os.execvp(argv[0], argv)
 
 
+def graceful_stop(ctx, prof):
+    """Ask the instance's manager to quit like the Disconnect dialog's "Quit sandbox" (SIGUSR1) and
+    wait until the service is gone, or the user cancelled in the dialog. No time limit: apps may be
+    waiting for the user (to save)."""
+    qf = os.path.join(ctx.sbx.run_base, prof, "quit-state")
+    try:
+        os.unlink(qf)
+    except OSError:
+        pass
+    info("asking the apps of profile %s to close; answer their questions (for example whether to "
+         "save) in their windows" % prof)
+    r, _, err = systemctl(ctx, "kill", "--kill-who=main", "--signal=SIGUSR1", unit_names(prof)[0])
+    if r != 0:
+        warn("cannot reach the GUI instance of profile %s: %s" % (prof, err.strip() or "exit %d" % r))
+        return 1
+    try:
+        while True:
+            st, _ = unit_state(ctx, prof)
+            if st not in ("active", "activating", "reloading", "deactivating"):
+                return 0
+            try:
+                with open(qf) as fh:
+                    q = fh.read().strip()
+            except OSError:
+                q = ""
+            if q == "cancelled":
+                warn("quitting was cancelled in the dialog: the GUI instance of profile %s keeps "
+                     "running" % prof)
+                return 1
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        warn("not waiting any more; the instance of profile %s keeps closing. To end it at once "
+             "(unsaved work is lost): cwrap --profile %s stop --force" % (prof, prof))
+        return 130
+
+
+def hard_stop(ctx, prof):
+    """cwrap stop --force: systemd's stop (the apps get SIGTERM, no questions; systemd kills what is
+    left after TimeoutStopSec); if that fails or hangs, SIGKILL everything of the service."""
+    svc = unit_names(prof)[0]
+    info("stopping the GUI instance of profile %s at once (apps get no chance to ask about saving)" % prof)
+    r, _, err = systemctl(ctx, "stop", svc, timeout=45)
+    state, _ = unit_state(ctx, prof)
+    if r == 0 and state not in ("active", "activating", "reloading", "deactivating"):
+        return 0
+    warn("systemd could not stop %s (%s): killing it" % (svc, err.strip() or "state %s" % state))
+    systemctl(ctx, "kill", "--signal=SIGKILL", svc)
+    for _ in range(20):
+        state, _ = unit_state(ctx, prof)
+        if state not in ("active", "activating", "reloading", "deactivating"):
+            break
+        time.sleep(0.25)
+    systemctl(ctx, "reset-failed", svc)
+    if state in ("active", "activating", "reloading", "deactivating"):
+        warn("%s is still %s; see: systemctl --user status %s" % (svc, state, svc))
+        return 1
+    return 0
+
+
 def cmd_stop(ctx):
     profiles = [ctx.profile]
     if ctx.args.all:
@@ -2539,21 +2855,33 @@ def cmd_stop(ctx):
             profiles = sorted(os.listdir(ctx.sbx.run_base))
         except OSError:
             profiles = []
-    stopped = 0
+    stopped, rc = 0, 0
     for prof in profiles:
-        state, _ = unit_state(ctx, prof)
+        state, mainpid = unit_state(ctx, prof)
         if state not in ("active", "activating", "reloading", "deactivating"):
             continue
-        info("stopping the GUI instance of profile %s (apps are asked to quit)" % prof)
-        # waits until the service is gone: its supervisor asks the apps to quit, then ends the
-        # sandbox; systemd kills whatever is left after TimeoutStopSec
-        rc, _, err = systemctl(ctx, "stop", unit_names(prof)[0], timeout=90)
-        if rc != 0:
-            warn("could not stop %s: %s" % (unit_names(prof)[0], err.strip() or "exit %d" % rc))
         stopped += 1
+        try:
+            with open(os.path.join(ctx.sbx.run_base, prof, "instance.json")) as fh:
+                graceful = json.load(fh).get("graceful_quit") and True
+        except (OSError, ValueError, AttributeError):
+            graceful = False
+        graceful = graceful and state == "active" and mainpid and not ctx.force
+        if ctx.dry_run:
+            how = ("graceful quit (systemctl --user kill --kill-who=main --signal=SIGUSR1 %s)" if graceful
+                   else "systemctl --user stop %s, then SIGKILL if that fails")
+            print("would stop the GUI instance of profile %s: %s" % (prof, how % unit_names(prof)[0]))
+            continue
+        if graceful:
+            rc = max(rc, graceful_stop(ctx, prof))
+            continue
+        if not ctx.force and state == "active":
+            info("the GUI instance of profile %s was started by an older cwrap: its apps get no "
+                 "chance to ask about saving" % prof)
+        rc = max(rc, hard_stop(ctx, prof))
     if not stopped:
         info("no GUI instance running" + ("" if ctx.args.all else " for profile %s" % ctx.profile))
-    return 0
+    return rc
 
 
 def human_bytes(n):
@@ -2638,7 +2966,9 @@ commands:
   code [PATH...]          VS Code in the GUI instance (paths it cannot see are bound into /wrk)
   browser [URL|--clipboard]
                           the sandbox's Firefox (for signing in: claude:// links reach Claude Desktop)
-  stop [--all]            stop the GUI instance (apps are asked to quit first)
+  stop [--all] [--force]  stop the GUI instance: its apps are asked to close, as when you close their
+                          windows (they may ask whether to save); --force: at once, without questions
+                          (when something is broken; unsaved work is lost)
   status                  running sandboxes, GUI instances, memory use and live binds
                           (the GUI instance is the user service cwrap-PROFILE.service)
   keyring [status|password|reset]
@@ -2664,7 +2994,8 @@ options (before the command; for run/claude put them before the command or end t
   --no-cwd                do not mount the current directory   --cwd-ro  mount it read-only
   --env KEY=VALUE         set a variable in the sandbox
   --force                 allow mounts that are normally refused
-  --dry-run               print the bwrap command instead of running it
+  --dry-run               show what would be done instead of doing it (shell/run/claude: print
+                          the bwrap command)
 
 debugging:
   --config FILE           use FILE in place of the profile file; refuses to run while the profile (or

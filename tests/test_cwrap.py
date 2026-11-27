@@ -7,6 +7,7 @@ taken from the machine running the tests (Linux only)."""
 import grp
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pwd
 import shutil
@@ -691,11 +692,94 @@ class SystemdTest(Base):
         finally:
             cw.pid_is_bwrap = orig
 
-    def test_stop_uses_systemctl(self):
-        ctx = self.ctx(argv=("stop",))
-        ctx.host.systemd = {"show cwrap-default.service": (0, "ActiveState=active\nMainPID=42\n", "")}
-        cw.cmd_stop(ctx)
+    def test_stop_force_uses_systemctl_stop(self):
+        ctx = self.ctx(argv=("stop", "--force"))
+        self._instance_json(ctx)
+        self.assertEqual(self._patched_stop(ctx, [("active", 42), ("inactive", 0)]), 0)
         self.assertIn(["systemctl", "--user", "stop", "cwrap-default.service"], ctx.host.calls)
+        self.assertFalse(any("--signal=SIGUSR1" in c for c in ctx.host.calls))
+        self.assertFalse(any("--signal=SIGKILL" in c for c in ctx.host.calls))
+
+    def test_stop_force_kills_a_hanging_instance(self):
+        ctx = self.ctx(argv=("--force", "stop"))
+        self._instance_json(ctx)
+        ctx.host.systemd = {"--user stop": (1, "", "Job for cwrap-default.service canceled.")}
+        self.assertEqual(self._patched_stop(ctx, [("active", 42), ("deactivating", 42), ("inactive", 0)]), 0)
+        self.assertIn(["systemctl", "--user", "kill", "--signal=SIGKILL", "cwrap-default.service"],
+                      ctx.host.calls)
+        self.assertIn(["systemctl", "--user", "reset-failed", "cwrap-default.service"], ctx.host.calls)
+
+    def _patched_stop(self, ctx, states, on_sleep=None):
+        orig = cw.unit_state, cw.time.sleep
+        seq = list(states)
+        cw.unit_state = lambda c, prof=None: seq.pop(0) if len(seq) > 1 else seq[0]
+        cw.time.sleep = on_sleep or (lambda t: None)
+        try:
+            return cw.cmd_stop(ctx)
+        finally:
+            cw.unit_state, cw.time.sleep = orig
+
+    def _instance_json(self, ctx, graceful=True):
+        d = os.path.join(ctx.sbx.run_base, "default")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "instance.json"), "w") as fh:
+            json.dump({"pid": 7, "graceful_quit": 1} if graceful else {"pid": 7}, fh)
+
+    def test_stop_of_an_older_manager_uses_systemctl_stop(self):
+        ctx = self.ctx(argv=("stop",))
+        self._instance_json(ctx, graceful=False)
+        self._patched_stop(ctx, [("active", 42), ("inactive", 0)])
+        self.assertIn(["systemctl", "--user", "stop", "cwrap-default.service"], ctx.host.calls)
+        self.assertFalse(any("kill" in c for c in ctx.host.calls))
+
+    def test_stop_dry_run_stops_nothing(self):
+        ctx = self.ctx(argv=("--dry-run", "stop"))
+        self._instance_json(ctx)
+        self._patched_stop(ctx, [("active", 42)])
+        self.assertFalse(any(c[2] in ("stop", "kill") for c in getattr(ctx.host, "calls", []) if len(c) > 2))
+
+    def test_stop_asks_the_manager_to_quit(self):
+        ctx = self.ctx(argv=("stop",))
+        self._instance_json(ctx)
+        rc = self._patched_stop(ctx, [("active", 42), ("active", 42), ("inactive", 0)])
+        self.assertEqual(rc, 0)
+        self.assertIn(["systemctl", "--user", "kill", "--kill-who=main", "--signal=SIGUSR1",
+                       "cwrap-default.service"], ctx.host.calls)
+        self.assertNotIn(["systemctl", "--user", "stop", "cwrap-default.service"], ctx.host.calls)
+
+    def test_stop_cancelled_in_the_dialog(self):
+        ctx = self.ctx(argv=("stop",))
+        self._instance_json(ctx)
+        qf = os.path.join(ctx.sbx.run_base, "default", "quit-state")
+        os.makedirs(os.path.dirname(qf), exist_ok=True)
+
+        def user_cancels(t):
+            with open(qf, "w") as fh:
+                fh.write("cancelled\n")
+        self.assertEqual(self._patched_stop(ctx, [("active", 42)], user_cancels), 1)
+
+    def test_parse_duration(self):
+        self.assertEqual(cw.parse_duration("15m"), 900)
+        self.assertEqual(cw.parse_duration("1h"), 3600)
+        self.assertEqual(cw.parse_duration("90"), 90)
+        self.assertEqual(cw.parse_duration("30s"), 30)
+        for off in ("never", "off", "0", ""):
+            self.assertEqual(cw.parse_duration(off), 0)
+        self.assertRaises(cw.CwrapError, cw.parse_duration, "soon")
+
+    def test_slice_app_pids(self):
+        root = os.path.join(self.tmp, "cg")
+        sl = os.path.join(root, "user.slice", "cwrap.slice", "cwrap-p.slice")
+        for d, procs in (("cwrap-p.service", "10\n11\n"), ("run-a.scope", "20\n21\n"), ("run-b.scope", "")):
+            os.makedirs(os.path.join(sl, d))
+            with open(os.path.join(sl, d, "cgroup.procs"), "w") as fh:
+                fh.write(procs)
+        cg = os.path.join(self.tmp, "cgroup")
+        with open(cg, "w") as fh:
+            fh.write("0::/user.slice/cwrap.slice/cwrap-p.slice/cwrap-p.service\n")
+        self.assertEqual(cw.own_slice_dir(cg, root), sl)
+        self.assertEqual(sorted(cw.slice_app_pids(sl)), [20, 21])        # the service is not an app
+        self.assertEqual(cw.slice_app_pids(os.path.join(self.tmp, "nope")), [])
 
     def test_instance_env_file(self):
         saved = dict(os.environ)
