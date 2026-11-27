@@ -164,7 +164,7 @@ class ConfigTest(Base):
         ctx = self.ctx(argv=("--dry-run", "--profile", "lab", "shell"))
         self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "lab", "home"))
         self.assertTrue(ctx.sbx.run.endswith("/cwrap/lab"))
-        self.assertTrue(ctx.sbx.wrkbind.endswith("/cwrap/lab/wrkbind"))
+        self.assertTrue(ctx.sbx.wrkbind.endswith("/cwrap/.wrk/lab"))     # not in the run dir
 
 
 class ProfileTest(Base):
@@ -391,12 +391,23 @@ class CwdTest(Base):
         src = self.mkdir("docs")
         sub = self.mkdir("docs", "a")
         xrd = os.path.join(self.tmp, "xrd")
-        mi = ("100 50 0:77 / %s/cwrap/default/wrkbind/papers rw,nosuid,nodev - fuse %s rw\n" % (xrd, src))
+        mi = ("100 50 0:77 / %s/cwrap/.wrk/default/papers rw,nosuid,nodev - fuse %s rw\n"
+              "101 50 0:78 / %s/cwrap/.wrk/default%s rw,nosuid,nodev - fuse.bindfs %s rw\n"
+              % (xrd, src, xrd, sub, sub))
         ctx = self.ctx(cwd=sub, mountinfo=mi)
-        self.assertEqual(cw.wrkbind_mounts(ctx), {"papers": src})
+        self.assertEqual(cw.wrkbind_mounts(ctx), {"papers": src, sub.lstrip("/"): sub})
+        self.assertTrue(cw.is_full_path_bind(sub.lstrip("/"), sub))
+        self.assertFalse(cw.is_full_path_bind("papers", src))
+        # a standalone sandbox mounts the directory at its own path itself (no /wrk detour)
+        orig = cw.is_system_dir
+        cw.is_system_dir = lambda path: False          # the test directories are under /tmp
+        self.addCleanup(setattr, cw, "is_system_dir", orig)
         mounts, chdir, start = cw.collect_mounts(ctx)
-        self.assertEqual(start, "/wrk/papers/a")
-        self.assertFalse(any(m.origin == "current directory" for m in mounts))
+        self.assertIsNone(start)
+        self.assertTrue(any(m.origin == "current directory" and m.dst == sub for m in mounts))
+        # inside the host directory of /wrk: its path below /wrk
+        ctx = self.ctx(cwd=self.mkdir("xrd", "cwrap", ".wrk", "default", "papers"), mountinfo=mi)
+        self.assertEqual(cw.collect_mounts(ctx)[2], "/wrk/papers")
 
 
 class IdentityTest(Base):
@@ -574,8 +585,17 @@ class GuiTest(Base):
     def test_visible_path(self):
         ctx = self.ctx()
         data = self.mkdir("data", "sub")
-        inst = {"mounts": [[os.path.join(self.tmp, "data"), "/d"]]}
+        inst = {"pid": 4242, "mounts": [[os.path.join(self.tmp, "data"), "/d"]]}
         self.assertEqual(cw.visible_path(ctx, inst, data), "/d/sub")
+        # live binds: at the own path inside the instance wins over /wrk
+        proj = self.mkdir("proj", "src")
+        wrk = os.path.join(ctx.sbx.wrkbind, self.tmp.lstrip("/"), "proj")
+        ctx.host._mountinfo = "7 1 0:9 / %s rw - fuse.bindfs %s rw\n" % (wrk, os.path.dirname(proj))
+        ctx.host._mounts = None
+        self.assertEqual(cw.visible_path(ctx, inst, proj), "/wrk%s/proj/src" % self.tmp)
+        pdir = os.path.dirname(proj)
+        ctx.host._files["/proc/4242/mountinfo"] = "8 1 0:9 / %s rw - fuse.bindfs %s rw\n" % (pdir, pdir)
+        self.assertEqual(cw.visible_path(ctx, inst, proj), proj)
         inside_home = self.mkdir("sbx", "default", "home", "wrk")
         self.assertEqual(cw.visible_path(ctx, inst, inside_home), ctx.host.home + "/wrk")
         self.assertEqual(cw.visible_path(ctx, inst, "/usr/share"), "/usr/share")
@@ -947,6 +967,62 @@ class InstallTest(Base):
         ctx.args.action = "remove"
         cw.cmd_menu(ctx)
         self.assertFalse(any(n.endswith(".desktop") for n in os.listdir(apps)))
+
+
+class LiveBindTest(Base):
+    def test_make_visible_binds_in_place_or_wrk(self):
+        ctx = self.ctx(argv=("code",))
+        inst = {"pid": 4242, "mounts": []}
+        orig_sys = cw.is_system_dir
+        cw.is_system_dir = lambda path: path.startswith("/opt")     # the test directories are under /tmp
+        self.addCleanup(setattr, cw, "is_system_dir", orig_sys)
+        proj = self.mkdir("work", "proj")
+        calls = []
+        orig = (cw.do_wrkbind, cw.run_nsbind)
+        self.addCleanup(lambda: (setattr(cw, "do_wrkbind", orig[0]), setattr(cw, "run_nsbind", orig[1])))
+        cw.do_wrkbind = lambda c, src, name, ro, quiet=False: calls.append(("wrk", src)) or src.lstrip("/")
+        cw.run_nsbind = lambda c, i, args: calls.append(tuple(args)) or (True, "")
+        self.assertEqual(cw.make_visible(ctx, inst, os.path.join(proj, "f.py")), os.path.join(proj, "f.py"))
+        self.assertEqual(calls, [("wrk", proj), ("bind", "/wrk" + proj, proj)])
+        # the namespace refuses (e.g. a symlink in the way): /wrk/<full path>
+        cw.run_nsbind = lambda c, i, args: (False, "a symlink")
+        self.assertEqual(cw.make_visible(ctx, inst, proj), "/wrk" + proj)
+        # system directories and the home's parents are not bound at their own path
+        self.assertEqual(cw.in_place_refusal(ctx, "/opt/x"), "system directories keep the sandbox's own contents")
+        self.assertRaises(cw.CwrapError, cw.make_visible, ctx, inst, os.path.dirname(ctx.host.home))
+
+    def test_format_binds(self):
+        binds = {"home/a/proj": "/home/a/proj", "var/tmp/x": "/var/tmp/x", "papers": "/home/a/Docs/papers"}
+        self.assertEqual(cw.format_binds(binds, {"/home/a/proj"}), [
+            "[wrk]     /wrk/papers   <- /home/a/Docs/papers",
+            "[own+wrk] /home/a/proj",
+            "[wrk]     /wrk/var/tmp/x"])
+
+    def test_release_binds_nested_first(self):
+        ctx = self.ctx(argv=("stop",))
+        wrk = ctx.sbx.wrkbind
+        a, b = self.mkdir("a"), self.mkdir("a", "b")
+        for d in (a, b):
+            os.makedirs(os.path.join(wrk, d.lstrip("/")), exist_ok=True)
+        ctx.host._mountinfo = "".join("7 1 0:9 / %s/%s rw - fuse.bindfs %s rw\n" % (wrk, d.lstrip("/"), d)
+                                      for d in (a, b))
+        ran = []
+        ctx.host.run = lambda argv, timeout=60, input_text=None: ran.append(argv[-1]) or (0, "", "")
+        self.assertEqual(cw.release_binds(ctx.host, wrk, lambda m: None), 0)
+        self.assertEqual(ran, [os.path.join(wrk, b.lstrip("/")), os.path.join(wrk, a.lstrip("/"))])
+        self.assertEqual(os.listdir(wrk), [])                    # empty mount point dirs removed
+
+    def test_nsbind_refuses_symlinks(self):
+        import runpy
+        mod = runpy.run_path(os.path.join(cw.repo_dir(), "lib", "host", "nsbind.py"))
+        real = self.mkdir("real")
+        os.symlink(real, os.path.join(self.tmp, "link"))
+        with self.assertRaises(OSError):
+            mod["open_dir_nofollow"](os.path.join(self.tmp, "link", "x"), True)
+        self.assertFalse(os.path.exists(os.path.join(real, "x")))
+        fd, created = mod["open_dir_nofollow"](os.path.join(self.tmp, "new", "dir"), True)
+        os.close(fd)
+        self.assertEqual(created, [os.path.join(self.tmp, "new"), os.path.join(self.tmp, "new", "dir")])
 
 
 class ConfigSetTest(Base):

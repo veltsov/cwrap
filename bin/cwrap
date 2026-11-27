@@ -499,6 +499,11 @@ def is_under(path, parent):
     return path == parent or path.startswith(parent + "/") or parent == "/"
 
 
+def wrk_host_dir(run_base, profile):
+    """Host directory shown as /wrk in the profile's sandboxes."""
+    return os.path.join(run_base, ".wrk", profile)
+
+
 class SandboxPaths:
     """Host-side locations of one profile's sandbox."""
 
@@ -517,7 +522,9 @@ class SandboxPaths:
         rd = host.runtime_dir()
         self.run_base = os.path.join(rd, "cwrap")
         self.run = os.path.join(self.run_base, profile)    # -> /run/cwrap
-        self.wrkbind = os.path.join(self.run, "wrkbind")   # -> /wrk (live binds of this profile)
+        # -> /wrk, read-only inside (live binds of this profile). Not in the run dir: that is writable
+        # inside the sandbox, and a symlink planted there would redirect cwrap's mounts on the host.
+        self.wrkbind = wrk_host_dir(self.run_base, profile)
 
     def dirs(self):
         """The directories that belong to this profile alone."""
@@ -541,7 +548,7 @@ class SandboxPaths:
             os.makedirs(self.tmp, exist_ok=True)
         if self.var:
             os.makedirs(self.var, exist_ok=True)
-        for d in (self.home, self.state, self.run_base, self.run):
+        for d in (self.home, self.state, self.run_base, self.run, os.path.dirname(self.wrkbind), self.wrkbind):
             try:
                 os.chmod(d, 0o700)
             except OSError:
@@ -808,7 +815,8 @@ def is_system_dir(path):
 
 
 def wrkbind_mounts(ctx):
-    """Active live binds of the profile: {name: source} from the host mount table."""
+    """Active live binds of the profile: {path below /wrk: source} from the host mount table.
+    A bind made without a name has its source's full path below /wrk (/wrk/m/phys/x <- /m/phys/x)."""
     return wrkbind_mounts_in(ctx.host, ctx.sbx.wrkbind)
 
 
@@ -816,9 +824,13 @@ def wrkbind_mounts_in(host, wrkbind_dir):
     res = {}
     base = wrkbind_dir.rstrip("/") + "/"
     for mp, fstype, source in host.mounts():
-        if mp.startswith(base) and "/" not in mp[len(base):] and fstype.startswith("fuse"):
+        if mp.startswith(base) and fstype.startswith("fuse"):
             res[mp[len(base):]] = source
     return res
+
+
+def is_full_path_bind(rel, source):
+    return "/" + rel == source.rstrip("/")
 
 
 def cwd_plan(ctx, mounts):
@@ -842,12 +854,9 @@ def cwd_plan(ctx, mounts):
             once(info, "starting in the sandbox home %s (your real home is not mounted)" % cwd)
             return None, host.home, None
         return None, host.home, cwd
-    # live binds (cwrap wrkbind): the host mount point or its source
+    # inside the host directory of the live binds (/wrk)
     if is_under(cwd, sbx.wrkbind):
         return None, host.home, WRK_DIR + cwd[len(sbx.wrkbind.rstrip("/")):]
-    for name, source in wrkbind_mounts(ctx).items():
-        if source and is_under(cwd, os.path.realpath(source)):
-            return None, host.home, os.path.join(WRK_DIR, name) + cwd[len(os.path.realpath(source).rstrip("/")):]
     for rel in SENSITIVE_HOME_PATHS:
         if is_under(cwd, os.path.join(host.home, rel)):
             once(info, "using sandbox directory %s (the real one holds credentials of your account "
@@ -1151,7 +1160,7 @@ def sandbox_ops(ctx, mounts, links, etc_dir, extra_ops=()):
     ops.append(Op("ro-bind", SANDBOX_LIB, ctx.lib, origin="cwrap lib"))
     if os.path.isdir(ctx.apps):
         ops.append(Op("ro-bind", SANDBOX_APPS, ctx.apps, origin="cwrap apps"))
-    ops.append(Op("bind", WRK_DIR, sbx.wrkbind, origin="wrkbind"))
+    ops.append(Op("ro-bind", WRK_DIR, sbx.wrkbind, origin="wrkbind"))
     ops.append(Op("bind", "/tmp", sbx.tmp, origin="tmp") if sbx.tmp else Op("tmpfs", "/tmp", perms=0o1777))
     ops.append(Op("bind", "/var", sbx.var, origin="var") if sbx.var else Op("tmpfs", "/var"))
     if not sbx.var:
@@ -1500,7 +1509,35 @@ def run_in_sandbox(ctx, prog, timeout=60):
 # wrkbind
 # ---------------------------------------------------------------------------------------------------
 
+def wrk_chain_ok(base, rel):
+    """True if base/rel can be created as a mount point: no component is a symlink, a file or a
+    mount (a bind made by name, /wrk/NAME, must not get mount points inside its source)."""
+    cur = base
+    for comp in rel.split("/"):
+        cur = os.path.join(cur, comp)
+        if os.path.islink(cur) or (os.path.lexists(cur) and not os.path.isdir(cur)):
+            return False
+        if os.path.isdir(cur) and os.path.ismount(cur):
+            return False
+    return True
+
+
+def remove_empty_chain(base, rel):
+    """rmdir base/rel and its parents up to base, as long as they are empty (never mounts)."""
+    parts = rel.split("/")
+    while parts:
+        d = os.path.join(base, *parts)
+        if os.path.ismount(d):
+            return
+        try:
+            os.rmdir(d)
+        except OSError:
+            return
+        parts.pop()
+
+
 def do_wrkbind(ctx, src, name, ro, quiet=False):
+    """bindfs SRC to /wrk/NAME, or without NAME to /wrk/<full path of SRC>. Returns the path below /wrk."""
     host = ctx.host
     bindfs = host.which("bindfs")
     if not bindfs:
@@ -1508,73 +1545,189 @@ def do_wrkbind(ctx, src, name, ro, quiet=False):
     src = os.path.realpath(src)
     if not os.path.isdir(src):
         raise CwrapError("%s is not a directory" % src)
-    name = name or os.path.basename(src.rstrip("/"))
-    if not re.match(r"^[A-Za-z0-9_.+-]+$", name) or name in (".", ".."):
-        raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % name)
-    check_mount(Mount(src, os.path.join(WRK_DIR, name), "ro" if ro else "rw", "wrkbind"), ctx, check_dst=False)
+    if name:
+        if not re.match(r"^[A-Za-z0-9_.+-]+$", name) or name in (".", ".."):
+            raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % name)
+        rel = name
+    else:
+        if src == "/":
+            raise CwrapError("refusing to bind /")
+        rel = src.lstrip("/")
+    check_mount(Mount(src, os.path.join(WRK_DIR, rel), "ro" if ro else "rw", "wrkbind"), ctx, check_dst=False)
     active = wrkbind_mounts(ctx)
-    if name in active:
-        raise CwrapError("/wrk/%s is already bound (to %s); `cwrap wrkunbind %s` first" % (name, active[name], name))
-    mp = os.path.join(ctx.sbx.wrkbind, name)
+    if rel in active:
+        if is_full_path_bind(rel, active[rel]) and not name:
+            return rel                                  # already there
+        raise CwrapError("%s/%s is already bound (to %s); `cwrap wrkunbind %s` first"
+                         % (WRK_DIR, rel, active[rel], rel))
+    mp = os.path.join(ctx.sbx.wrkbind, rel)
+    if name and os.path.isdir(mp) and os.listdir(mp):
+        raise CwrapError("%s/%s is in use (by binds of directories under /%s); choose another name"
+                         % (WRK_DIR, name, name))
     argv = [bindfs, "--no-allow-other"] + (["-r"] if ro else []) + [src, mp]
     if ctx.dry_run:
         print("would run: %s" % shjoin(argv))
-        return
+        return rel
     ctx.sbx.ensure()
+    if not wrk_chain_ok(ctx.sbx.wrkbind, rel):
+        raise CwrapError("cannot bind %s at %s/%s: a bind made by name is in the way (see: cwrap wrkbind)"
+                         % (src, WRK_DIR, rel))
     os.makedirs(mp, exist_ok=True)
     rc, out, err = host.run(argv, timeout=30)
     if rc != 0:
-        try:
-            os.rmdir(mp)
-        except OSError:
-            pass
+        remove_empty_chain(ctx.sbx.wrkbind, rel)
         raise CwrapError("bindfs failed: %s" % (err.strip() or out.strip() or "exit %d" % rc))
     host._mounts = None
     if not quiet:
-        info("%s is now %s/%s in all sandboxes (%s)" % (src, WRK_DIR, name, "read-only" if ro else "read-write"))
+        info("%s is now %s/%s in all sandboxes of profile %s (%s)"
+             % (src, WRK_DIR, rel, ctx.profile, "read-only" if ro else "read-write"))
+    return rel
+
+
+BIND_LEGEND = ("[own+wrk]: at its own path in the GUI instance, and under /wrk in all sandboxes of the profile\n"
+               "[wrk]:     only under /wrk")
+NO_INSTANCE_NOTE = ("no GUI instance of profile %s is running: binds are only under /wrk for now and get their own "
+                    "path when it starts. They stay until `cwrap wrkunbind`, the end of the next GUI instance "
+                    "of the profile, or logout.")
+
+
+def format_binds(binds, inplace_sources, indent=""):
+    """Lines for live binds ({path below /wrk: source}); inplace_sources: the sources that are also at
+    their own path in the GUI instance."""
+    lines = []
+    for rel, source in sorted(binds.items(), key=lambda kv: kv[1]):
+        wrk = WRK_DIR + "/" + rel
+        if source in inplace_sources:
+            lines.append("%s[own+wrk] %s" % (indent, source))
+        else:
+            lines.append("%s[wrk]     %s%s" % (indent, wrk, "" if is_full_path_bind(rel, source)
+                                                else "   <- %s" % source))
+    return lines
 
 
 def cmd_wrkbind(ctx):
     a = ctx.args
+    inst = read_instance(ctx)
     if not a.src:
         active = wrkbind_mounts(ctx)
         if not active:
             print("no live binds (add one with: cwrap wrkbind HOSTDIR [NAME] [--ro])")
-        for name, source in sorted(active.items()):
-            print("%s/%-20s <- %s" % (WRK_DIR, name, source))
+            return 0
+        inplace = set(inplace_mounts(ctx, inst).values()) if inst else set()
+        print("live binds of profile %s (removed when its GUI instance stops):" % ctx.profile)
+        print("\n".join(format_binds(active, inplace, "  ")))
+        print(BIND_LEGEND)
+        if not inst:
+            print(NO_INSTANCE_NOTE % ctx.profile)
         return 0
-    do_wrkbind(ctx, expand_value(a.src, ctx.host), a.name, a.wrk_ro)
+    src = os.path.realpath(expand_value(a.src, ctx.host))
+    rel = do_wrkbind(ctx, src, a.name, a.wrk_ro, quiet=True)
+    mode = "read-only" if a.wrk_ro else "read-write"
+    wrk = "%s/%s in all sandboxes of profile %s" % (WRK_DIR, rel, ctx.profile)
+    if ctx.dry_run:
+        return 0
+    if not inst:
+        info("%s is %s (%s)" % (src, wrk, mode))
+        info(NO_INSTANCE_NOTE % ctx.profile)
+        return 0
+    if a.name:
+        info("%s is %s (%s; by name, so not at its own path; removed when the GUI instance stops)"
+             % (src, wrk, mode))
+        return 0
+    ok, why = bind_in_place(ctx, inst, src, rel)
+    if ok:
+        info("%s is at its own path in the GUI instance, and %s (%s; removed when the GUI instance stops)"
+             % (src, wrk, mode))
+    else:
+        info("%s is %s (%s; not at its own path: %s; removed when the GUI instance stops)" % (src, wrk, mode, why))
     return 0
+
+
+def find_bind(ctx, arg, active):
+    """The path below /wrk of a bind given as NAME, /wrk/PATH or the host directory."""
+    if arg in active:
+        return arg
+    if arg.startswith(WRK_DIR + "/") and arg[len(WRK_DIR) + 1:].rstrip("/") in active:
+        return arg[len(WRK_DIR) + 1:].rstrip("/")
+    rp = os.path.realpath(expand_value(arg, ctx.host))
+    for rel, source in active.items():
+        if os.path.realpath(source) == rp:
+            return rel
+    return None
+
+
+def unbind(ctx, rel, source, inst=None, quiet=False):
+    """Remove a live bind: its bind in the GUI instance first (else the bindfs stays in use), then the
+    bindfs mount on the host and its empty mount point directories. True on success."""
+    if inst and is_full_path_bind(rel, source):
+        for mp, src in inplace_mounts(ctx, inst).items():
+            if src == source:
+                ok, why = run_nsbind(ctx, inst, ["unbind", mp])
+                if not ok:
+                    warn("could not remove %s from the GUI instance: %s" % (mp, why))
+    fuser = ctx.host.which("fusermount3") or ctx.host.which("fusermount") or "fusermount"
+    mp = os.path.join(ctx.sbx.wrkbind, rel)
+    if ctx.dry_run:
+        print("would run: %s" % shjoin([fuser, "-u", mp]))
+        return True
+    rc, out, err = ctx.host.run([fuser, "-u", mp], timeout=30)
+    ctx.host._mounts = None
+    if rc != 0:
+        warn("could not unbind %s/%s: %s" % (WRK_DIR, rel, (err or out).strip()))
+        return False
+    remove_empty_chain(ctx.sbx.wrkbind, rel)
+    if not quiet:
+        info("unbound %s/%s" % (WRK_DIR, rel))
+    return True
 
 
 def cmd_wrkunbind(ctx):
     a = ctx.args
     active = wrkbind_mounts(ctx)
-    names = sorted(active) if a.all else ([a.name] if a.name else [])
-    if not names:
-        raise CwrapError("usage: cwrap wrkunbind NAME | --all")
-    fuser = ctx.host.which("fusermount3") or ctx.host.which("fusermount")
-    rc_all = 0
-    for name in names:
-        if name not in active:
-            warn("/wrk/%s is not bound" % name)
-            rc_all = 1
-            continue
-        mp = os.path.join(ctx.sbx.wrkbind, name)
-        if ctx.dry_run:
-            print("would run: %s" % shjoin([fuser, "-u", mp]))
-            continue
-        rc, out, err = ctx.host.run([fuser, "-u", mp], timeout=30)
+    if a.all:
+        rels = sorted(active, key=lambda r: -r.count("/"))         # nested ones first
+    elif a.name:
+        rel = find_bind(ctx, a.name, active)
+        if rel is None:
+            raise CwrapError("%s is not bound (see: cwrap wrkbind)" % a.name)
+        rels = [rel]
+    else:
+        raise CwrapError("usage: cwrap wrkunbind NAME|/wrk/PATH|HOSTDIR | --all")
+    inst = read_instance(ctx)
+    rc = 0
+    for rel in rels:
+        if not unbind(ctx, rel, active[rel], inst):
+            rc = 1
+    return rc
+
+
+def release_binds(host, wrkdir, log):
+    """Unmount every live bind of a profile (after its GUI instance ended). Returns the number kept
+    because something still uses them."""
+    fuser = host.which("fusermount3") or host.which("fusermount") or "fusermount"
+    host._mounts = None
+    kept = 0
+    for rel, source in sorted(wrkbind_mounts_in(host, wrkdir).items(), key=lambda kv: -kv[0].count("/")):
+        mp = os.path.join(wrkdir, rel)
+        rc, out, err = host.run([fuser, "-u", mp], timeout=30)
         if rc != 0:
-            warn("could not unbind /wrk/%s: %s" % (name, (err or out).strip()))
-            rc_all = 1
+            kept += 1
+            log("live bind %s/%s <- %s kept: %s" % (WRK_DIR, rel, source, (err or out).strip()))
             continue
-        try:
-            os.rmdir(mp)
-        except OSError:
-            pass
-        info("unbound %s/%s" % (WRK_DIR, name))
-    return rc_all
+        remove_empty_chain(wrkdir, rel)
+        log("removed live bind %s/%s <- %s" % (WRK_DIR, rel, source))
+    host._mounts = None
+    return kept
+
+
+def release_profile_binds(ctx, prof, log):
+    """release_binds unless sandboxes of the profile without the GUI instance still run (they may use
+    /wrk; their binds go when the next GUI instance stops, or at logout)."""
+    if lock_held(os.path.join(ctx.sbx.run_base, prof, "active.lock")):
+        if wrkbind_mounts_in(ctx.host, wrk_host_dir(ctx.sbx.run_base, prof)):
+            log("live binds of profile %s kept: other sandboxes of the profile still run" % prof)
+        return
+    release_binds(ctx.host, wrk_host_dir(ctx.sbx.run_base, prof), log)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2923,6 +3076,9 @@ def ensure_instance(ctx, quiet=False):
     if rc == 0:
         inst = read_instance(ctx)
         if inst:
+            for rel, source in sorted(wrkbind_mounts(ctx).items()):
+                if is_full_path_bind(rel, source):
+                    bind_in_place(ctx, inst, source, rel)
             return inst
     tail = ""
     try:
@@ -3296,6 +3452,14 @@ def cmd_instance_supervisor(ctx):
                 os.unlink(p[k])
             except OSError:
                 pass
+        # the live binds: nothing in the instance uses them any more (its own binds at the real
+        # paths went with its mount namespace)
+        try:
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)     # no other sandbox of the profile
+            release_binds(host, ctx.sbx.wrkbind, lambda m: print("cwrap: " + m, file=sys.stderr))
+        except OSError:
+            if wrkbind_mounts(ctx):
+                print("cwrap: live binds kept: other sandboxes of the profile still run", file=sys.stderr)
     return 0
 
 
@@ -3303,13 +3467,7 @@ def join_argv(ctx, inst, prog, env, start_dir=None):
     """(argv, fd) that run `prog` inside the running instance: enter its outer user namespace
     (which owns the mount/pid/ipc/uts namespaces), then the inner one bwrap made for the payload."""
     pid = int(inst["pid"])
-    try:
-        ufd = os.open("/proc/%d/ns/user" % pid, os.O_RDONLY)
-        outer = fcntl.ioctl(ufd, NS_GET_PARENT)
-        os.close(ufd)
-    except OSError as exc:
-        raise CwrapError("cannot reach the GUI instance (pid %d): %s" % (pid, exc))
-    os.set_inheritable(outer, True)
+    outer = outer_userns_fd(pid)
     ns = ["-m", "-p", "-i", "-u"]
     try:
         if os.readlink("/proc/%d/ns/net" % pid) != os.readlink("/proc/self/ns/net"):
@@ -3357,46 +3515,153 @@ def join_detached(ctx, inst, prog, what):
     return 0
 
 
+def parse_mountinfo(text):
+    """[(mountpoint, fstype, source)] of a mountinfo text."""
+    res = []
+    unesc = lambda v: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), v)  # noqa: E731
+    for line in text.splitlines():
+        parts = line.split(" - ", 1)
+        if len(parts) != 2:
+            continue
+        left, right = parts[0].split(), parts[1].split()
+        if len(left) < 5 or not right:
+            continue
+        res.append((unesc(left[4]), right[0], unesc(right[1]) if len(right) > 1 else ""))
+    return res
+
+
+def inplace_mounts(ctx, inst):
+    """Live binds at their real path inside the GUI instance: {path inside: host source}."""
+    text = ctx.host.read_file("/proc/%d/mountinfo" % int(inst["pid"])) or ""
+    return {mp: src for mp, fstype, src in parse_mountinfo(text)
+            if fstype.startswith("fuse") and src.startswith("/") and not is_under(mp, WRK_DIR)
+            and os.path.realpath(src) == mp}
+
+
+def outer_userns_fd(pid):
+    """fd of the instance's outer user namespace (it owns the instance's other namespaces)."""
+    try:
+        ufd = os.open("/proc/%d/ns/user" % pid, os.O_RDONLY)
+        try:
+            outer = fcntl.ioctl(ufd, NS_GET_PARENT)
+        finally:
+            os.close(ufd)
+    except OSError as exc:
+        raise CwrapError("cannot reach the GUI instance (pid %d): %s" % (pid, exc))
+    os.set_inheritable(outer, True)
+    return outer
+
+
+def run_nsbind(ctx, inst, args):
+    """Run lib/host/nsbind.py in the instance's mount namespace (with the rights to mount there and
+    nowhere else). Returns (ok, error message)."""
+    pid = int(inst["pid"])
+    with open(os.path.join(ctx.repo, "lib", "host", "nsbind.py")) as fh:
+        code = fh.read()
+    outer = outer_userns_fd(pid)
+    argv = ["nsenter", "--user=/proc/self/fd/%d" % outer, "-t", str(pid), "-m", "-p",
+            "--preserve-credentials", "-r", "--", "/usr/bin/python3", "-I", "-c", code] + list(args)
+    try:
+        p = subprocess.run(argv, pass_fds=(outer,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
+                           env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+        out, err = p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    finally:
+        os.close(outer)
+    try:
+        res = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False, (err.strip() or out.strip() or "no answer")[-300:]
+    return bool(res.get("ok")), res.get("error", "")
+
+
+def in_place_refusal(ctx, d):
+    """Why directory d cannot be bound at its own path in the GUI instance (None: it can)."""
+    if is_system_dir(d):
+        return "system directories keep the sandbox's own contents"
+    if is_under(d, ctx.sbx.base) or is_under(ctx.sbx.base, d):
+        return "it overlaps the sandbox storage"
+    if is_under(d, ctx.sbx.run_base):
+        return "it is cwrap's runtime directory"
+    if is_under(d, WRK_DIR):
+        return "it is under /wrk"
+    return None
+
+
+def bind_in_place(ctx, inst, src, rel):
+    """Bind /wrk/<rel> at src's own path inside the GUI instance. Returns (ok, reason if not)."""
+    why = in_place_refusal(ctx, src)
+    if why:
+        return False, why
+    if not is_full_path_bind(rel, src):
+        return False, "bound by name"
+    ok, err = run_nsbind(ctx, inst, ["bind", WRK_DIR + "/" + rel, src])
+    return ok, err
+
+
 def visible_path(ctx, inst, path):
     """Where a host path appears inside the running instance, or None."""
     rp = os.path.realpath(os.path.abspath(path))
-    sh = os.path.realpath(ctx.sbx.home)
-    if is_under(rp, sh):
-        return ctx.host.home + rp[len(sh.rstrip("/")):]
-    best = None
+    sbx = ctx.sbx
+    for own, inside in ((sbx.home, ctx.host.home), (sbx.tmp, "/tmp"), (sbx.var, "/var")):
+        if own and is_under(rp, os.path.realpath(own)):
+            return inside.rstrip("/") + rp[len(os.path.realpath(own).rstrip("/")):]
+    cands = []          # (source, path inside, preference)
+    for mp, src in inplace_mounts(ctx, inst).items():
+        cands.append((os.path.realpath(src), mp, 0))
     for src, dst in inst.get("mounts", []):
-        s = os.path.realpath(src)
-        if s != "/" and is_under(rp, s) and (best is None or len(s) > len(best[0])):
-            best = (s, dst)
+        if os.path.realpath(src) != "/":
+            cands.append((os.path.realpath(src), dst, 1))
+    for rel, source in wrkbind_mounts(ctx).items():
+        if source:
+            cands.append((os.path.realpath(source), WRK_DIR + "/" + rel, 2))
+    best = None
+    for s, inside, pref in cands:
+        if is_under(rp, s) and (best is None or (len(s), -pref) > (len(best[0]), -best[2])):
+            best = (s, inside, pref)
     if best:
         return best[1].rstrip("/") + rp[len(best[0].rstrip("/")):]
-    for name, source in wrkbind_mounts(ctx).items():
-        s = os.path.realpath(source)
-        if source and is_under(rp, s):
-            return os.path.join(WRK_DIR, name) + rp[len(s.rstrip("/")):]
     if is_under(rp, "/usr") or is_under(rp, "/etc"):
         return rp
     return None
 
 
 def make_visible(ctx, inst, path):
-    """Inside path for a host path; binds its directory live into /wrk when the instance cannot see it
-    (a running sandbox cannot get new ordinary mounts)."""
-    vp = visible_path(ctx, inst, path)
-    if vp:
-        return vp
+    """Inside path for a host path. A directory the instance cannot see is bound live: at its own path
+    when possible (inside the instance's mount namespace), always also as /wrk/<its full path> (all
+    sandboxes of the profile). The binds go when the GUI instance stops."""
     rp = os.path.realpath(os.path.abspath(path))
     d = rp if os.path.isdir(rp) else os.path.dirname(rp)
+    vp = visible_path(ctx, inst, path)
+    if vp and not (vp.startswith(WRK_DIR + "/") and not ctx.dry_run):
+        if vp != rp:
+            info("%s is %s in the sandbox" % (rp, vp))
+        return vp
+    if vp:
+        # only under /wrk (e.g. bound before the GUI instance started): try its own path as well
+        active = wrkbind_mounts(ctx)
+        rel = vp[len(WRK_DIR) + 1:]
+        for r, source in active.items():
+            if is_full_path_bind(r, source) and is_under(rp, source):
+                ok, _ = bind_in_place(ctx, inst, source, r)
+                if ok:
+                    return rp
+        info("%s is %s in the sandbox" % (rp, vp))
+        return vp
     if is_under(ctx.host.home, d):
         raise CwrapError("%s is your home or one of its parents; give a project directory instead" % d)
-    base = re.sub(r"[^A-Za-z0-9_.+-]", "_", os.path.basename(d.rstrip("/")) or "root")
-    active = wrkbind_mounts(ctx)
-    name, i = base, 2
-    while name in active:
-        name, i = "%s-%d" % (base, i), i + 1
-    do_wrkbind(ctx, d, name, ro=False, quiet=True)
-    info("%s is now %s/%s in the sandbox (remove with: cwrap wrkunbind %s)" % (d, WRK_DIR, name, name))
-    return os.path.join(WRK_DIR, name) + rp[len(d.rstrip("/")):]
+    rel = do_wrkbind(ctx, d, None, ro=False, quiet=True)
+    wrk = WRK_DIR + "/" + rel + rp[len(d.rstrip("/")):]
+    if ctx.dry_run:
+        return rp
+    ok, why = bind_in_place(ctx, inst, d, rel)
+    if ok:
+        info("%s is bound into the sandbox at its own path (until the GUI instance stops)" % d)
+        return rp
+    info("%s is %s in the sandbox (not at its own path: %s)" % (rp, wrk, why))
+    return wrk
 
 
 # VS Code options whose next argument is not a path
@@ -3606,7 +3871,7 @@ def cmd_stop(ctx):
     profiles = [ctx.profile]
     if ctx.args.all:
         try:
-            profiles = sorted(os.listdir(ctx.sbx.run_base))
+            profiles = sorted(n for n in os.listdir(ctx.sbx.run_base) if not n.startswith("."))
         except OSError:
             profiles = []
     stopped, rc = 0, 0
@@ -3627,12 +3892,16 @@ def cmd_stop(ctx):
             print("would stop the GUI instance of profile %s: %s" % (prof, how % unit_names(prof)[0]))
             continue
         if graceful:
-            rc = max(rc, graceful_stop(ctx, prof))
-            continue
-        if not ctx.force and state == "active":
-            info("the GUI instance of profile %s was started by an older cwrap: its apps get no "
-                 "chance to ask about saving" % prof)
-        rc = max(rc, hard_stop(ctx, prof))
+            r = graceful_stop(ctx, prof)
+        else:
+            if not ctx.force and state == "active":
+                info("the GUI instance of profile %s was started by an older cwrap: its apps get no "
+                     "chance to ask about saving" % prof)
+            r = hard_stop(ctx, prof)
+        rc = max(rc, r)
+        if r == 0:
+            # usually done by the instance itself; not after SIGKILL
+            release_profile_binds(ctx, prof, info)
     if not stopped:
         info("no GUI instance running" + ("" if ctx.args.all else " for profile %s" % ctx.profile))
     return rc
@@ -3662,14 +3931,14 @@ def slice_usage(ctx, prof):
 
 def cmd_status(ctx):
     try:
-        profiles = sorted(os.listdir(ctx.sbx.run_base))
+        profiles = sorted(n for n in os.listdir(ctx.sbx.run_base) if not n.startswith("."))
     except OSError:
         profiles = []
     shown = 0
     for prof in profiles:
         d = os.path.join(ctx.sbx.run_base, prof)
         active = lock_held(os.path.join(d, "active.lock"))
-        binds = wrkbind_mounts_in(ctx.host, os.path.join(d, "wrkbind"))
+        binds = wrkbind_mounts_in(ctx.host, wrk_host_dir(ctx.sbx.run_base, prof))
         if not active and not binds:
             continue
         shown += 1
@@ -3696,8 +3965,10 @@ def cmd_status(ctx):
         usage = slice_usage(ctx, prof) if (inst or active) else ""
         if usage:
             print("  %s: %s" % (unit_names(prof)[1], usage))
-        for name, source in sorted(binds.items()):
-            print("  live bind %s/%s <- %s" % (WRK_DIR, name, source))
+        if binds:
+            inplace = set(inplace_mounts(ctx, inst).values()) if inst else set()
+            print("  live binds ([own+wrk]: also at the own path in the GUI instance):")
+            print("\n".join(format_binds(binds, inplace, "    ")))
     if not shown:
         print("no sandbox running")
     return 0
@@ -3728,9 +3999,13 @@ commands:
   keyring [status|password|reset]
                           the sandbox keyring that holds Claude Desktop's sign-in
   wrkbind [DIR [NAME] [--ro]]
-                          show live binds, or make host DIR appear as /wrk/NAME in all sandboxes
-                          (also in already running ones)
-  wrkunbind NAME|--all    remove a live bind
+                          show live binds, or make host DIR visible in the running sandboxes of the
+                          profile: as /wrk/<full path of DIR> (with NAME: /wrk/NAME), and in the
+                          GUI instance also at its own path. Removed when the GUI instance stops;
+                          made while none runs, they stay until wrkunbind, the end of the next
+                          GUI instance, or logout. (cwrap code DIR and shell --gui do this themselves)
+  wrkunbind NAME|PATH|--all
+                          remove a live bind (NAME, /wrk/PATH or the host directory)
   init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
   sync-config             copy the [copy_from_host] files (e.g. ~/.config/mc) from your real home
                           into the sandbox home again, overwriting
