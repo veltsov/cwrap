@@ -7,7 +7,7 @@
 # No other profile may use these directories while this one runs (cwrap refuses to start it).
 
 [sandbox]
-root = ~/agentfs
+base = ~/agentfs
 home = ~/agentfs/home         ; appears as /home/$USER, as with agrun
 tmp  = ~/agentfs/tmp          ; agrun's root/tmp is left alone
 var  = ~/agentfs/root/var     ; keep agrun's /var (texmf cache, var/tmp)

@@ -16,7 +16,7 @@
 #   --install-packages   install missing packages without asking (aptdcon still asks to confirm)
 #   --no-packages        only report missing packages, never install
 #   --no-menu            no application menu entries (later: cwrap menu install)
-#   --cwrap-root DIR     where cwrap keeps the sandboxes (homes, /tmp, state) instead of the automatic
+#   --cwrap-base DIR     where cwrap keeps the sandboxes (homes, /tmp, state) instead of the automatic
 #                        choice (~/cwrap, or a local disk when your home is on NFS); in cwrap.ini
 #   --default-home DIR   the sandbox home of the default profile, e.g. an existing sandbox home;
 #                        in ~/.config/cwrap/profiles/default.ini
@@ -40,7 +40,7 @@ local_mode=no
 from=""
 dest=""
 pass=()
-cwrap_root=""
+cwrap_base=""
 default_home=""
 clipboard=""
 absdir() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
@@ -53,10 +53,10 @@ while [ $# -gt 0 ]; do
                  if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then dest="$2"; shift; fi ;;
         --from) [ $# -gt 1 ] || { echo "--from needs a source" >&2; exit 2; }
                 from="$2"; shift ;;
-        --cwrap-root|--default-home|--clipboard)
+        --cwrap-base|--default-home|--clipboard)
                 [ $# -gt 1 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; }
                 case "$1" in
-                    --cwrap-root) cwrap_root="$(absdir "$2")"; pass+=("$1" "${cwrap_root}") ;;
+                    --cwrap-base) cwrap_base="$(absdir "$2")"; pass+=("$1" "${cwrap_base}") ;;
                     --default-home) default_home="$(absdir "$2")"; pass+=("$1" "${default_home}") ;;
                     --clipboard)
                         case "$2" in both|to-sandbox|from-sandbox|off) ;;
@@ -244,7 +244,7 @@ fi
 
 # --- settings given on the command line ------------------------------------------------------------------
 
-[ -z "${cwrap_root}" ] || "${launcher}" config set sandbox.root "${cwrap_root}"
+[ -z "${cwrap_base}" ] || "${launcher}" config set sandbox.base "${cwrap_base}"
 [ -z "${clipboard}" ] || "${launcher}" config set gui.clipboard "${clipboard}"
 [ -z "${default_home}" ] || "${launcher}" --profile default config set sandbox.home "${default_home}"
 

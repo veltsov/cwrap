@@ -14,7 +14,7 @@ Its isolation is weak (whole `$HOME`, the host session bus, the host X socket), 
 - GUI apps run on a private xpra display.
 - Claude Desktop, VS Code, Firefox (fallback) and xpra (fallback) run straight from the install dir: the network share, or a local copy on a laptop.
 - It has a simple installer, group and user config files, and one command.
-- `~/agentfs` is used as a sandbox root through config only.
+- `~/agentfs` is used as a sandbox base (storage) through config only.
 
 The repo is `claude-wrap`. The command is **`cwrap`**, a provisional name that can be renamed with one constant plus the install link.
 
@@ -72,14 +72,14 @@ tests/test_cwrap.py (fake host, argv snapshot tests)  tests/verify-host.sh (e2e)
   - `[gpu] mounts =` adds toolkits from elsewhere (e.g. `/opt/cuda`, or a share path);
   - `doctor --gpu` runs `nvidia-smi` and a CUDA device query inside;
   - in an instance, `gpu` is fixed when the instance starts, and `status` shows it. A GPU CLI run with no GPU instance running starts as a standalone sandbox.
-- **`$HOME`** = `<root>/<home>`, mounted at the same path as the real home (as both csbx and agrun do).
-- **`/tmp`** = `<root>/<tmp>/<profile>`, on disk and persistent, as in agrun. The only change at instance start is that stale Electron, VS Code and X lock files and sockets (`Singleton*`, `vscode-*.sock`, `.X*-lock`, `.X11-unix/*`) are removed. `tmp = tmpfs` and `tmp_clean = never|stale|all` are options.
+- **`$HOME`** = `<base>/<home>`, mounted at the same path as the real home (as both csbx and agrun do).
+- **`/tmp`** = `<base>/<tmp>/<profile>`, on disk and persistent, as in agrun. The only change at instance start is that stale Electron, VS Code and X lock files and sockets (`Singleton*`, `vscode-*.sock`, `.X*-lock`, `.X11-unix/*`) are removed. `tmp = tmpfs` and `tmp_clean = never|stale|all` are options.
 - **`/run`** = tmpfs (see "On persistent /tmp and /run" below), with these inside:
   - `/run/user/$UID` (XDG_RUNTIME_DIR, tmpfs);
   - `/run/cwrap`, bound from host `$XDG_RUNTIME_DIR/cwrap/<profile>/`. It holds the xpra socket, keyring password file and instance metadata;
   - `/run/cwrap/lib` and `/run/cwrap/apps`, read-only from the install dir;
   - `/run/systemd/resolve`, read-only.
-- **`/var`:** tmpfs, or a persistent `<root>/var` (config).
+- **`/var`:** tmpfs, or a persistent `<base>/var` (config).
 - **`--clearenv`**, then an explicit environment (reuse csbx `session_env`: TZ, LANG, TERM, git identity, `[env]`). Plus `--die-with-parent` where it applies.
 - **TIOCSTI:** `--new-session` is used for GUI and non-tty runs. For interactive CLI runs, `doctor` checks `dev.tty.legacy_tiocsti`, and the docs describe the remaining risk. A seccomp filter is a later item.
 - **Mounts:** `[mounts]` accepts `DST = [SRC] ro|rw [live]`. The mount safety checks are reused from csbx: `FORBIDDEN_TARGETS`, `SENSITIVE_HOME_PATHS`, the cwd rules, `CWRAP_START_DIR`.
@@ -136,8 +136,8 @@ tests/test_cwrap.py (fake host, argv snapshot tests)  tests/verify-host.sh (e2e)
   4. `profiles/NAME.ini`;
   5. command line options.
 - **Directories:**
-  - The default root is `~/cwrap`, or `/l/$USER/cwrap` when the home is on NFS.
-  - Profile dir is `<root>/<NAME>/`, holding `home/`, `tmp/` and `var/` when var is not tmpfs. The default profile is in `~/cwrap/default/`.
+  - The default base (`[sandbox] base`, where cwrap stores the sandboxes) is `~/cwrap`, or `/l/$USER/cwrap` when the home is on NFS.
+  - Profile dir is `<base>/<NAME>/`, holding `home/`, `tmp/` and `var/` when var is not tmpfs. The default profile is in `~/cwrap/default/`.
   - `[sandbox] home`, `tmp` and `var` can be relative to the profile dir, absolute, or (for tmp and var) `tmpfs`.
 - **Host runtime dir**: `$XDG_RUNTIME_DIR/cwrap/<NAME>/`. It holds the instance state (`instance.json`, `xpra.sock`, logs), the locks, `dirs.json` (the profile's home, tmp and var), Live binds are per profile, in `$XDG_RUNTIME_DIR/cwrap/.wrk/<NAME>/` (`/wrk`).
 - **Running checks** (at every start: shell, run, claude and the GUI instance):
@@ -184,7 +184,7 @@ The xpra tray is what users see of a running instance, so its menu must not misl
 - agentfs is a profile, `~/.config/cwrap/profiles/agentfs.ini` (from `config/agentfs.ini.example`). Use it as `cwrap --profile agentfs …`, or set `CWRAP_PROFILE=agentfs`, or `[general] profile = agentfs` in `cwrap.ini`. It needs no directory shuffling:
 ```ini
 [sandbox]
-root = ~/agentfs
+base = ~/agentfs
 home = ~/agentfs/home  ; -> $HOME (Claude Code, .claude, .config/Code, .vscode reused)
 tmp  = ~/agentfs/tmp   ; new; agrun's root/tmp left untouched
 [links]
@@ -220,7 +220,7 @@ tmp  = ~/agentfs/tmp   ; new; agrun's root/tmp left untouched
 - **From `bin/csbx`:**
   - `Config`, `load_config`, `apply_cli_overrides`, `KNOWN_KEYS`, `split_argv`;
   - `LinuxHost` (mountinfo, `is_network_fs`, `x_display`, timezone, git identity, `apparmor_userns_restricted`);
-  - `resolve_sandbox_root`;
+  - `resolve_sandbox_root` (now `resolve_sandbox_base`);
   - `parse_volume_spec`, `parse_config_mount`, `check_mount`, `cwd_mount`, `is_system_dir`, and the constants;
   - `sandbox_keyring_password`, `move_sandbox_keyring_aside`, `cmd_keyring`;
   - `cmd_browser`, `read_host_clipboard`, `browser_url`;

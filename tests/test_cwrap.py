@@ -85,7 +85,7 @@ class Base(unittest.TestCase):
         host = host or FakeHost(self.tmp, **hostkw)
         ini_path = os.path.join(self.tmp, "cwrap.ini")
         with open(ini_path, "w") as fh:
-            fh.write("[sandbox]\nroot = %s\n" % os.path.join(self.tmp, "sbx") + ini)
+            fh.write("[sandbox]\nbase = %s\n" % os.path.join(self.tmp, "sbx") + ini)
         args = cw.parse_args(["--config", ini_path] + list(argv))
         cfg = cw.load_config(host, args)
         return cw.Context(host, cfg, args)
@@ -1026,14 +1026,14 @@ class LiveBindTest(Base):
 
 
 class ConfigSetTest(Base):
-    EXAMPLE = "[sandbox]\n# root = auto     ; comment\n# tmp_clean = stale\n\n[gui]\nclipboard = both\n\n[env]\n"
+    EXAMPLE = "[sandbox]\n# base = auto     ; comment\n# tmp_clean = stale\n\n[gui]\nclipboard = both\n\n[env]\n"
 
     def test_ini_set_text(self):
-        t = cw.ini_set_text(self.EXAMPLE, "sandbox", "root", "/l/x")
-        self.assertIn("# root = auto     ; comment\nroot = /l/x\n# tmp_clean", t)
-        t = cw.ini_set_text(t, "sandbox", "root", "/l/y")
-        self.assertEqual(t.count("root = /l/"), 1)
-        self.assertIn("root = /l/y", t)
+        t = cw.ini_set_text(self.EXAMPLE, "sandbox", "base", "/l/x")
+        self.assertIn("# base = auto     ; comment\nbase = /l/x\n# tmp_clean", t)
+        t = cw.ini_set_text(t, "sandbox", "base", "/l/y")
+        self.assertEqual(t.count("base = /l/"), 1)
+        self.assertIn("base = /l/y", t)
         t = cw.ini_set_text(t, "gui", "clipboard", "off")
         self.assertIn("[gui]\nclipboard = off\n", t)
         t = cw.ini_set_text(t, "env", "EDITOR", "vim")
@@ -1050,8 +1050,8 @@ class ConfigSetTest(Base):
             text = fh.read()
         self.assertIn("\nclipboard = to-sandbox\n", text)
         self.assertIn("# clipboard = both", text)                     # from the example
-        for bad in (["gui.clipboard", "sideways"], ["sandbox.root", "relative"],
-                    ["sandbox.root", ctx.host.home], ["nosuch.key", "1"], ["clipboard", "off"]):
+        for bad in (["gui.clipboard", "sideways"], ["sandbox.base", "relative"], ["sandbox.root", "/x"],
+                    ["sandbox.base", ctx.host.home], ["nosuch.key", "1"], ["clipboard", "off"]):
             ctx.args.rest = bad
             self.assertRaises(cw.CwrapError, cw.cmd_config, ctx)
         ctx = self.ctx(argv=("--profile", "default", "config", "set", "sandbox.home", "/l/alice/home"))

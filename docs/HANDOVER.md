@@ -8,7 +8,7 @@ Start here when continuing in a new session. The full design is in `docs/PLAN.md
   - Commands: `shell [-c]`, `run`, `claude`, `wrkbind`/`wrkunbind`, `init [--identity]`, `doctor`, `config show|path`.
   - Global options: `--profile`, `--gpu`/`--no-gpu`, `--net host|none`, `--ro`/`--rw`/`-v`, `--no-cwd`, `--cwd-ro`, `--env`, `--config`, `--force`, `--dry-run`.
   - Mounts are emitted parent-before-child: `order_ops` sorts by depth after resolving `[links]`, and `hidden_ops` is the invariant the tests check.
-  - Identity files (`passwd`, `group`, and `nsswitch.conf` without sss/winbind/ldap; `hosts` only if `[sandbox] hostname` is set) live in `<root>/.cwrap/etc`. They are regenerated when the inputs change or after 7 days.
+  - Identity files (`passwd`, `group`, and `nsswitch.conf` without sss/winbind/ldap; `hosts` only if `[sandbox] hostname` is set) live in `<base>/.cwrap/etc`. They are regenerated when the inputs change or after 7 days.
   - `/tmp` is persistent. On start, stale entries are removed only when no other sandbox of the profile holds `active.lock`, a shared flock inherited by bwrap.
   - In-sandbox scripts are in `lib/sandbox/`: `entry.sh`, `profile.sh`, `init-home.sh`, `bashrc-cwrap.sh`.
   - Config examples: `config/{cwrap,group,agentfs}.ini.example`. The `[mounts]` format is `DST = [SRC] ro|rw|off`.
@@ -57,7 +57,7 @@ Start here when continuing in a new session. The full design is in `docs/PLAN.md
   - **The profile model** (spec in `docs/PLAN.md`, "Profiles and configuration"): one profile is one sandbox.
     - Every profile, `default` included, has `profiles/NAME.ini`. `cwrap.ini` is shared by all profiles, and a profile can opt out with `[profile] include_user_config = no`.
     - The profile is selected by `--profile`, then `$CWRAP_PROFILE`, then `[general] profile` in cwrap.ini or group.ini, then `default`.
-    - Directories are `<root>/<NAME>/{home,tmp}`. The run dir and **wrkbind** are `$XDG_RUNTIME_DIR/cwrap/<NAME>/`.
+    - Directories are `<base>/<NAME>/{home,tmp}`. The run dir and **wrkbind** are `$XDG_RUNTIME_DIR/cwrap/<NAME>/`.
     - Collisions with other running profiles are refused (`check_running`, `dirs.json`, `active.lock`). One GUI instance per profile: since 2026-11-27 systemd enforces it (see below).
     - `--config FILE` together with `--config-layer profile|user|all` is a debugging option, refused while the same profile or the same directories run.
     - New option `[profile] ask_keyring_password` (default no), which starts gnome-keyring without a password so gcr-prompter asks.
@@ -191,9 +191,9 @@ Start here when continuing in a new session. The full design is in `docs/PLAN.md
      - the GUI instance took the directory of the command that started it (the supervisor's `--working-directory` and the instance's cwd mount), so apps could end up in e.g. `~/.config/cwrap`. The instance now always starts in the sandbox home; apps get their directory per launch (`join_argv` start_dir, `make_visible`);
      - `[copy_from_host] items/overwrite` and `cwrap sync-config` ported from csbx (default `.config/mc`; credential paths refused, `COPY_REFUSED`);
      - the `[cwrap]` prompt: was bash-only and set once (`CWRAP_PS1_DONE`), so a zsh login shell or later startup files lost it, and no window title was set. Now `lib/sandbox/prompt.bash|zsh` (PROMPT_COMMAND / precmd hook, re-adds the tag before each prompt, sets the title), sourced by small `~/.bashrc.d/50-cwrap.sh` and `~/.zshrc.d/50-cwrap.zsh`; init-home re-adds the rc hooks at every start (INIT_VERSION 2 replaces the old snippet, kept as `.old`);
-     - `install.sh --cwrap-root DIR --default-home DIR --clipboard MODE`, through the new `cwrap config set SECTION.KEY VALUE` (keeps comments; with `--profile` into the profile file);
+     - `install.sh --cwrap-base DIR --default-home DIR --clipboard MODE`, through the new `cwrap config set SECTION.KEY VALUE` (keeps comments; with `--profile` into the profile file);
      - `admin fetch`/`admin status` say which releases get xpra and where `[admin] xpra_codenames` came from. The user saw only jammy fetched although group.ini lists `jammy noble`; not reproduced here (`--check` lists noble), cause still open.
-   - Not yet in the docs: the user dislikes the name `root` for the sandbox storage (confusing with the sandbox's `/`); `base` would be better, but it is used everywhere. Possible later: accept `base` as the name, `root` as an alias.
+   - **Renamed 2026-11-28 (user's request):** the sandbox storage is `[sandbox] base` (was `root`, confusing with the sandbox's `/`), `install.sh --cwrap-base`. No compatibility for the old name (the user's agentfs.ini was the only user; renamed by the user).
    - **Live binds revised (2026-11-27, user's report and discussion):** the GUI path of a directory was `/wrk/<basename>` (order-dependent `-2` names, message only the first time, binds kept after stop). Now: `/wrk/<full path>`, plus a bind at the real path inside the GUI instance's mount namespace (`lib/host/nsbind.py`); released when the instance ends; mapping message every time. Also fixed a symlink-redirect risk: the `/wrk` host dir was writable inside (as `/wrk` and `/run/cwrap/wrkbind`); it moved to `$XDG_RUNTIME_DIR/cwrap/.wrk/PROFILE` and is read-only inside. Spec: `docs/PLAN.md`, "Live binds". Live-tested with t1: in place under the home, symlink trap refused (fallback to `/wrk/...`), `/wrk` read-only, `wrkunbind` removes the in-place bind, stop releases all. Spike only (not through cwrap): in place on the tmpfs root and over an existing directory in a read-only mount. Instances started by an older cwrap still have the old `/wrk`: restart them.
    - Known small leftover: the empty mount point directories that the in-place bind creates in the sandbox home stay there.
    - Hardening idea, not done: host-side writes into the run dir (`instance.json` etc.) open fixed names in a directory that is writable inside the sandbox.

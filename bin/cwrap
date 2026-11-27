@@ -90,11 +90,11 @@ include_user_config = yes
 ask_keyring_password = no
 
 [sandbox]
-# where sandboxes live: auto = ~/cwrap, or local disk (local_candidates) when the home is on NFS;
-# each profile gets <root>/<profile>/
-root = auto
+# where the sandboxes are stored: auto = ~/cwrap, or local disk (local_candidates) when the home is
+# on NFS; each profile gets <base>/<profile>/
+base = auto
 local_candidates = /l/$USER /var/tmp/$USER
-# sandbox home, /tmp and /var: a path relative to <root>/<profile>, an absolute path, or tmpfs
+# sandbox home, /tmp and /var: a path relative to <base>/<profile>, an absolute path, or tmpfs
 # (tmp and var only). Two running profiles may never share them.
 home = home
 tmp = tmp
@@ -508,7 +508,7 @@ class SandboxPaths:
     """Host-side locations of one profile's sandbox."""
 
     def __init__(self, base, profile, reason, cfg, host):
-        self.base = base                       # sandbox root (shared by all profiles)
+        self.base = base                       # sandbox base (storage shared by all profiles)
         self.profile = profile
         self.reason = reason
         self.pdir = os.path.join(base, profile)            # default places of this profile's dirs
@@ -555,8 +555,8 @@ class SandboxPaths:
                 pass
 
 
-def resolve_sandbox_root(cfg, host, profile):
-    value = cfg.get("sandbox", "root", "auto").strip()
+def resolve_sandbox_base(cfg, host, profile):
+    value = cfg.get("sandbox", "base", "auto").strip()
     if value and value != "auto":
         return SandboxPaths(os.path.abspath(expand_value(value, host)), profile, "configured", cfg, host)
     if host.is_network_fs(host.home):
@@ -680,7 +680,7 @@ class Context:
         self.cfg = cfg
         self.args = args
         self.profile = getattr(cfg, "profile", None) or "default"
-        self.sbx = resolve_sandbox_root(cfg, host, self.profile)
+        self.sbx = resolve_sandbox_base(cfg, host, self.profile)
         self.dry_run = getattr(args, "dry_run", False)
         self.force = getattr(args, "force", False)
         self.repo = repo_dir()
@@ -1751,7 +1751,7 @@ def cmd_init(ctx):
     ctx.sbx.ensure()
     copy_from_host(ctx)
     ensure_identity(ctx, force=getattr(a, "identity", False))
-    info("sandbox root %s (%s), profile %s, home %s" % (ctx.sbx.base, ctx.sbx.reason, ctx.profile, ctx.sbx.home))
+    info("sandbox base %s (%s), profile %s, home %s" % (ctx.sbx.base, ctx.sbx.reason, ctx.profile, ctx.sbx.home))
     rc, out, err = run_in_sandbox(ctx, ["/bin/bash", SANDBOX_LIB + "/init-home.sh"], timeout=900)
     sys.stderr.write(err)
     if rc != 0:
@@ -1821,10 +1821,10 @@ def check_config_value(ctx, section, key, value):
     host = ctx.host
     if (section, key) == ("gui", "clipboard") and value not in ("both", "to-sandbox", "from-sandbox", "off"):
         raise CwrapError("[gui] clipboard must be both, to-sandbox, from-sandbox or off")
-    if section == "sandbox" and key in ("root", "home") and value not in ("", "auto"):
+    if section == "sandbox" and key in ("base", "home") and value not in ("", "auto"):
         path = expand_value(value, host)
-        if key == "root" and not os.path.isabs(path):
-            raise CwrapError("[sandbox] root must be an absolute path (or auto)")
+        if key == "base" and not os.path.isabs(path):
+            raise CwrapError("[sandbox] base must be an absolute path (or auto)")
         if os.path.isabs(path):
             real = os.path.realpath(path)
             if real == os.path.realpath(host.home) or is_under(os.path.realpath(host.home), real):
@@ -1871,7 +1871,7 @@ def cmd_config(ctx):
     if action == "show":
         print("; profile: %s%s" % (ctx.profile, "   (--config: debugging)" if ctx.cfg.debug_config else ""))
         print("; files (later wins): %s" % (", ".join(ctx.cfg.sources) or "built-in defaults only"))
-        print("; sandbox root: %s (%s)" % (ctx.sbx.base, ctx.sbx.reason))
+        print("; sandbox base: %s (%s)" % (ctx.sbx.base, ctx.sbx.reason))
         print("; home %s, /tmp %s, /var %s" % (ctx.sbx.home, ctx.sbx.tmp or "tmpfs", ctx.sbx.var or "tmpfs"))
         print(ctx.cfg.dump())
         for p in ctx.cfg.problems:
@@ -1993,7 +1993,7 @@ def cmd_doctor(ctx):
             % (ctx.repo, rec["source"], rec.get("updated", "?")))
     else:
         res("INFO", "install: %s" % ctx.repo)
-    res("INFO", "sandbox root %s (%s); home %s; /tmp %s" % (
+    res("INFO", "sandbox base %s (%s); home %s; /tmp %s" % (
         ctx.sbx.base, ctx.sbx.reason, ctx.sbx.home, ctx.sbx.tmp or "tmpfs"))
     if host.is_network_fs(ctx.sbx.home):
         res("WARN", "the sandbox home is on a network filesystem (%s); it will be slow" % host.fs_type(ctx.sbx.home))

@@ -13,7 +13,7 @@
 # ask_keyring_password = no
 
 [sandbox]
-# root = auto          ; ~/cwrap (each profile in ~/cwrap/NAME/), or local disk when your home is on NFS
+# base = auto          ; ~/cwrap (each profile in ~/cwrap/NAME/), or local disk when your home is on NFS
 # tmp_clean = stale    ; never | stale | all
 
 [network]
