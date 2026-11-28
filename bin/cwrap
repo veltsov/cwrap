@@ -78,7 +78,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns"]
+            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_runtime"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -2989,6 +2989,8 @@ def check_config_value(ctx, section, key, value):
     host = ctx.host
     if (section, key) == ("gui", "clipboard") and value not in ("both", "to-sandbox", "from-sandbox", "off"):
         raise CwrapError("[gui] clipboard must be both, to-sandbox, from-sandbox or off")
+    if (section, key) == ("sandbox", "runtime") and value not in ("bwrap", "podman"):
+        raise CwrapError("[sandbox] runtime must be bwrap or podman")
     if section == "sandbox" and key in ("base", "home") and value not in ("", "auto"):
         path = expand_value(value, host)
         if key == "base" and not os.path.isabs(path):
@@ -5688,17 +5690,24 @@ def main(argv=None):
             return 0
         if args.cmd == "_instance":
             load_instance_env()
-        if args.cmd == "_userns":
-            # for install.sh: can bwrap create a user namespace when started from cwrap (under its
-            # AppArmor profile, if it has one)?
-            rc = subprocess.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"]).returncode
-            return 0 if rc == 0 else 1
         host = get_host()
         cfg = load_config(host, args)
         ctx = Context(host, cfg, args)
         for p in cfg.problems:
             debug(p)
         c = args.cmd
+        if c == "_runtime":
+            print(ctx.runtime())                 # for install.sh
+            return 0
+        if c == "_userns":
+            # for install.sh: can the runtime create a user namespace? (bwrap: when started from cwrap,
+            # under its AppArmor profile, if it has one)
+            argv = (["podman", "unshare", "true"] if ctx.runtime() == "podman" else
+                    ["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"])
+            try:
+                return 0 if subprocess.run(argv).returncode == 0 else 1
+            except OSError:
+                return 1
         if c in SESSION_COMMANDS:
             if args.gui:
                 prog = {"shell": [], "run": list(args.prog_args), "claude": ["claude"] + list(args.prog_args)}[c]

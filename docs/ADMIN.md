@@ -207,6 +207,19 @@ Packages: `podman`, plus `passt` (pasta) or `slirp4netns`, and `catatonit`.
 Checked on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9, with and without subordinate ids.
 `cwrap doctor` shows what the computer offers.
 
+**Choosing it:**
+- For a whole installation: `[sandbox] runtime = podman` in `group.ini`.
+- For one user: `cwrap config set sandbox.runtime podman`.
+- At installation: `install.sh --runtime podman`.
+
+`install.sh` checks the packages of the runtime in use. It uses Fedora/RHEL package names where
+`/etc/os-release` says so.
+
+**Trying it next to the main installation:** a second checkout of the branch on the share, with
+its own `group.ini` and `apps/`, leaves everybody else on the main one. Testers run that checkout's
+`install.sh`, which links their `~/.local/bin/cwrap` to it. Running the main one's `install.sh`
+switches them back.
+
 ### Ubuntu 24.04: user namespaces
 
 Ubuntu 24.04 restricts unprivileged user namespaces with AppArmor
