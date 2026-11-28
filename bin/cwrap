@@ -83,6 +83,9 @@ DEFAULT_CONFIG = """
 [general]
 # profile used when neither --profile nor $CWRAP_PROFILE is given (honoured in group.ini and cwrap.ini)
 profile = default
+# local disks for the whole sandbox base when the home is on NFS (first usable one wins); FUSE
+# mounts and podman storage must not be on NFS
+local_candidates = /l/$USER /var/tmp/$USER
 
 [profile]
 # no: this profile does not include ~/.config/cwrap/cwrap.ini (only group.ini and the profile file)
@@ -92,10 +95,9 @@ include_user_config = yes
 ask_keyring_password = no
 
 [sandbox]
-# where the sandboxes are stored: auto = ~/cwrap, or local disk (local_candidates) when the home is
-# on NFS; each profile gets <base>/<profile>/
+# where the sandboxes are stored: auto = ~/cwrap, or local disk ([general] local_candidates) when
+# the home is on NFS; each profile gets <base>/<profile>/
 base = auto
-local_candidates = /l/$USER /var/tmp/$USER
 # sandbox home, /tmp and /var: a path relative to <base>/<profile>, an absolute path, or tmpfs
 # (tmp and var only). Two running profiles may never share them.
 home = home
@@ -200,6 +202,9 @@ for _sec in _cp.sections():
         KNOWN_KEYS[_sec] = set(_cp[_sec].keys())
 del _cp, _sec
 
+# renamed keys: (old section, old key) -> (section, key). The old name is still read, with a note.
+RENAMED_KEYS = {("sandbox", "local_candidates"): ("general", "local_candidates")}
+
 
 # ---------------------------------------------------------------------------------------------------
 # messages
@@ -270,6 +275,13 @@ class Config:
             dst = self.data.setdefault(s, {})
             for key, value in cp.items(sec, raw=True):
                 k = key.strip() if s in FREEFORM else key.strip().lower()
+                if (s, k) in RENAMED_KEYS:
+                    ns, nk = RENAMED_KEYS[(s, k)]
+                    self.problems.append("%s: [%s] %s is now [%s] %s (still read; please rename)"
+                                         % (source, s, k, ns, nk))
+                    self.data.setdefault(ns, {})[nk] = value.strip()
+                    self.origin[(ns, nk)] = source
+                    continue
                 if s not in FREEFORM and s not in KNOWN_KEYS:
                     self.problems.append("%s: unknown section [%s]" % (source, sec))
                 elif s in KNOWN_KEYS and k not in KNOWN_KEYS[s]:
@@ -568,7 +580,7 @@ def resolve_sandbox_base(cfg, host, profile):
     if value and value != "auto":
         return SandboxPaths(os.path.abspath(expand_value(value, host)), profile, "configured", cfg, host)
     if host.is_network_fs(host.home):
-        for cand in cfg.get("sandbox", "local_candidates", "").split():
+        for cand in cfg.get("general", "local_candidates", "").split():
             c = expand_value(cand, host)
             if c and host.can_create_dir(c) and not host.is_network_fs(c if os.path.exists(c)
                                                                          else os.path.dirname(c)):
@@ -576,7 +588,8 @@ def resolve_sandbox_base(cfg, host, profile):
                                     "home is on %s; using local disk %s" % (host.fs_type(host.home), c),
                                     cfg, host)
         return SandboxPaths(os.path.join(host.home, PROG), profile,
-                            "home is on %s but no local candidate is writable" % host.fs_type(host.home),
+                            "home is on %s but no local candidate is writable ([general] local_candidates = %s)"
+                            % (host.fs_type(host.home), cfg.get("general", "local_candidates", "")),
                             cfg, host)
     return SandboxPaths(os.path.join(host.home, PROG), profile, "home is on local disk", cfg, host)
 

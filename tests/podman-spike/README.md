@@ -81,7 +81,7 @@ So the empty skeleton root lives on the runtime tmpfs. The sandbox home, `/tmp` 
 
 ## No FUSE mounts on NFS
 
-Unmounting a FUSE mount whose mount point is on NFS is unreliable. When the home is on a network filesystem, `spike.sh` puts its base on the first usable local candidate instead:
+Unmounting a FUSE mount whose mount point is on NFS is unreliable, and podman's storage must be local. So, as in csbx, nothing of the base stays on NFS. When the home is on a network filesystem, the **whole base** moves to the first usable local candidate, taken from cwrap's `[general] local_candidates` (normally set in `group.ini`):
 
 - `/l/$USER`, then `/var/tmp/$USER`;
 - the directory must be mode 0700, owned by you, and not a symlink;
