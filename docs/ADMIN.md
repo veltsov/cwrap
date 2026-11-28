@@ -189,6 +189,26 @@ sudo apparmor_parser -r /etc/apparmor.d/cwrap
 Tested on Ubuntu 24.04.4 with cwrap's profile: all of `tests/verify-host.sh --gui`, Claude
 Desktop with Chromium's sandbox, and Flatpak unaffected.
 
+### Ubuntu 26.04
+
+Ubuntu 26.04 enables `bwrap-userns-restrict` by default. The profile is now shipped in the
+`apparmor` package, with the `mediate_deleted` flag aimed at the 2024 Flatpak breakage. bwrap
+works out of the box, and **no profile needs to be installed** for cwrap. cwrap's own profile
+would not apply here anyway: bwrap's profile takes over when cwrap starts bwrap.
+
+- Programs inside run under `bwrap//&unpriv_bwrap`, which allows no capabilities. They cannot
+  create user namespaces of their own. So Claude Desktop and VS Code run with `--no-sandbox`
+  (cwrap detects this; `cwrap doctor` says so).
+- Apps that join the GUI instance run unconfined, and the instance's session bus runs under bwrap's
+  profile. cwrap therefore starts that bus without dbus's AppArmor checks
+  (`lib/sandbox/dbus-session.conf`).
+- util-linux 2.41 changed how `nsenter` joins namespaces, and cwrap now enters the instance in two
+  steps (see `enter_outer_argv`).
+- `fusermount3` has an AppArmor profile that logs `capable` denials (`setuid`, `dac_override`).
+  Live binds work nevertheless.
+
+Tested on Ubuntu 26.04.1 (2026-11-28): all of `tests/verify-host.sh --gui`, Claude Desktop.
+
 ## Laptops
 
 A laptop gets its own copy, made and updated with rsync over ssh from a computer that has the

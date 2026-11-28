@@ -212,4 +212,11 @@ Host tools present: bwrap 0.12, Xvfb, gnome-keyring-daemon, dbus-daemon, xdg-dbu
        - `install.sh` checks userns through the hidden `cwrap _userns`.
        - `doctor` shows the profile, or the install commands and the path to match. It also warns when curl is missing (Claude Code install).
      - **Results on wrk4 with the profile.** verify-host `--gui`: 29 OK. Claude Desktop starts without `--no-sandbox`. Flatpak shows `flatpak (unconfined)` again and its linkat save works.
+   - **Ubuntu 26.04 (2026-11-28, VM 192.168.122.89, 26.04.1, kernel 7.0, apparmor 5.0.2, util-linux 2.41).**
+     - `bwrap-userns-restrict` is enabled by default (package `apparmor`, unmodified conffile, `mediate_deleted` flag). Plain bwrap works. Sandbox children are `bwrap//&unpriv_bwrap`: no caps, no nested userns, so Electron runs with `--no-sandbox`. No profile needed for cwrap.
+     - **Bug 1, join.** Joining the instance failed: nsenter 2.41 uses `setns(pidfd, CLONE_NEWNS...)` before the `--user=` file, so EPERM. Fixed by two nsenter stages (`enter_outer_argv`), used by `join_argv` and `run_nsbind`.
+     - **Bug 2, session bus.** Joined apps (unconfined) could not use the instance's session bus: dbus-daemon (bwrap profile) queries AppArmor via the read-only `/sys`, gets "Failed to query AppArmor policy", and denies. Fixed with `lib/sandbox/dbus-session.conf` (`<apparmor mode="disabled"/>`).
+     - **doctor.** Now probes the label and nested userns inside a test sandbox.
+     - **Retested.** verify-host `--gui` 29/29 on 22.04, 24.04 (wrk4) and 26.04.
+     - **Open.** Could cwrap's profile with an explicit `/usr/bin/bwrap ix` rule keep the Chromium sandbox on 26.04? Untested.
 

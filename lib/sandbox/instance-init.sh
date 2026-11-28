@@ -35,7 +35,8 @@ mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null
 # --- 1. private session bus ----------------------------------------------------------------------
 bus_path="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
 rm -f "${bus_path}"
-dbus-daemon --session --address="${DBUS_SESSION_BUS_ADDRESS}" --nofork --nopidfile --syslog-only &
+dbus-daemon --config-file="${LIB}/dbus-session.conf" --address="${DBUS_SESSION_BUS_ADDRESS}" \
+    --nofork --nopidfile --syslog-only &
 for _ in $(seq 50); do [ -S "${bus_path}" ] && break; sleep 0.1; done
 if [ ! -S "${bus_path}" ]; then
     log "error: the session bus did not start"
