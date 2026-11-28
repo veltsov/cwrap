@@ -111,6 +111,7 @@ check_packages() {
     fi
     have bindfs       || recommended+=("bindfs:add directories to running sandboxes (cwrap wrkbind)")
     have xclip        || recommended+=("xclip:cwrap browser --clipboard (open a copied link in the sandbox)")
+    have curl         || recommended+=("curl:Claude Code installs itself into each sandbox home with it")
 }
 names() { local e; for e in "$@"; do printf '%s ' "${e%%:*}"; done; }
 describe() { local e; for e in "$@"; do printf '    %-18s %s\n' "${e%%:*}" "${e#*:}"; done; }
@@ -202,11 +203,16 @@ fi
 
 # --- user namespaces (Ubuntu 24.04: AppArmor may forbid them for bwrap) ----------------------------------
 
-if [ ${#required[@]} -eq 0 ] && ! bwrap --unshare-user --ro-bind / / true 2>/dev/null; then
+# checked through cwrap itself: on Ubuntu 24.04 its AppArmor profile (if installed) attaches to the
+# cwrap script, and bwrap inherits it from there
+if [ ${#required[@]} -eq 0 ] && ! "${here}/bin/cwrap" _userns 2>/dev/null; then
     echo "bwrap cannot create a user namespace on this computer."
     if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
-        echo "Ubuntu's AppArmor restricts unprivileged user namespaces: IT must allow them for"
-        echo "/usr/bin/bwrap (an AppArmor profile with 'userns,')."
+        echo "Ubuntu's AppArmor restricts unprivileged user namespaces. An administrator installs"
+        echo "cwrap's profile, which allows them for cwrap only (adjust its path to $(readlink -f "${here}/bin/cwrap")):"
+        echo "  sudo cp ${here}/config/apparmor/cwrap /etc/apparmor.d/cwrap"
+        echo "  sudo apparmor_parser -r /etc/apparmor.d/cwrap"
+        echo "See docs/ADMIN.md, \"Ubuntu 24.04\"."
     fi
     required+=("(user namespaces):see above")
 fi

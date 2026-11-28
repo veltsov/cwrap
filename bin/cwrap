@@ -75,7 +75,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance"]
+            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -579,6 +579,23 @@ def resolve_sandbox_base(cfg, host, profile):
                             "home is on %s but no local candidate is writable" % host.fs_type(host.home),
                             cfg, host)
     return SandboxPaths(os.path.join(host.home, PROG), profile, "home is on local disk", cfg, host)
+
+
+def apparmor_label():
+    """This process's AppArmor label ("cwrap" under cwrap's profile; "" without AppArmor)."""
+    try:
+        with open("/proc/self/attr/current") as fh:
+            label = fh.read().strip()
+    except OSError:
+        return ""
+    return label.split(" (")[0]
+
+
+def self_command(path=None):
+    """argv prefix that runs cwrap: the script directly when it is executable (so that an AppArmor
+    profile attached to its path applies), else through the current Python."""
+    path = os.path.realpath(path or __file__)
+    return [path] if os.access(path, os.X_OK) else [sys.executable, path]
 
 
 def repo_dir():
@@ -2022,12 +2039,20 @@ def cmd_doctor(ctx):
     res("OK", "%s at %s%s" % (ver.strip() or "bwrap", bwrap, " (setuid)" if setuid else ""))
     rc, _, err = host.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"], timeout=20)
     if rc == 0:
-        res("OK", "unprivileged user namespaces work")
+        label = apparmor_label()
+        res("OK", "unprivileged user namespaces work%s" % (
+            " (AppArmor profile '%s')" % label if host.apparmor_userns_restricted() and label else ""))
     else:
-        restricted = host.apparmor_userns_restricted()
-        res("FAIL", "bwrap cannot create a user namespace: %s%s" % (
-            err.strip(), " (AppArmor restricts unprivileged user namespaces; bwrap needs its profile)"
-            if restricted else ""))
+        res("FAIL", "bwrap cannot create a user namespace: %s" % err.strip())
+        if host.apparmor_userns_restricted():
+            print("     Ubuntu's AppArmor restricts unprivileged user namespaces, and cwrap runs %s.\n"
+                  "     An administrator installs cwrap's profile (allows user namespaces for cwrap only):\n"
+                  "       sudo cp %s /etc/apparmor.d/cwrap   (its path must match %s)\n"
+                  "       sudo apparmor_parser -r /etc/apparmor.d/cwrap\n"
+                  "     See docs/ADMIN.md, \"Ubuntu 24.04\"." % (
+                      "unconfined (no profile for its path)" if apparmor_label() in ("", "unconfined")
+                      else "under the AppArmor profile '%s'" % apparmor_label(),
+                      os.path.join(repo_dir(), "config", "apparmor", "cwrap"), os.path.realpath(__file__)))
         return 1
     rc, out, err = systemctl(ctx, "is-system-running", timeout=10)
     if out.strip() in ("running", "degraded", "starting", "initializing"):
@@ -2102,6 +2127,9 @@ def cmd_doctor(ctx):
     else:
         res("WARN", "no browser for the sandbox (the host Firefox is missing or a snap/flatpak; admin: "
                     "cwrap admin fetch firefox): signing in to Claude needs one")
+    if (ctx.cfg.get("claude", "install", "native") or "native") != "none" and not host.which("curl"):
+        res("WARN", "curl is missing: Claude Code cannot install itself into the sandbox home "
+                    "(install curl, or set [claude] install = none)")
     rec = install_record(ctx)
     if rec.get("source"):
         res("INFO", "install: local copy %s, from %s (updated %s; update: cwrap self-update)"
@@ -2682,11 +2710,11 @@ def cmd_self_update(ctx):
         run_rsync(["-a", "--delete"] + RSYNC_CODE_EXCLUDES + [src.rstrip("/") + "/", ctx.repo + "/"])
         write_install_record(ctx, src)
         # continue with the new code
-        argv = [sys.executable, os.path.join(ctx.repo, "bin", "cwrap")] + list(a.global_argv) + \
+        argv = self_command(os.path.join(ctx.repo, "bin", "cwrap")) + list(a.global_argv) + \
             ["self-update", "--apps-only", "--from", src]
         sys.stdout.flush()
         sys.stderr.flush()
-        os.execv(sys.executable, argv)
+        os.execv(argv[0], argv)
     self_update_apps(ctx, src)
     write_install_record(ctx, src)
     info("up to date with %s" % src)
@@ -3229,7 +3257,9 @@ def ensure_instance(ctx, quiet=False):
             "-p", "StandardOutput=append:" + p["log"], "-p", "StandardError=append:" + p["log"]]
     for prop in svc_props:
         argv += ["-p", prop]
-    argv += (["--", sys.executable, os.path.realpath(__file__)] + ctx.args.global_argv +
+    # the script itself, not python3 SCRIPT: an AppArmor profile for cwrap (Ubuntu 24.04's user
+    # namespace restriction) attaches to the executed file's path, and bwrap inherits it
+    argv += (["--"] + self_command() + ctx.args.global_argv +
              ["--profile", ctx.profile, "_instance"])
     debug(shjoin(argv))
     rc, _, err = host.run(argv, timeout=120)
@@ -4327,6 +4357,11 @@ def main(argv=None):
             return 0
         if args.cmd == "_instance":
             load_instance_env()
+        if args.cmd == "_userns":
+            # for install.sh: can bwrap create a user namespace when started from cwrap (under its
+            # AppArmor profile, if it has one)?
+            rc = subprocess.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"]).returncode
+            return 0 if rc == 0 else 1
         host = get_host()
         cfg = load_config(host, args)
         ctx = Context(host, cfg, args)

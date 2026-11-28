@@ -144,6 +144,7 @@ keep = 3
 | bindfs (recommended) | live binds (`cwrap wrkbind`, `cwrap code DIR`) |
 | rsync (recommended) | laptop copies and `cwrap self-update` |
 | xclip (recommended) | `cwrap browser --clipboard` |
+| curl (recommended) | Claude Code installs itself into each sandbox home with it |
 
 The computer must run systemd with a user session (every Ubuntu desktop does): each GUI instance
 is a user service `cwrap-PROFILE.service`.
@@ -151,22 +152,42 @@ is a user service `cwrap-PROFILE.service`.
 ### Ubuntu 24.04: user namespaces
 
 Ubuntu 24.04 restricts unprivileged user namespaces with AppArmor
-(`kernel.apparmor_restrict_unprivileged_userns = 1`); bubblewrap then fails with
-"setting up uid map: Permission denied". The fix is an AppArmor profile that allows them for
-bubblewrap only, installed by an administrator as `/etc/apparmor.d/bwrap`:
+(`kernel.apparmor_restrict_unprivileged_userns = 1`). A program may create them only if an AppArmor
+profile for its executable allows it, and Ubuntu ships such profiles for Flatpak, Chrome, VS Code
+and others. Without one, bubblewrap fails with "setting up uid map: Permission denied".
+`install.sh` and `cwrap doctor` detect this and print the commands below.
 
+cwrap brings its own profile, `config/apparmor/cwrap`. It confines nothing and only allows user
+namespaces, like Ubuntu's profile for Flatpak. It attaches to the path of the cwrap *script*;
+bwrap and the sandbox inherit it from there. An administrator installs it once per computer:
+
+```bash
+sudo cp /m/phys/rota/software/cwrap/config/apparmor/cwrap /etc/apparmor.d/cwrap
+sudo apparmor_parser -r /etc/apparmor.d/cwrap
 ```
-abi <abi/4.0>,
-include <tunables/global>
 
-profile bwrap /usr/bin/bwrap flags=(unconfined) {
-  userns,
-  include if exists <local/bwrap>
-}
-```
+- **The paths.** The profile lists the share (`/m/phys/rota/software/cwrap/bin/cwrap`) and laptop
+  copies (`/home/*/.local/opt/claude-wrap/bin/cwrap`). If cwrap is installed elsewhere, adjust the
+  attachment line. AppArmor compares the real path after symlinks, so `~/.local/bin/cwrap` (a link)
+  is fine. `cwrap doctor` shows the profile in use, or the path that must match.
+- **The inherited profile.** Everything started from cwrap runs under the profile `cwrap`:
+  bwrap, the sandbox, and the apps in it (`cat /proc/self/attr/current` inside shows
+  `cwrap (unconfined)`). That is also why Claude Desktop and VS Code keep Chromium's own sandbox:
+  it needs nested user namespaces.
+- **What it opens.** Whoever can change a listed file can create user namespaces through it (on a
+  laptop: the user's own copy), and any program can do so by running `cwrap run ...`. This is the
+  same as what Flatpak's profile allows through `flatpak run`.
+- **Do not use Ubuntu's `bwrap-userns-restrict`** (package `apparmor-profiles`). It attaches to
+  `/usr/bin/bwrap` itself, which takes over Flatpak's sandboxes. Ubuntu enabled it in a 24.04
+  update in July 2024 and reverted it because Flatpak apps could not save files (LP #2072811).
+  Tested on 24.04.4 (2026-11-28): with it loaded, saving through O_TMPFILE + linkat fails inside
+  Flatpak with the same denial. It also takes capabilities away from the sandbox's programs, which
+  switches off Chromium's own sandbox.
+- **Not recommended either:** a profile with `userns` for `/usr/bin/bwrap` (opens the restriction to
+  every program, through bwrap), or switching the restriction off (`sysctl`).
 
-and loaded with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. (This has not been tried on a
-24.04 machine of the group yet; `install.sh` and `cwrap doctor` detect the restriction.)
+Tested on Ubuntu 24.04.4 with cwrap's profile: all of `tests/verify-host.sh --gui`, Claude
+Desktop with Chromium's sandbox, and Flatpak unaffected.
 
 ## Laptops
 

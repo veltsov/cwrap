@@ -86,6 +86,11 @@ GUI apps run with the GPU devices only with `--gpu` / `[gpu] mode = on`.
   could push characters into your terminal's input that run after the sandbox exits.
   Non-interactive runs and GUI apps use a new session and are not affected. `cwrap doctor` and
   `tests/verify-host.sh` report the setting; on recent Ubuntu kernels it is usually off.
+- **Ubuntu 24.04's user namespace restriction.** cwrap needs user namespaces, and on Ubuntu 24.04
+  they need cwrap's AppArmor profile ([ADMIN.md](ADMIN.md)). It allows user namespaces to
+  everything started through cwrap, so a program can get them by running `cwrap run ...`, just as
+  through `flatpak run`. The restriction mainly makes kernel bugs reachable through user
+  namespaces harder to use, which is the next point.
 - **The kernel.** User namespaces give the sandbox access to kernel interfaces that are normally
   reserved for root inside the namespace; kernel bugs there are a known route out of such
   sandboxes. Keep the system updated. This is the main difference to a virtual machine.

@@ -204,3 +204,12 @@ Start here when continuing in a new session. The full design is in `docs/PLAN.md
      - **Tests.** `PlantedLinkTest`; `verify-host.sh` checks that `/run/cwrap` holds no host state, standalone and in the instance (29 checks with `--gui`).
 
 Host tools present: bwrap 0.12, Xvfb, gnome-keyring-daemon, dbus-daemon, xdg-dbus-proxy, slirp4netns, secret-tool, nsenter (util-linux 2.37), xauth, bindfs, fusermount. Missing: xpra, pasta, and a host Firefox (it is a flatpak here).
+   - **Ubuntu 24.04 (2026-11-28, tested on wrk4, 24.04.4, kernel 6.8).** `apparmor_restrict_unprivileged_userns=1` means plain bwrap fails. Flatpak works because `/etc/apparmor.d/flatpak` (unconfined + `userns`) is inherited by the bwrap it runs.
+     - **Ubuntu's `bwrap-userns-restrict`** (package `apparmor-profiles`) was tried and **rejected**: it takes over Flatpak's bwrap, and O_TMPFILE+linkat saves fail in Flatpak (LP #2072811 reproduced). It also denies capabilities to the sandbox's children, so there are no nested userns and no Chromium sandbox.
+     - **New: `config/apparmor/cwrap`.** Unconfined + `userns`, attached to the cwrap script paths (share and `~/.local/opt/claude-wrap`). Everything started from cwrap inherits it.
+     - **Supporting changes.**
+       - cwrap now runs itself as the script, not as `python3 SCRIPT` (systemd-run `_instance`, the self-update re-exec; `self_command`).
+       - `install.sh` checks userns through the hidden `cwrap _userns`.
+       - `doctor` shows the profile, or the install commands and the path to match. It also warns when curl is missing (Claude Code install).
+     - **Results on wrk4 with the profile.** verify-host `--gui`: 29 OK. Claude Desktop starts without `--no-sandbox`. Flatpak shows `flatpak (unconfined)` again and its linkat save works.
+
