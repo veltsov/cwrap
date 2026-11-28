@@ -13,6 +13,7 @@ import pwd
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _loader = importlib.machinery.SourceFileLoader("cwrap", os.path.join(HERE, "..", "bin", "cwrap"))
@@ -300,9 +301,204 @@ class PodmanTest(Base):
         args, _ = cw.podman_mount_plan(self.pctx(), ops, [])
         self.assertEqual(args, ["--mount", "type=bind,source=%s,destination=/data" % b])
 
-    def test_gui_refused(self):
-        with self.assertRaises(cw.CwrapError):
-            cw.ensure_instance(self.pctx())
+    def test_gui_dry_run_needs_instance(self):
+        with self.assertRaisesRegex(cw.CwrapError, "not running"):
+            cw.ensure_instance(self.pctx(argv=("--dry-run", "shell")))
+
+    def test_chroot_capability(self):
+        argv, _ = self.build(self.pctx())
+        self.assertEqual(self.opt_values(argv, "--cap-drop"), ["all"])
+        self.assertEqual(self.opt_values(argv, "--cap-add"), ["SYS_CHROOT"])
+
+
+class PodmanGuiTest(PodmanTest):
+    """GUI with runtime podman: the xpra helper container and the desktop sandbox."""
+
+    def tree(self):
+        t = self.mkdir("apps", "gui", "7.0+abc")
+        for d in ("usr/bin", "usr/lib", "etc"):
+            os.makedirs(os.path.join(t, d), exist_ok=True)
+        os.symlink("usr/bin", os.path.join(t, "bin"))
+        os.symlink("usr/lib", os.path.join(t, "lib"))
+        return t
+
+    def test_host_x_display(self):
+        self.assertEqual(cw.host_x_display({"DISPLAY": ":0.0"}),
+                         {"display": ":0.0", "number": 0, "socket": "/tmp/.X11-unix/X0"})
+        self.assertEqual(cw.host_x_display({"DISPLAY": "unix:3"})["socket"], "/tmp/.X11-unix/X3")
+        tcp = cw.host_x_display({"DISPLAY": "localhost:10.0"})
+        self.assertEqual((tcp["number"], tcp["socket"]), (10, None))
+        for bad in ("", "nonsense", "/tmp/launch/org.x:0"):
+            with self.assertRaises(cw.CwrapError):
+                cw.host_x_display({"DISPLAY": bad})
+
+    def xauth(self, fam, addr, num, cookie):
+        f = lambda b: cw.struct.pack(">H", len(b)) + b          # noqa: E731
+        return cw.struct.pack(">H", fam) + f(addr) + f(num) + f(b"MIT-MAGIC-COOKIE-1") + f(cookie)
+
+    def test_xauth_wildcard(self):
+        data = (self.xauth(256, b"otherhost", b"0", b"A" * 16) + self.xauth(256, b"myhost", b"0", b"B" * 16) +
+                self.xauth(256, b"myhost", b"1", b"C" * 16))
+        out = cw.xauth_wildcard(cw.xauth_entries(data), 0, "myhost")
+        self.assertEqual(cw.xauth_entries(out), [(0xffff, b"", "0", "MIT-MAGIC-COOKIE-1", b"B" * 16)])
+        self.assertEqual(cw.xauth_wildcard(cw.xauth_entries(data), 7, "myhost"), b"")
+        self.assertEqual(cw.xauth_entries(data[:-3]), cw.xauth_entries(data)[:2])     # truncated file
+
+    def test_helper_argv(self):
+        ctx = self.pctx(ini="[gui]\nclipboard = to-sandbox\n")
+        tree = self.tree()
+        for d in cw.gui_host_dirs(ctx).values():
+            os.makedirs(d)                      # as reset_gui_dirs does before the start
+        hx = {"display": ":0", "number": 0, "socket": "/tmp/.X11-unix/X0"}
+        argv, skel = cw.build_helper_argv(ctx, tree, "h", "ROOT", 100, hx)
+        self.assertEqual(argv[:5], ["podman", "run", "-d", "--rm", "--name"])
+        self.assertIn("cwrap.instance=default", self.opt_values(argv, "--label"))
+        self.assertNotIn("cwrap.profile=default", self.opt_values(argv, "--label"))   # no live binds
+        self.assertEqual(self.opt_values(argv, "--network"), ["none"])
+        self.assertEqual(self.opt_values(argv, "--ipc"), ["shareable"])
+        self.assertNotIn("--cap-add", argv)
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        self.assertIn("source=%s/usr,destination=/usr,ro=true" % tree, mounts)
+        self.assertIn("source=/tmp/.X11-unix/X0,destination=/tmp/.X11-unix/X0", mounts)
+        dirs = cw.gui_host_dirs(ctx)
+        self.assertIn("source=%s,destination=/run/cwrap-xpra" % dirs["priv"], mounts)
+        self.assertIn("source=%s,destination=/tmp/.X11-unix" % dirs["x11"], mounts)
+        self.assertEqual(skel["links"], {"/bin": "usr/bin", "/lib": "usr/lib"})
+        self.assertIn((dirs["x11"], "X0", False), skel["host"])     # the host socket's mount point
+        self.assertIn("CWRAP_CLIPBOARD=to-sandbox", self.opt_values(argv, "-e"))
+        self.assertEqual(argv[-3:], ["ROOT", "/bin/bash", cw.SANDBOX_LIB + "/xpra-helper.sh"])
+        # podman 3.4: no "shareable" (its default IPC namespace can be joined); TCP display: host network
+        ctx = self.pctx(caps={"version": "3.4.4"})
+        argv, skel = cw.build_helper_argv(ctx, tree, "h", "ROOT", 100, {"display": "localhost:10", "number": 10,
+                                                                         "socket": None})
+        self.assertNotIn("--ipc", argv)
+        self.assertEqual(self.opt_values(argv, "--network"), ["host"])
+        self.assertNotIn("X10", " ".join(self.opt_values(argv, "--mount")))
+        with self.assertRaisesRegex(cw.CwrapError, "display"):
+            cw.build_helper_argv(ctx, tree, "h", "ROOT", 0, hx)
+
+    def test_helper_single_id_no_network(self):
+        ctx = self.pctx(files={"/etc/subuid": "", "/etc/subgid": ""})
+        argv, _ = cw.build_helper_argv(ctx, self.tree(), "h", "ROOT", 100,
+                                       {"display": ":0", "number": 0, "socket": "/tmp/.X11-unix/X0"})
+        self.assertIn("--uidmap", argv)
+        self.assertIn("--sysctl", argv)          # its own network namespace (none)
+
+    def test_desktop_sandbox_argv(self):
+        ctx = self.pctx()
+        argv, info = cw.build_podman_argv(ctx, "gui", ["/bin/bash", "init"], interactive=False, use_cwd=False,
+                                          extra_ops=cw.podman_instance_ops(ctx), ipc="helper")
+        self.assertEqual(self.opt_values(argv, "--ipc"), ["container:helper"])
+        self.assertNotIn("--shm-size", argv)
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        dirs = cw.gui_host_dirs(ctx)
+        self.assertIn("source=%s,destination=/tmp/.X11-unix,ro=true" % dirs["x11"], mounts)
+        self.assertIn("source=%s,destination=/run/cwrap-x11,ro=true" % dirs["auth"], mounts)
+        self.assertIn("source=%s,destination=/run/cwrap" % ctx.sbx.shared, mounts)
+        self.assertNotIn(dirs["priv"], mounts)               # the xpra socket stays in the helper
+        # lib inside the shared run dir: its mount point is made there, not in the skeleton
+        self.assertIn((ctx.sbx.shared, "lib", True), info["skeleton"]["host"])
+
+    def test_join_argv(self):
+        ctx = self.pctx()
+        inst = {"runtime": "podman", "container": "cwrap-default-gui-1", "pid": 1}
+        argv, fd = cw.join_argv(ctx, inst, ["prog", "x"], {"A": "1"}, reap=True)
+        self.assertIsNone(fd)
+        self.assertEqual(argv[:3], ["podman", "exec", "-i"])
+        self.assertNotIn("-t", argv)
+        self.assertIn("CWRAP_START_DIR=%s" % ctx.host.home, argv)
+        i = argv.index("cwrap-default-gui-1")
+        self.assertEqual(argv[i + 1:], ["/usr/bin/python3", "-I", cw.SANDBOX_LIB + "/reap.py", "/bin/bash",
+                                        cw.SANDBOX_LIB + "/entry.sh", "prog", "x"])
+        argv, _ = cw.join_argv(ctx, inst, [], {}, start_dir="/srv", tty=True)
+        self.assertIn("-t", argv)
+        self.assertNotIn(cw.SANDBOX_LIB + "/reap.py", argv)
+        self.assertIn("CWRAP_START_DIR=/srv", argv)
+
+    def test_join_env(self):
+        env = cw.join_env(self.pctx())
+        self.assertEqual(env["XAUTHORITY"], "/run/cwrap-x11/Xauthority")
+        self.assertEqual(env["CWRAP_RUNTIME"], "podman")
+
+    def test_visible_path_prefers_own_path(self):
+        proj = self.mkdir("proj")
+        ctx = self.pctx(argv=("shell",))
+        cw.write_live_binds(ctx, [{"rel": proj.lstrip("/"), "source": proj, "ro": False}])
+        orig = cw.SYSTEM_DIRS
+        cw.SYSTEM_DIRS = tuple(d for d in orig if d != "/tmp")
+        self.addCleanup(setattr, cw, "SYSTEM_DIRS", orig)
+        inst = {"runtime": "podman", "container": "c", "pid": 1, "mounts": []}
+        mp = {"/wrk" + proj, proj}
+        with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: mp):
+            self.assertEqual(cw.podman_visible_path(ctx, inst, os.path.join(proj, "f")), proj + "/f")
+            mp.discard(proj)                    # bound by name only, or unbound at its own path
+            self.assertEqual(cw.podman_visible_path(ctx, inst, proj), "/wrk" + proj)
+            mp.clear()                          # unbound since the start
+            self.assertIsNone(cw.podman_visible_path(ctx, inst, proj))
+            self.assertEqual(cw.podman_visible_path(ctx, inst, "/usr/bin/env"), "/usr/bin/env")
+
+    def test_slice_app_pids_exclude(self):
+        sl = self.mkdir("slice")
+        for scope, pids in (("libpod-aaa.scope", "11\n"), ("libpod-conmon-aaa.scope", "12\n"),
+                            ("run-r1.scope", "13\n14\n"), ("libpod-bbb.scope", "15\n")):
+            os.makedirs(os.path.join(sl, scope))
+            with open(os.path.join(sl, scope, "cgroup.procs"), "w") as fh:
+                fh.write(pids)
+        self.assertEqual(sorted(cw.slice_app_pids(sl)), [11, 12, 13, 14, 15])
+        self.assertEqual(sorted(cw.slice_app_pids(sl, ["aaa"])), [13, 14, 15])
+
+    def test_extract_rootfs_tar(self):
+        import io
+        import tarfile
+        src = os.path.join(self.tmp, "rootfs.tar")
+        with tarfile.open(src, "w") as tf:
+            def add(name, kind=tarfile.REGTYPE, data=b"", mode=0o644, link=""):
+                ti = tarfile.TarInfo(name)
+                ti.type, ti.mode, ti.size, ti.linkname = kind, mode, len(data), link
+                tf.addfile(ti, io.BytesIO(data) if data else None)
+            add("usr", tarfile.DIRTYPE, mode=0o755)
+            add("usr/bin", tarfile.DIRTYPE, mode=0o700)
+            add("usr/bin/xpra", data=b"#!", mode=0o4750)
+            add("bin", tarfile.SYMTYPE, link="usr/bin")
+            add("etc", tarfile.DIRTYPE)
+            add("etc/shadow", data=b"secret", mode=0o640)
+            add("etc/private", data=b"x", mode=0o600)
+            add("dev/null", tarfile.CHRTYPE)
+            add("../escape", data=b"x")
+            add("etc/x11", tarfile.SYMTYPE, link="/etc/X11")      # absolute: fine inside the container
+        dest = os.path.join(self.tmp, "tree")
+        cw.extract_rootfs_tar(src, dest)
+        self.assertEqual(oct(os.stat(os.path.join(dest, "usr/bin")).st_mode & 0o7777), "0o755")
+        self.assertEqual(oct(os.stat(os.path.join(dest, "usr/bin/xpra")).st_mode & 0o7777), "0o755")
+        self.assertEqual(oct(os.stat(os.path.join(dest, "etc/private")).st_mode & 0o7777), "0o644")
+        self.assertEqual(os.readlink(os.path.join(dest, "bin")), "usr/bin")
+        self.assertFalse(os.path.lexists(os.path.join(dest, "etc/shadow")))
+        self.assertFalse(os.path.lexists(os.path.join(dest, "dev/null")))
+        self.assertFalse(os.path.lexists(os.path.join(self.tmp, "escape")))
+        self.assertEqual(os.readlink(os.path.join(dest, "etc/x11")), "/etc/X11")
+
+    def test_extract_refuses_writing_through_links(self):
+        import io
+        import tarfile
+        outside = self.mkdir("outside")
+        src = os.path.join(self.tmp, "evil.tar")
+        with tarfile.open(src, "w") as tf:
+            ti = tarfile.TarInfo("out")
+            ti.type, ti.linkname = tarfile.SYMTYPE, outside
+            tf.addfile(ti)
+            ti = tarfile.TarInfo("out/planted")
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"x"))
+        with self.assertRaises((cw.CwrapError, tarfile.TarError)):
+            cw.extract_rootfs_tar(src, os.path.join(self.tmp, "tree2"))
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_latest_gui_version(self):
+        with unittest.mock.patch.object(cw, "latest_xpra", lambda code: ("7.0-r0-1", [])):
+            ver, files = cw.latest_gui()
+        self.assertRegex(ver, r"^7\.0-r0-1\+[0-9a-f]{8}$")
+        self.assertTrue(cw.SAFE_VERSION.match(ver))
+        self.assertEqual(files[0][3], "build:7.0-r0-1")
 
 
 class PodmanLiveBindTest(PodmanTest):

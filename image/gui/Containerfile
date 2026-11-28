@@ -1,0 +1,26 @@
+# cwrap GUI helper (runtime podman): Xvfb and xpra, nothing else. `cwrap admin fetch gui` builds it,
+# exports it, and unpacks it into <install>/apps/gui/VERSION. cwrap runs it from there with
+# `podman run --rootfs` on a skeleton (as for the sandboxes): no image storage is needed to use it.
+# Debian, so that xpra comes from xpra.org's own builds whatever distribution the host runs.
+# The build uses a fresh storage each time, so the base image is always pulled anew.
+FROM docker.io/library/debian:trixie-slim
+ARG XPRA_VERSION
+ADD https://xpra.org/xpra.asc /usr/share/keyrings/xpra.asc
+# APT::Sandbox::User=root: apt's download user does not exist with few subordinate ids.
+# gir1.2-ayatanaappindicator3: xpra's tray icon on desktops without the old system tray (GNOME).
+RUN set -eux; \
+    chmod 644 /usr/share/keyrings/xpra.asc; \
+    apt="apt-get -o APT::Sandbox::User=root -y --no-install-recommends"; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    $apt update; \
+    $apt install ca-certificates; \
+    printf 'Types: deb\nURIs: https://xpra.org\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/xpra.asc\n' \
+        > /etc/apt/sources.list.d/xpra.sources; \
+    $apt update; \
+    v="${XPRA_VERSION:?}"; \
+    $apt install xpra-common="$v" xpra-server="$v" xpra-client="$v" xpra-client-gtk3="$v" xpra-x11="$v" \
+        xpra-codecs="$v" xvfb xauth fonts-dejavu-core gir1.2-ayatanaappindicator3-0.1; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/* /usr/share/doc/* /usr/share/man/* \
+        /usr/share/info/* /usr/share/locale/*; \
+    xpra --version

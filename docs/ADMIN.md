@@ -173,9 +173,31 @@ Packages: `podman`, plus `passt` (pasta) or `slirp4netns`, and `catatonit`.
   detach inside the containers. The binds are listed in `$XDG_RUNTIME_DIR/cwrap/PROFILE/binds.json`.
   Needs kernel 5.2 or newer, and 5.12 or newer for read-only binds.
 
+- **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, Xvfb or xauth on the host.
+  Each GUI instance is two containers:
+  - **The GUI helper** runs Xvfb and the xpra server, and also the xpra client, which
+    cwrap starts in it with `podman exec`. It has no network, and no network either when the
+    display is a socket. A TCP display such as `ssh -X` is the exception: it uses the host network.
+    It sees the host display's socket and a copy of its cookie, but no sandbox home. Its root is
+    the **GUI tree** `apps/gui/VERSION`: Debian with xpra.org's xpra, the same on every host
+    distribution.
+  - **The desktop sandbox** is an ordinary sandbox running the session bus and the keyring. Apps
+    are started in it with `podman exec`. It gets the helper's X socket and cookie read-only, shares
+    its IPC namespace for MIT-SHM, and has the isolated network. The host display is not reachable
+    from it.
+- **Build the GUI tree:** `cwrap admin fetch gui` builds it once per install from
+  `image/gui/Containerfile`. The build runs with podman in a temporary storage of its own on
+  local disk, and takes about 2 minutes. The result, about 480 MB, is unpacked into `apps/gui` as
+  plain files. Using it needs no podman image storage, so NFS homes are fine. Building needs podman
+  and subordinate ids on the admin's computer. `cwrap admin fetch all` skips the GUI tree where
+  podman is missing.
+- **Capabilities:** sandboxes get `CAP_SYS_CHROOT`. Podman's seccomp filter allows `chroot` only
+  with it, and the browsers' own sandboxes (Chromium/Electron, Firefox) need `chroot` in a user
+  namespace of their own. Inside the container it gives nothing more: the container's root stays
+  the root, and `no-new-privileges` blocks set-id programs.
+
 Checked on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9, with and without subordinate ids.
-So far it covers `shell`, `run`, `claude` and live binds. GUI apps come later. `cwrap doctor` shows
-what the computer offers.
+`cwrap doctor` shows what the computer offers.
 
 ### Ubuntu 24.04: user namespaces
 

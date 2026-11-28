@@ -8,6 +8,10 @@
 # then creates /run/cwrap/ready and lives as long as the xpra server. Apps are added later by
 # `cwrap desktop|code|browser`, which join this instance's namespaces.
 #
+# With runtime podman (CWRAP_RUNTIME=podman) this is the desktop sandbox: Xvfb and xpra run in the
+# separate GUI helper container, whose X socket and cookie are mounted read-only here. Steps 4 and 5
+# are skipped; this lives until cwrap ends the container. Apps come with `podman exec`.
+#
 # Environment (set by the launcher):
 #   DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS   as described above
 #   CWRAP_XPRA_ROOT      extracted xpra tree inside the sandbox (empty: host xpra from /usr)
@@ -29,8 +33,10 @@ for d in "${HOME}/.config/Claude" "${HOME}/.config/Code" "${HOME}/.mozilla/firef
     rm -f "$d"/SingletonLock "$d"/SingletonSocket "$d"/SingletonCookie "$d"/lock "$d"/.parentlock 2>/dev/null
 done
 n="${DISPLAY#:}"
-rm -f "/tmp/.X${n}-lock" "/tmp/.X11-unix/X${n}"
-mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null
+if [ "${CWRAP_RUNTIME:-}" != podman ]; then
+    rm -f "/tmp/.X${n}-lock" "/tmp/.X11-unix/X${n}"
+    mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null
+fi
 
 # --- 1. private session bus ----------------------------------------------------------------------
 bus_path="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
@@ -94,6 +100,16 @@ EOF
 if command -v xdg-mime >/dev/null 2>&1; then
     xdg-mime default cwrap-claude.desktop x-scheme-handler/claude 2>/dev/null
     xdg-mime default cwrap-browser.desktop x-scheme-handler/http x-scheme-handler/https 2>/dev/null
+fi
+
+if [ "${CWRAP_RUNTIME:-}" = podman ]; then
+    if [ ! -S "/tmp/.X11-unix/X${n}" ] || [ ! -r "${XAUTHORITY:-}" ]; then
+        log "error: the GUI helper's display ${DISPLAY} is not available"
+        exit 1
+    fi
+    touch "${RUN}/ready"
+    log "ready: display ${DISPLAY} (GUI helper)"
+    while :; do sleep 3600; done
 fi
 
 # --- 4. X cookie: only processes of this instance (they get XAUTHORITY) can use the display --------

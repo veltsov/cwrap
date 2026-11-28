@@ -202,6 +202,10 @@ starts with the first of them and keeps running in the background; the xpra tray
 - Shells and commands join it with `--gui`: `cwrap --gui shell` runs in the same environment as
   the apps (display, keyring, `/tmp`). Without `--gui`, `shell`, `run` and `claude` start a
   separate, short-lived sandbox with the same home.
+- With `[sandbox] runtime = podman` (experimental), the instance runs as two containers: a GUI
+  helper with xpra and nothing else, which alone can reach your display, and the desktop sandbox
+  where the apps run, with the isolated network. Your computer needs no xpra. Your admin builds the
+  helper once with `cwrap admin fetch gui`. Everything above works the same way.
 
 ### Clipboard
 
