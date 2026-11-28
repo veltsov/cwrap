@@ -65,7 +65,10 @@ sudo userdel -r cwraptest
 - **T3. Propagation.** bindfs under `<base>/wrk` on the host, after the start, appears in `/wrk` inside (`rslave`).
 - **T4. In-place bind.** `lib/host/nsbind.py` runs unchanged through `podman unshare nsenter -t PID -m -p`. It binds `/wrk/<path>` at the real path, and read, write and unbind are checked. The `podman exec --privileged --user 0` fallback is also tried.
 - **T5. Single-id.** The same tests as a user without subordinate ids. Run it with `t5-single-id.sh`.
-- **T6. Injection without bindfs.** A host directory is mounted at its own path inside the running container with `open_tree(OPEN_TREE_CLONE)`, `setns` and `move_mount`, run as root of podman's rootless user namespace.
+- **T6. Injection without bindfs.** A host directory is mounted at its own path inside the running container with `open_tree(OPEN_TREE_CLONE)`, `setns` and `move_mount`, run as root of podman's rootless user namespace. The test also checks:
+  - that the host shows no mount;
+  - an unbind while a process has its working directory there;
+  - a read-only variant (`inject.py --ro`).
 
 ## Layout lesson (found on podman 3.4, kept everywhere)
 
@@ -75,3 +78,17 @@ A mount made after the start reaches a running container only when two things ho
 - that mount is **not the one holding the `--rootfs` directory**. crun makes the rootfs's mount private inside the container.
 
 So the empty skeleton root lives on the runtime tmpfs. The sandbox home, `/tmp` and `/wrk` live on the storage base on disk.
+
+## No FUSE mounts on NFS
+
+Unmounting a FUSE mount whose mount point is on NFS is unreliable. When the home is on a network filesystem, `spike.sh` puts its base on the first usable local candidate instead:
+
+- `/l/$USER`, then `/var/tmp/$USER`;
+- the directory must be mode 0700, owned by you, and not a symlink;
+- `SPIKE_BASE=DIR` overrides the choice.
+
+T6 avoids the problem entirely:
+
+- the injected mount exists only in the container's mount namespace, so nothing is ever mounted on the host;
+- it is detached lazily, even while in use, and disappears with the container;
+- `--ro` makes it read-only with `mount_setattr`.

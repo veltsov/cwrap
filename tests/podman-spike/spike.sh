@@ -29,7 +29,21 @@ RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 # mount holding the rootfs private in the container), and not under /run/user (no propagation
 # at all from there). So: the empty rootfs skeleton on the runtime tmpfs ($W), and sandbox home,
 # /tmp and /wrk on the disk base ($B).
-B=${SPIKE_BASE:-$HOME/.cache}/cwrap-spike-$$
+# FUSE mount points never go on NFS (unmounting there is unreliable): when the home is on a
+# network filesystem, the base is the first usable local candidate (as cwrap's local_candidates).
+is_netfs() { case "$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" in nfs*|cifs|smb*|afs|ceph|glusterfs|fuse.sshfs|lustre|gpfs|beegfs) return 0;; esac; return 1; }
+local_base() {
+    if [ -n "${SPIKE_BASE:-}" ]; then echo "$SPIKE_BASE"; return; fi
+    if ! is_netfs "$HOME"; then echo "$HOME/.cache"; return; fi
+    for c in "/l/$USER" "/var/tmp/$USER"; do
+        mkdir -p -m 700 "$c" 2>/dev/null || continue
+        [ -d "$c" ] && [ ! -L "$c" ] && [ "$(stat -c %u "$c")" = "$(id -u)" ] && ! is_netfs "$c" && { echo "$c"; return; }
+    done
+    echo ""
+}
+BASE=$(local_base)
+[ -n "$BASE" ] || { echo "home is on a network filesystem and no local candidate (/l/\$USER, /var/tmp/\$USER) is usable" >&2; exit 2; }
+B=$BASE/cwrap-spike-$$
 W=$RUN/cwrap-spike-$$
 SRC=$HOME/cwrap-spike-src-$$
 C=cwrap-spike-$$
@@ -79,14 +93,14 @@ if [ "$UIDMAP_LINES" -le 1 ]; then MODE=single-id; else MODE=keep-id; fi
 SELINUX=off
 command -v selinuxenabled >/dev/null && selinuxenabled && SELINUX=on
 AA=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo -)
-HOSTINFO="$(hostname) | $PRETTY_NAME | kernel $(uname -r) | podman $PV | net $NET | userns $MODE | selinux $SELINUX | aa_userns_restrict $AA"
+HOSTINFO="$(hostname) | $PRETTY_NAME | home $(findmnt -n -o FSTYPE -T "$HOME") | kernel $(uname -r) | podman $PV | net $NET | userns $MODE | selinux $SELINUX | aa_userns_restrict $AA"
 echo "$HOSTINFO" >> "$LOG"
 
 # ---------------------------------------------------------------------------------------------
 # Skeleton root, generated identity files, sandbox home, /wrk
 # ---------------------------------------------------------------------------------------------
 mkdir -p "$W/rootfs" "$B"/{etc,home,tmp,wrk} "$SRC"
-B=$(realpath "$B"); W=$(realpath "$W"); SRC=$(realpath "$SRC")    # findmnt reports real paths
+B=$(realpath "$B"); W=$(realpath "$W")    # findmnt reports real paths; SRC stays the logical path
 echo "hello from the host" > "$SRC/hello.txt"
 R=$W/rootfs
 mkdir -p "$R"/{usr,etc,proc,sys,dev,tmp,run,var,wrk} "$R$HOME"
@@ -302,9 +316,26 @@ if [ $START_OK = 1 ]; then
             else
                 res FAIL "T6 open_tree injection" "mounted, but read '$r' / write not seen on host"
             fi
+            n=$(findmnt -rn -o TARGET | grep -cxF -e "$SRC" -e "$(realpath "$SRC")")
+            [ "$n" = 0 ] && res PASS "T6 no mount on the host" "" || res FAIL "T6 no mount on the host" "$n host mounts"
             if [ -n "$NSBIND" ]; then
+                # unbind while a process inside has its working directory there (lazy detach)
+                podman exec -d -w "$SRC" "$C" /usr/bin/sleep 300 >/dev/null 2>>"$LOG"
+                sleep 0.5
                 o=$(podman unshare nsenter -t "$PID" -m -p /usr/bin/python3 -I -c "$(cat "$NSBIND")" unbind "$SRC" 2>>"$LOG")
-                [[ $o == *'"ok": true'* ]] && ! inside_sh "mountpoint -q '$SRC'" && res PASS "T6 unbind" "" || res FAIL "T6 unbind" "$o"
+                [[ $o == *'"ok": true'* ]] && ! inside_sh "mountpoint -q '$SRC'" && res PASS "T6 unbind while busy" "" || res FAIL "T6 unbind while busy" "$o"
+            fi
+            o=$(podman unshare python3 -I "$HERE/inject.py" --ro "$PID" "$SRC" "$HOME/ro-view" 2>>"$LOG")
+            if [[ $o == *'"ok": true'* ]]; then
+                r=$(inside cat "$HOME/ro-view/hello.txt")
+                if [ "$r" = "hello from the host" ] && ! inside_sh "touch '$HOME/ro-view/x'" 2>/dev/null; then
+                    res PASS "T6 read-only injection" "read ok, write refused"
+                else
+                    res FAIL "T6 read-only injection" "read '$r' or write allowed"
+                fi
+                [ -n "$NSBIND" ] && podman unshare nsenter -t "$PID" -m -p /usr/bin/python3 -I -c "$(cat "$NSBIND")" unbind "$HOME/ro-view" >>"$LOG" 2>&1
+            else
+                res FAIL "T6 read-only injection" "$(echo "$o" | tail -1)"
             fi
         else
             res FAIL "T6 open_tree injection" "$(echo "$o" | tail -1)"
