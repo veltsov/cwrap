@@ -17,6 +17,7 @@ Design notes (see docs/PLAN.md and docs/HANDOVER.md):
 
 import argparse
 import configparser
+import errno
 import fcntl
 import glob
 import grp
@@ -30,6 +31,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -40,7 +42,7 @@ LAUNCHER_VERSION = "0.1.0"
 PROG = "cwrap"
 SANDBOX_LIB = "/run/cwrap/lib"         # lib/sandbox inside the sandbox
 SANDBOX_APPS = "/run/cwrap/apps"       # apps/ inside the sandbox
-SANDBOX_RUN = "/run/cwrap"             # host run dir of the profile inside the sandbox
+SANDBOX_RUN = "/run/cwrap"             # the GUI instance's shared run dir inside (else empty)
 WRK_DIR = "/wrk"                       # live binds (cwrap wrkbind) inside the sandbox
 IDENTITY_MAX_AGE = 7 * 24 * 3600
 
@@ -521,7 +523,12 @@ class SandboxPaths:
         self.etc = os.path.join(self.state, "etc")         # generated identity files
         rd = host.runtime_dir()
         self.run_base = os.path.join(rd, "cwrap")
-        self.run = os.path.join(self.run_base, profile)    # -> /run/cwrap
+        # host-side state of the profile (logs, instance.json, locks): never visible inside
+        self.run = os.path.join(self.run_base, profile)
+        # -> /run/cwrap of the GUI instance only (xpra socket and mmap, keyring password, ready flag).
+        # Writable inside: the host creates nothing in it by a fixed name except with O_EXCL|O_NOFOLLOW
+        # into a freshly emptied directory, so a link planted there cannot redirect the host's writes.
+        self.shared = os.path.join(self.run, "shared")
         # -> /wrk, read-only inside (live binds of this profile). Not in the run dir: that is writable
         # inside the sandbox, and a symlink planted there would redirect cwrap's mounts on the host.
         self.wrkbind = wrk_host_dir(self.run_base, profile)
@@ -541,14 +548,15 @@ class SandboxPaths:
 
     def ensure(self):
         for d in (self.base, self.pdir, self.home, self.state, self.etc, self.run_base, self.run,
-                  self.wrkbind):
+                  self.shared, self.wrkbind):
             if d:
                 os.makedirs(d, exist_ok=True)
         if self.tmp:
             os.makedirs(self.tmp, exist_ok=True)
         if self.var:
             os.makedirs(self.var, exist_ok=True)
-        for d in (self.home, self.state, self.run_base, self.run, os.path.dirname(self.wrkbind), self.wrkbind):
+        for d in (self.home, self.state, self.run_base, self.run, self.shared, os.path.dirname(self.wrkbind),
+                  self.wrkbind):
             try:
                 os.chmod(d, 0o700)
             except OSError:
@@ -1156,7 +1164,8 @@ def sandbox_ops(ctx, mounts, links, etc_dir, extra_ops=()):
     ops = system_ops(ctx, etc_dir)
     ops.append(Op("tmpfs", "/run"))
     ops.append(Op("dir", "/run/user/%d" % host.uid, perms=0o700))
-    ops.append(Op("bind", SANDBOX_RUN, sbx.run, origin="run dir"))
+    # empty here; the GUI instance binds its shared run dir over it (instance_run_ops)
+    ops.append(Op("dir", SANDBOX_RUN, perms=0o700))
     ops.append(Op("ro-bind", SANDBOX_LIB, ctx.lib, origin="cwrap lib"))
     if os.path.isdir(ctx.apps):
         ops.append(Op("ro-bind", SANDBOX_APPS, ctx.apps, origin="cwrap apps"))
@@ -1280,7 +1289,13 @@ def clean_tmp(ctx, mode):
             victims += glob.glob(os.path.join(tmp, pat))
     else:
         raise CwrapError("[sandbox] tmp_clean must be never, stale or all (got '%s')" % mode)
+    rtmp = os.path.realpath(tmp)
     for v in victims:
+        # a pattern with a directory (.X11-unix/*): that directory must not be a link planted by the
+        # sandbox (to the host's /tmp/.X11-unix, say)
+        parent = os.path.dirname(v)
+        if os.path.realpath(parent) != os.path.normpath(os.path.join(rtmp, os.path.relpath(parent, tmp))):
+            continue
         try:
             if os.path.isdir(v) and not os.path.islink(v):
                 shutil.rmtree(v, ignore_errors=True)
@@ -1290,6 +1305,36 @@ def clean_tmp(ctx, mode):
             pass
     if victims:
         debug("removed %d stale /tmp entries" % len(victims))
+
+
+def open_state(path, mode="r", **kw):
+    """Open one of cwrap's host-side state files (in the profile's run dir) without following a
+    symbolic link at its name."""
+    flags = {"r": os.O_RDONLY, "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+             "a": os.O_WRONLY | os.O_CREAT | os.O_APPEND}[mode]
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    return os.fdopen(fd, mode, **kw)
+
+
+def write_state(path, text):
+    """Replace a host-side state file atomically (temporary file without following links)."""
+    tmp = path + ".new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def unlink_if_link(*paths):
+    """Remove symbolic links where cwrap expects its own files (left by an older cwrap's sandbox,
+    which could write the run dir)."""
+    for path in paths:
+        if os.path.islink(path):
+            os.unlink(path)
 
 
 def lock_held(path):
@@ -1320,7 +1365,7 @@ def running_profiles(ctx):
         if not lock_held(os.path.join(d, "active.lock")):
             continue
         try:
-            with open(os.path.join(d, "dirs.json")) as fh:
+            with open_state(os.path.join(d, "dirs.json")) as fh:
                 dirs = json.load(fh)
         except (OSError, ValueError):
             dirs = {}
@@ -1364,17 +1409,14 @@ def take_profile_lock(ctx):
     Returns the fd."""
     check_running(ctx)
     path = os.path.join(ctx.sbx.run, "active.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         clean_tmp(ctx, ctx.cfg.get("sandbox", "tmp_clean", "stale"))
     except OSError:
         pass                       # another sandbox of this profile runs: leave /tmp alone
     fcntl.flock(fd, fcntl.LOCK_SH)
-    tmp = os.path.join(ctx.sbx.run, "dirs.json.new")
-    with open(tmp, "w") as fh:
-        json.dump(ctx.sbx.dirs(), fh)
-    os.replace(tmp, os.path.join(ctx.sbx.run, "dirs.json"))
+    write_state(os.path.join(ctx.sbx.run, "dirs.json"), json.dumps(ctx.sbx.dirs()))
     os.set_inheritable(fd, True)
     return fd
 
@@ -1405,6 +1447,70 @@ COPY_REFUSED = [p for p in SENSITIVE_HOME_PATHS if p not in (".config", ".local"
     ".config/Claude", ".cache"]
 
 
+# Host-side changes inside the sandbox home: programs in the sandbox can put symbolic links there,
+# and an absolute link (to /home/USER/...) means the sandbox's own file inside but the real one on
+# the host. So the host walks such paths one component at a time without following links.
+
+def open_dir_nofollow(root, rel, create=False):
+    """fd of the directory root/rel, refusing a symbolic link at any component of rel (OSError:
+    ELOOP or ENOTDIR). With create, missing directories are made."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for comp in [c for c in rel.split("/") if c and c != "."]:
+            if create:
+                try:
+                    os.mkdir(comp, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nfd = os.open(comp, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def lexists_at(dfd, name):
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def copy_into(src, dfd, name):
+    """Copy the host path src (file, directory tree or link) to `name` in the directory fd dfd.
+    Existing files are replaced, directories merged; nothing on the destination side is followed."""
+    st = os.lstat(src)
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            os.mkdir(name, 0o700, dir_fd=dfd)
+        except FileExistsError:
+            pass
+        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        try:
+            for entry in sorted(os.listdir(src)):
+                copy_into(os.path.join(src, entry), sub, entry)
+            os.chmod(sub, stat.S_IMODE(st.st_mode))
+        finally:
+            os.close(sub)
+        return
+    if lexists_at(dfd, name):
+        os.unlink(name, dir_fd=dfd)            # IsADirectoryError for a directory: not replaced
+    if stat.S_ISLNK(st.st_mode):
+        os.symlink(os.readlink(src), name, dir_fd=dfd)
+    elif stat.S_ISREG(st.st_mode):
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      stat.S_IMODE(st.st_mode), dir_fd=dfd)
+        with open(src, "rb") as fin, os.fdopen(out, "wb") as fout:
+            shutil.copyfileobj(fin, fout)
+            fout.flush()
+            os.utime(fout.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+    # sockets, fifos and devices are not copied
+
+
 def copy_from_host(ctx, overwrite=None):
     """[copy_from_host] items: from the real home into the sandbox home. Returns the copied items."""
     host, sbx, cfg = ctx.host, ctx.sbx, ctx.cfg
@@ -1425,25 +1531,34 @@ def copy_from_host(ctx, overwrite=None):
             continue
         src = os.path.join(host.home, rel)
         dst = os.path.join(sbx.home, rel)
+        parent, name = os.path.split(rel)
         if not os.path.lexists(src):
             debug("copy_from_host: %s missing on the host" % src)
             continue
-        if os.path.lexists(dst) and not overwrite:
-            continue
-        if ctx.dry_run:
-            print("would copy %s -> %s" % (src, dst))
-            continue
+        dfd = None
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.isdir(src) and not os.path.islink(src):
-                shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
-            else:
-                if os.path.lexists(dst) and not os.path.isdir(dst):
-                    os.remove(dst)
-                shutil.copy2(src, dst, follow_symlinks=False)
+            try:
+                dfd = open_dir_nofollow(sbx.home, parent, create=False)
+                exists = lexists_at(dfd, name)
+            except FileNotFoundError:
+                exists = False
+            if exists and not overwrite:
+                continue
+            if ctx.dry_run:
+                print("would copy %s -> %s" % (src, dst))
+                continue
+            if dfd is None:
+                dfd = open_dir_nofollow(sbx.home, parent, create=True)
+            copy_into(src, dfd, name)
             copied.append(rel)
-        except (OSError, shutil.Error) as exc:
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                exc = "a symbolic link or file in the sandbox home is in the way (%s); not followed" \
+                      % (os.path.join(sbx.home, parent) if parent else dst)
             warn("could not copy %s into the sandbox home: %s" % (src, exc))
+        finally:
+            if dfd is not None:
+                os.close(dfd)
     if copied:
         info("copied into the sandbox home: %s" % ", ".join(copied))
     return copied
@@ -2670,17 +2785,38 @@ def keyring_password_file(ctx):
     return os.path.join(user_config_dir(ctx.host), "keyring-%s.password" % ctx.profile)
 
 
+SANDBOX_KEYRINGS = ".local/share/keyrings"
+SANDBOX_KEYRING_FILES = ("login.keyring", "user.keystore")
+
+
 def sandbox_keyring_files(ctx):
-    d = os.path.join(ctx.sbx.home, ".local", "share", "keyrings")
-    return [os.path.join(d, f) for f in ("login.keyring", "user.keystore") if os.path.exists(os.path.join(d, f))]
+    """The sandbox keyring's files that exist (a path with links planted in the sandbox home: none)."""
+    try:
+        fd = open_dir_nofollow(ctx.sbx.home, SANDBOX_KEYRINGS)
+    except OSError:
+        return []
+    try:
+        return [os.path.join(ctx.sbx.home, SANDBOX_KEYRINGS, f) for f in SANDBOX_KEYRING_FILES
+                if lexists_at(fd, f)]
+    finally:
+        os.close(fd)
 
 
 def move_sandbox_keyring_aside(ctx, why):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     moved = []
-    for f in sandbox_keyring_files(ctx):
-        os.rename(f, "%s.old-%s" % (f, stamp))
-        moved.append(os.path.basename(f))
+    try:
+        fd = open_dir_nofollow(ctx.sbx.home, SANDBOX_KEYRINGS)
+    except OSError:
+        return
+    try:
+        for f in SANDBOX_KEYRING_FILES:
+            if lexists_at(fd, f):
+                # renamed within the opened directory: a link in the path cannot redirect it
+                os.rename(f, "%s.old-%s" % (f, stamp), src_dir_fd=fd, dst_dir_fd=fd)
+                moved.append(f)
+    finally:
+        os.close(fd)
     if moved:
         warn("%s: moved the sandbox keyring aside (%s.old-%s). Apps that kept secrets there (Claude "
              "Desktop's sign-in) have to be signed in again." % (why, " ".join(moved), stamp))
@@ -2790,12 +2926,36 @@ NS_GET_PARENT = 0xb702          # ioctl on /proc/PID/ns/user: the parent user na
 
 
 def instance_paths(ctx):
-    r = ctx.sbx.run
-    return {"json": os.path.join(r, "instance.json"), "ready": os.path.join(r, "ready"),
-            "sock": os.path.join(r, "xpra.sock"), "log": os.path.join(r, "instance.log"),
-            "client_log": os.path.join(r, "client.log"), "mmap": os.path.join(r, "xpra.mmap"),
-            "keyring": os.path.join(r, "keyring-password"), "launch_log": os.path.join(r, "launch.log"),
-            "quit": os.path.join(r, "quit-state")}
+    r, sh = ctx.sbx.run, ctx.sbx.shared
+    return {"json": os.path.join(r, "instance.json"), "log": os.path.join(r, "instance.log"),
+            "client_log": os.path.join(r, "client.log"), "launch_log": os.path.join(r, "launch.log"),
+            "quit": os.path.join(r, "quit-state"),
+            # shared with the instance (writable inside): the host only creates files here with
+            # O_EXCL|O_NOFOLLOW, and xpra's client its mmap file with a random name (mkstemp)
+            "shared": sh, "ready": os.path.join(sh, "ready"), "sock": os.path.join(sh, "xpra.sock"),
+            "keyring": os.path.join(sh, "keyring-password")}
+
+
+def reset_shared_dir(ctx):
+    """Empty the instance's shared run dir before a new instance starts (no sandbox can use it then:
+    only the instance has it, and its processes ended with its PID namespace)."""
+    d = ctx.sbx.shared
+    if os.path.islink(d):
+        os.unlink(d)
+    elif os.path.isdir(d):
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise CwrapError("this Python cannot remove %s safely" % d)
+        shutil.rmtree(d)
+    os.mkdir(d, 0o700)
+
+
+def instance_run_ops(ctx):
+    """The shared run dir in the GUI instance: at /run/cwrap, and at its host path (xpra's client
+    passes the mmap file to the server by its path)."""
+    ops = [Op("bind", SANDBOX_RUN, ctx.sbx.shared, origin="instance run dir")]
+    if is_under(ctx.sbx.shared, "/run/user/%d" % ctx.host.uid):
+        ops.append(Op("bind", ctx.sbx.shared, ctx.sbx.shared, origin="instance run dir (xpra mmap)"))
+    return ops
 
 
 def pid_is_bwrap(pid):
@@ -2812,7 +2972,7 @@ def read_instance(ctx, profile=None):
     sandbox (bwrap) still lives."""
     profile = profile or ctx.profile
     try:
-        with open(os.path.join(ctx.sbx.run_base, profile, "instance.json")) as fh:
+        with open_state(os.path.join(ctx.sbx.run_base, profile, "instance.json")) as fh:
             inst = json.load(fh)
     except (OSError, ValueError):
         return None
@@ -3000,7 +3160,10 @@ def write_keyring_password_file(ctx):
         if os.path.exists(path):
             os.unlink(path)
         return
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # in the freshly emptied shared dir; O_EXCL|O_NOFOLLOW: never through a planted link
+    if os.path.lexists(path):
+        os.unlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(pw)
 
@@ -3040,18 +3203,19 @@ def ensure_instance(ctx, quiet=False):
     p = instance_paths(ctx)
     svc, slc = unit_names(ctx.profile)
     systemctl(ctx, "reset-failed", svc)        # a failed earlier start keeps the name otherwise
-    for k in ("ready", "json", "sock"):
-        if os.path.exists(p[k]):
-            os.unlink(p[k])
+    if os.path.lexists(p["json"]):
+        os.unlink(p["json"])
+    unlink_if_link(p["log"], p["client_log"], p["launch_log"], p["quit"],
+                   os.path.join(ctx.sbx.run, "active.lock"))
+    reset_shared_dir(ctx)
     write_keyring_password_file(ctx)
     apply_slice_properties(ctx)
     # the supervisor gets this shell's environment (DISPLAY, XAUTHORITY, LANG, ...) through a private
     # file of this start, not the user manager's environment and not the command line
     envfile = os.path.join(ctx.sbx.run, "instance-env.%d.json" % os.getpid())
-    fd = os.open(envfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with open_state(envfile, "w") as fh:
         json.dump(dict(host.env), fh)
-    with open(p["log"], "a") as log:
+    with open_state(p["log"], "a") as log:
         log.write("=== %s starting instance (cwrap pid %d)\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
                                                                   os.getpid()))
         log_start = log.tell()
@@ -3082,7 +3246,7 @@ def ensure_instance(ctx, quiet=False):
             return inst
     tail = ""
     try:
-        with open(p["log"], errors="replace") as fh:
+        with open_state(p["log"], errors="replace") as fh:
             fh.seek(log_start)
             tail = "".join(fh.readlines()[-15:])
     except OSError:
@@ -3237,10 +3401,9 @@ def cmd_instance_supervisor(ctx):
     lockfd = take_profile_lock(ctx)
     xp = find_xpra(ctx)
     env = gui_env(ctx, xp)
-    # the run dir also at its host path inside: xpra's mmap file is passed between client and
-    # server by path
-    extra = [Op("bind", ctx.sbx.run, ctx.sbx.run, origin="run dir (mmap)")] \
-        if is_under(ctx.sbx.run, "/run/user/%d" % host.uid) else []
+    if not os.path.isdir(p["shared"]) or os.path.islink(p["shared"]):
+        reset_shared_dir(ctx)
+    extra = instance_run_ops(ctx)
     r, w = os.pipe()
     # the instance outlives the command that started it: it never takes that command's directory
     # (apps get theirs through join_argv's start_dir and make_visible)
@@ -3263,10 +3426,7 @@ def cmd_instance_supervisor(ctx):
             "display": env["DISPLAY"], "desktop": env["CWRAP_DESKTOP_BIN"], "code": env["CWRAP_CODE_DIR"],
             # its manager quits gracefully on SIGUSR1 (an older manager would just die of it)
             "graceful_quit": 1}
-    tmp = p["json"] + ".new"
-    with open(tmp, "w") as fh:
-        json.dump(inst, fh, indent=1)
-    os.replace(tmp, p["json"])
+    write_state(p["json"], json.dumps(inst, indent=1))
 
     try:
         idle_after = parse_duration(ctx.cfg.get("gui", "idle_stop", "15m"))
@@ -3305,7 +3465,8 @@ def cmd_instance_supervisor(ctx):
     cb_opts = {"off": ["--clipboard=no"], "both": ["--clipboard=yes", "--clipboard-direction=both"],
                "to-sandbox": ["--clipboard=yes", "--clipboard-direction=to-server"],
                "from-sandbox": ["--clipboard=yes", "--clipboard-direction=to-client"]}[cb]
-    client = xp["host_cmd"] + ["attach", "socket://" + p["sock"], "--mmap=" + p["mmap"],
+    # --mmap=DIR: the client creates its mmap file there under a random name (mkstemp, O_EXCL)
+    client = xp["host_cmd"] + ["attach", "socket://" + p["sock"], "--mmap=" + p["shared"],
                                "--opengl=no", "--splash=no", "--tray=yes", "--notifications=yes",
                                "--speaker=off", "--microphone=off", "--webcam=no", "--file-transfer=no",
                                "--open-files=no", "--open-url=no", "--printing=no",
@@ -3319,7 +3480,7 @@ def cmd_instance_supervisor(ctx):
 
     def write_quit_state(text):
         try:
-            with open(p["quit"], "w") as fh:
+            with open_state(p["quit"], "w") as fh:
                 fh.write(text + "\n")
         except OSError:
             pass
@@ -3343,7 +3504,7 @@ def cmd_instance_supervisor(ctx):
                     "sandbox ends.\nKeep running: nothing changes." % (name, QUIT_BUTTON),
                     ["Keep running", QUIT_BUTTON])
         if cl["proc"] is None and now >= cl["next"] and bw.poll() is None and not state["stop"]:
-            with open(p["client_log"], "a") as log:
+            with open_state(p["client_log"], "a") as log:
                 log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(client)))
                 log.flush()
                 cl["proc"] = subprocess.Popen(client, env=cenv, stdin=subprocess.DEVNULL, stdout=log,
@@ -3442,12 +3603,12 @@ def cmd_instance_supervisor(ctx):
     bw.wait()
     # clean up only if the run dir still describes this instance (a new one may have started)
     try:
-        with open(p["json"]) as fh:
+        with open_state(p["json"]) as fh:
             mine = json.load(fh).get("pid") == child
     except (OSError, ValueError):
         mine = True
     if mine:
-        for k in ("json", "ready", "sock", "mmap", "keyring", "quit"):
+        for k in ("json", "ready", "sock", "keyring", "quit"):
             try:
                 os.unlink(p[k])
             except OSError:
@@ -3500,7 +3661,7 @@ def join_detached(ctx, inst, prog, what):
         return 0
     path = instance_paths(ctx)["launch_log"]
     argv = scope_argv(ctx, what) + argv
-    with open(path, "w") as log:
+    with open_state(path, "w") as log:
         proc = subprocess.Popen(argv, pass_fds=(fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                 start_new_session=True)
     os.close(fd)
@@ -3509,7 +3670,7 @@ def join_detached(ctx, inst, prog, what):
             break
         time.sleep(0.1)
     if proc.returncode not in (None, 0):
-        with open(path, errors="replace") as fh:
+        with open_state(path, errors="replace") as fh:
             msg = fh.read().strip()
         raise CwrapError("%s did not start: %s" % (what, msg or "exit %d" % proc.returncode))
     return 0
@@ -3828,7 +3989,7 @@ def graceful_stop(ctx, prof):
             if st not in ("active", "activating", "reloading", "deactivating"):
                 return 0
             try:
-                with open(qf) as fh:
+                with open_state(qf) as fh:
                     q = fh.read().strip()
             except OSError:
                 q = ""
@@ -3881,7 +4042,7 @@ def cmd_stop(ctx):
             continue
         stopped += 1
         try:
-            with open(os.path.join(ctx.sbx.run_base, prof, "instance.json")) as fh:
+            with open_state(os.path.join(ctx.sbx.run_base, prof, "instance.json")) as fh:
                 graceful = json.load(fh).get("graceful_quit") and True
         except (OSError, ValueError, AttributeError):
             graceful = False
@@ -3957,7 +4118,7 @@ def cmd_status(ctx):
             line += " not running"
         print(line)
         try:
-            with open(os.path.join(d, "dirs.json")) as fh:
+            with open_state(os.path.join(d, "dirs.json")) as fh:
                 dirs = json.load(fh)
             print("  home %s, /tmp %s" % (dirs.get("home"), dirs.get("tmp") or "tmpfs"))
         except (OSError, ValueError):
@@ -3988,7 +4149,8 @@ commands:
   run CMD [ARGS...]       run a program in the sandbox
   claude [ARGS...]        Claude Code (installed into the sandbox home on first use)
   desktop [ARGS...]       Claude Desktop (in the profile's GUI instance, started on demand)
-  code [PATH...]          VS Code in the GUI instance (paths it cannot see are bound into /wrk)
+  code [PATH...]          VS Code in the GUI instance (directories it cannot see yet are bound in
+                          live, at their own path; see wrkbind)
   browser [URL|--clipboard]
                           the sandbox's Firefox (for signing in: claude:// links reach Claude Desktop)
   stop [--all] [--force]  stop the GUI instance: its apps are asked to close, as when you close their

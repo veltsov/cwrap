@@ -47,7 +47,7 @@ install.sh
 apps/   (git-ignored, filled by `cwrap admin fetch`)
   claude-desktop/<ver>/ + current     vscode/<ver>/ + current
   firefox/<ver>/ + current            xpra/<codename>/<ver>/ + current
-docs/README.md (users)  docs/ADMIN.md  docs/SECURITY.md
+README.md (users, repo root)  docs/ADMIN.md  docs/SECURITY.md  docs/build-pdf.sh
 tests/test_cwrap.py (fake host, argv snapshot tests)  tests/verify-host.sh (e2e)
 ```
 - `current` is a text file, not a symlink, because the CIFS share has no symlinks.

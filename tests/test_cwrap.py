@@ -573,14 +573,23 @@ class GuiTest(Base):
             with self.assertRaises(cw.CwrapError):
                 cw.gui_env(self.ctx(ini=bad))
 
-    def test_instance_mmap_bind_not_hidden(self):
+    def test_instance_run_dir_binds(self):
         ctx = self.ctx()
-        run = "/run/user/%d/cwrap/default" % ctx.host.uid
-        extra = [cw.Op("bind", run, ctx.sbx.run, origin="mmap")]
+        extra = cw.instance_run_ops(ctx)
         argv, info = cw.build_bwrap_argv(ctx, "instance", ["true"], interactive=False, extra_ops=extra,
                                          info_fd=5)
         self.assertEqual(cw.hidden_ops(info["ops"]), [])
         self.assertEqual(argv[argv.index("--info-fd") + 1], "5")
+        binds = [(op.kind, op.dst, op.src) for op in info["ops"]]
+        self.assertIn(("bind", "/run/cwrap", ctx.sbx.shared), binds)
+        # the host-side run dir itself is never mounted
+        self.assertFalse([b for b in binds if b[2] == ctx.sbx.run])
+        # standalone sessions: an empty /run/cwrap, nothing of the run dir
+        _, info = cw.build_bwrap_argv(ctx, "run", ["true"], interactive=False)
+        srcs = [op.src for op in info["ops"] if op.kind in ("bind", "ro-bind")]
+        self.assertFalse([x for x in srcs if x and cw.is_under(x, ctx.sbx.run_base)
+                          and not cw.is_under(x, ctx.sbx.wrkbind)])
+        self.assertIn(("dir", "/run/cwrap"), [(op.kind, op.dst) for op in info["ops"]])
 
     def test_visible_path(self):
         ctx = self.ctx()
@@ -1089,6 +1098,104 @@ class CopyFromHostTest(Base):
         self.assertEqual(cw.copy_from_host(ctx, overwrite=True), [".config/mc", ".vimrc"])
         with open(os.path.join(sb, ".config", "mc", "ini")) as fh:
             self.assertEqual(fh.read(), "host")
+
+
+class PlantedLinkTest(Base):
+    """Programs in the sandbox can put symbolic links into what it can write (its home, /tmp, the
+    instance's run dir). cwrap on the host must never write, rename or delete through them."""
+
+    def setUp(self):
+        super().setUp()
+        self.victim = self.mkdir("victim")
+        self.vfile = os.path.join(self.victim, "precious")
+        with open(self.vfile, "w") as fh:
+            fh.write("keep")
+
+    def assert_victim_intact(self):
+        with open(self.vfile) as fh:
+            self.assertEqual(fh.read(), "keep")
+        self.assertEqual(sorted(os.listdir(self.victim)), ["precious"])
+
+    def test_state_files_not_followed(self):
+        ctx = self.ctx(argv=("shell",))
+        ctx.sbx.ensure()
+        path = os.path.join(ctx.sbx.run, "quit-state")
+        os.symlink(self.vfile, path)
+        with self.assertRaises(OSError):
+            cw.open_state(path, "w")
+        os.symlink(self.vfile, os.path.join(ctx.sbx.run, "dirs.json.new"))
+        cw.write_state(os.path.join(ctx.sbx.run, "dirs.json"), "{}")
+        self.assertFalse(os.path.islink(os.path.join(ctx.sbx.run, "dirs.json")))
+        self.assert_victim_intact()
+
+    def test_shared_dir_reset_and_keyring_password(self):
+        ctx = self.ctx(argv=("desktop",), ini="[desktop]\nkeyring = file\n")
+        ctx.sbx.ensure()
+        p = cw.instance_paths(ctx)
+        os.symlink(self.vfile, p["keyring"])
+        os.symlink(self.victim, os.path.join(p["shared"], "dir"))
+        cw.reset_shared_dir(ctx)
+        self.assertEqual(os.listdir(p["shared"]), [])
+        os.symlink(self.vfile, p["keyring"])        # planted again: replaced, not followed
+        cw.write_keyring_password_file(ctx)
+        self.assertFalse(os.path.islink(p["keyring"]))
+        self.assertEqual(os.stat(p["keyring"]).st_mode & 0o777, 0o600)
+        self.assert_victim_intact()
+
+    def test_copy_from_host_does_not_follow_links_in_sandbox_home(self):
+        ctx = self.ctx(argv=("shell",), ini="[copy_from_host]\nitems = .config/mc .vimrc\n")
+        home = ctx.host.home
+        os.makedirs(os.path.join(home, ".config", "mc"))
+        with open(os.path.join(home, ".config", "mc", "ini"), "w") as fh:
+            fh.write("host")
+        with open(os.path.join(home, ".vimrc"), "w") as fh:
+            fh.write("set nu")
+        ctx.sbx.ensure()
+        sb = ctx.sbx.home
+        # a link as a parent directory: refused, nothing written
+        os.symlink(self.victim, os.path.join(sb, ".config"))
+        os.symlink(self.vfile, os.path.join(sb, ".vimrc"))
+        self.assertEqual(cw.copy_from_host(ctx, overwrite=True), [".vimrc"])
+        self.assertFalse(os.path.islink(os.path.join(sb, ".vimrc")))     # replaced, not written through
+        self.assert_victim_intact()
+        # a link inside a copied directory
+        os.unlink(os.path.join(sb, ".config"))
+        os.makedirs(os.path.join(sb, ".config", "mc"))
+        os.symlink(self.vfile, os.path.join(sb, ".config", "mc", "ini"))
+        self.assertEqual(cw.copy_from_host(ctx, overwrite=True), [".config/mc", ".vimrc"])
+        with open(os.path.join(sb, ".config", "mc", "ini")) as fh:
+            self.assertEqual(fh.read(), "host")
+        self.assert_victim_intact()
+
+    def test_keyring_aside_not_through_links(self):
+        ctx = self.ctx(argv=("desktop",))
+        ctx.sbx.ensure()
+        with open(os.path.join(self.victim, "login.keyring"), "w") as fh:
+            fh.write("real keyring")
+        os.makedirs(os.path.join(ctx.sbx.home, ".local", "share"))
+        os.symlink(self.victim, os.path.join(ctx.sbx.home, ".local", "share", "keyrings"))
+        self.assertEqual(cw.sandbox_keyring_files(ctx), [])
+        cw.move_sandbox_keyring_aside(ctx, "test")
+        self.assertEqual(sorted(os.listdir(self.victim)), ["login.keyring", "precious"])
+        # the real thing still works
+        os.unlink(os.path.join(ctx.sbx.home, ".local", "share", "keyrings"))
+        kr = self.mkdir("sbx", "default", "home", ".local", "share", "keyrings")
+        open(os.path.join(kr, "login.keyring"), "w").close()
+        self.assertEqual(len(cw.sandbox_keyring_files(ctx)), 1)
+        cw.move_sandbox_keyring_aside(ctx, "test")
+        self.assertEqual(len(cw.sandbox_keyring_files(ctx)), 0)
+        self.assertTrue([f for f in os.listdir(kr) if f.startswith("login.keyring.old-")])
+
+    def test_tmp_clean_skips_linked_directories(self):
+        ctx = self.ctx(argv=("shell",))
+        ctx.sbx.ensure()
+        x11 = self.mkdir("victim-x11")
+        open(os.path.join(x11, "X0"), "w").close()
+        os.symlink(x11, os.path.join(ctx.sbx.tmp, ".X11-unix"))
+        open(os.path.join(ctx.sbx.tmp, ".X5-lock"), "w").close()
+        cw.clean_tmp(ctx, "stale")
+        self.assertEqual(os.listdir(x11), ["X0"])
+        self.assertFalse(os.path.exists(os.path.join(ctx.sbx.tmp, ".X5-lock")))
 
 
 if __name__ == "__main__":
