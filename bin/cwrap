@@ -108,10 +108,23 @@ tmp_clean = stale
 # empty: keep the host's hostname
 hostname =
 umask = inherit
+# what builds the sandbox: bwrap (bubblewrap) | podman (rootless podman, the host system as the
+# container's root; GUI apps not yet)
+runtime = bwrap
 
 [network]
-# host | none   (isolated, via slirp4netns, is planned)
-mode = host
+# auto (bwrap: host, podman: isolated) | host | none | isolated (podman only: own network stack
+# through pasta or slirp4netns; the host's 127.0.0.1 and abstract sockets are not reachable)
+mode = auto
+
+[podman]
+# user namespace: auto (keep-id with subordinate ids in /etc/subuid and /etc/subgid, else single) |
+# keep-id | single (only your own uid and gid exist in the sandbox)
+userns = auto
+# isolated network backend: auto (pasta with podman >= 4.4 if installed, else slirp4netns) | pasta | slirp4netns
+network_backend = auto
+# size of /dev/shm
+shm_size = 2g
 
 [gpu]
 # off | on    (on: NVIDIA and DRI devices; driver libraries come with /usr)
@@ -740,11 +753,20 @@ class Context:
             raise CwrapError("[gpu] mode must be on or off (got '%s')" % mode)
         return mode == "on"
 
+    def runtime(self):
+        rt = (self.cfg.get("sandbox", "runtime", "bwrap") or "bwrap").strip().lower()
+        if rt not in ("bwrap", "podman"):
+            raise CwrapError("[sandbox] runtime must be bwrap or podman (got '%s')" % rt)
+        return rt
+
     def network(self):
-        mode = self.cfg.get("network", "mode", "host").lower()
-        if mode not in ("host", "none"):
-            raise CwrapError("[network] mode must be host or none (got '%s'; isolated is not "
-                             "implemented yet)" % mode)
+        mode = (self.cfg.get("network", "mode", "auto") or "auto").lower()
+        if mode == "auto":
+            return "isolated" if self.runtime() == "podman" else "host"
+        if mode not in ("host", "none", "isolated"):
+            raise CwrapError("[network] mode must be auto, host, none or isolated (got '%s')" % mode)
+        if mode == "isolated" and self.runtime() != "podman":
+            raise CwrapError("[network] mode isolated needs [sandbox] runtime = podman")
         return mode
 
     def ask_keyring_password(self):
@@ -1303,6 +1325,379 @@ def build_bwrap_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra
 
 
 # ---------------------------------------------------------------------------------------------------
+# podman runtime: the same op list, run as a rootless podman container. Its root is an empty skeleton
+# made for each session on the runtime tmpfs (mount points, the /usr links, [links] and the /run
+# tree, all owned by the user), with the host's /usr and /etc bound into it. No image is used.
+# ---------------------------------------------------------------------------------------------------
+
+CATATONIT_PATHS = ("/usr/libexec/podman/catatonit", "/usr/bin/catatonit", "/usr/libexec/catatonit/catatonit")
+# tmpfs targets that become plain directories of the skeleton (user-owned, fresh for each session):
+# podman's tmpfs cannot be given to the user, and entry.sh needs /run/user/UID and /run/cwrap
+PODMAN_SKELETON_TMPFS = ("/run",)
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def podman_caps(ctx):
+    """What this host's podman offers: {"version", "pasta", "slirp4netns", "init", "cgroup_manager"}.
+    Cached in the runtime dir per podman binary (`podman info` takes up to a second)."""
+    cached = getattr(ctx, "_podman_caps", None)
+    if cached:
+        return cached
+    host = ctx.host
+    podman = host.which("podman")
+    if not podman:
+        raise CwrapError("podman is not installed ([sandbox] runtime = podman); see `cwrap doctor`")
+    st = os.stat(podman)
+    key = "%s:%d:%d:3" % (podman, int(st.st_mtime), st.st_size)
+    cache = os.path.join(ctx.sbx.run_base, "podman-caps.json")
+    try:
+        with open(cache) as fh:
+            caps = json.load(fh)
+        if caps.get("key") == key:
+            ctx._podman_caps = caps
+            return caps
+    except (OSError, ValueError):
+        pass
+    rc, out, _ = host.run(["podman", "version", "--format", "{{.Client.Version}}"], timeout=60)
+    ver = out.strip() if rc == 0 else ""
+    if not ver:
+        _, out, _ = host.run(["podman", "--version"], timeout=60)
+        ver = (out.split() or ["0"])[-1]
+    rc, out, _ = host.run(["podman", "info", "--format", "{{.Host.CgroupManager}} {{.Host.OCIRuntime.Name}}"],
+                          timeout=60)
+    info_ = out.split() if rc == 0 else []
+    caps = {"key": key, "version": ver, "pasta": bool(host.which("pasta")),
+            "slirp4netns": bool(host.which("slirp4netns")),
+            "init": any(os.access(p, os.X_OK) for p in CATATONIT_PATHS),
+            "cgroup_manager": info_[0] if info_ else "",
+            "oci_runtime": info_[1] if len(info_) > 1 else ""}
+    if not ctx.dry_run and os.path.isdir(ctx.sbx.run_base):
+        try:
+            write_state(cache, json.dumps(caps))
+        except OSError:
+            pass
+    ctx._podman_caps = caps
+    return caps
+
+
+def podman_single_id(ctx):
+    """True when podman has only the user's own uid/gid (no /etc/subuid or /etc/subgid entry), as on
+    computers whose IT hands out no subordinate ids. [podman] userns = auto | keep-id | single."""
+    mode = (ctx.cfg.get("podman", "userns", "auto") or "auto").strip().lower()
+    if mode not in ("auto", "keep-id", "single"):
+        raise CwrapError("[podman] userns must be auto, keep-id or single (got '%s')" % mode)
+    if mode != "auto":
+        return mode == "single"
+    host = ctx.host
+    for f in ("/etc/subuid", "/etc/subgid"):
+        names = (host.user + ":", "%d:" % host.uid)
+        if not any(l.startswith(names) for l in (host.read_file(f) or "").splitlines()):
+            return True
+    return False
+
+
+def podman_userns_args(ctx):
+    h = ctx.host
+    if podman_single_id(ctx):
+        # one id: the user's uid stays the user's; podman's default ping_group_range names gid 0,
+        # which does not exist here, and the container would not start
+        a = ["--uidmap", "%d:0:1" % h.uid, "--gidmap", "%d:0:1" % h.gid, "--user", "%d:%d" % (h.uid, h.gid)]
+        if ctx.network() != "host":
+            a += ["--sysctl", "net.ipv4.ping_group_range=%d %d" % (h.gid, h.gid)]
+        return a
+    return ["--userns=keep-id"]
+
+
+def podman_network_args(ctx, caps):
+    mode = ctx.network()
+    if mode in ("host", "none"):
+        return ["--network", mode]
+    backend = (ctx.cfg.get("podman", "network_backend", "auto") or "auto").strip().lower()
+    pasta_ok = caps.get("pasta") and version_tuple(caps.get("version")) >= (4, 4)
+    if backend == "auto":
+        backend = "pasta" if pasta_ok else "slirp4netns"
+    if backend == "pasta":
+        if not pasta_ok:
+            raise CwrapError("[podman] network_backend = pasta needs podman >= 4.4 and pasta (passt)")
+        return ["--network", "pasta"]
+    if backend == "slirp4netns":
+        if not caps.get("slirp4netns"):
+            raise CwrapError("the isolated network needs pasta (podman >= 4.4) or slirp4netns; install one "
+                             "or use [network] mode = host")
+        return ["--network", "slirp4netns:allow_host_loopback=false"]
+    raise CwrapError("[podman] network_backend must be auto, pasta or slirp4netns (got '%s')" % backend)
+
+
+def csv_field(text):
+    """One field of podman's --mount value (a CSV record)."""
+    if any(c in text for c in ',"\n'):
+        return '"%s"' % text.replace('"', '""')
+    return text
+
+
+def podman_mount_plan(ctx, ops, links):
+    """Translate bwrap ops into podman arguments and a skeleton for the root.
+
+    Returns (args, skeleton). skeleton: {"dirs": {path: perms}, "files": [path], "links": {path: target},
+    "host": [(directory, relative path, is_dir)]}: paths inside the root, plus mount points made in
+    host directories bound read-write (made by cwrap as the user, so that podman does not make them
+    owned by a subordinate id). Rules:
+    - /proc, /dev and /sys come from podman, DNS (resolv.conf) too
+    - a later op on the same (link-resolved) target replaces an earlier one, as in bwrap
+    - tmpfs /run and dirs outside any mount are skeleton directories; other tmpfs and dirs inside a
+      tmpfs become podman tmpfs mounts
+    - symlinks can only be made in the skeleton
+    """
+    entries = []
+    for op in ops:
+        if op.kind in ("proc", "dev") or op.origin == "resolv.conf":
+            continue
+        if op.dst == "/sys" and op.kind in ("ro-bind", "ro-bind-try"):
+            continue
+        if op.kind.endswith("-try") and not os.path.exists(op.src):
+            continue
+        dst = op.dst if op.kind == "symlink" else resolve_through_links(op.dst, links)
+        if ".." in dst.split("/"):
+            raise CwrapError("%s: '..' in a sandbox path" % op.dst)
+        entries.append((dst, op))
+    last = {dst: i for i, (dst, _) in enumerate(entries)}
+    entries = [e for i, e in enumerate(entries) if last[e[0]] == i]
+
+    def is_mount(op):
+        return op.kind in ("ro-bind", "bind", "dev-bind", "ro-bind-try", "bind-try", "dev-bind-try") or \
+            (op.kind == "tmpfs" and op.dst not in PODMAN_SKELETON_TMPFS)
+
+    mounts = {dst: op for dst, op in entries if is_mount(op)}
+    # dirs inside a tmpfs: their own tmpfs (podman cannot chmod a directory in its tmpfs)
+    for dst, op in entries:
+        if op.kind == "dir":
+            enc = enclosing_mount(dst, mounts)
+            if enc is not None and mounts[enc].kind == "tmpfs":
+                mounts[dst] = op
+
+    args, skel = [], {"dirs": {}, "files": [], "links": {}, "host": []}
+    for dst, op in entries:
+        enc = enclosing_mount(dst, mounts)
+        if op.kind == "symlink":
+            if enc is not None:
+                raise CwrapError("%s: the podman runtime can only make links outside mounted directories "
+                                 "(it is inside %s)" % (dst, enc))
+            skel["links"][dst] = op.src
+            continue
+        if dst not in mounts:                  # skeleton dir (tmpfs /run, dirs outside mounts)
+            if enc is None:
+                skel["dirs"][dst] = op.perms if op.perms is not None else 0o755
+            continue
+        # mount point
+        is_dir = op.kind in ("tmpfs", "dir") or os.path.isdir(op.src)
+        if enc is None:
+            if is_dir:
+                skel["dirs"].setdefault(dst, 0o755)
+            else:
+                skel["files"].append(dst)
+        else:
+            e = mounts[enc]
+            if e.kind in ("bind", "bind-try") and os.path.isdir(e.src):
+                skel["host"].append((e.src, dst[len(enc):].lstrip("/"), is_dir))
+        if op.kind in ("tmpfs", "dir"):
+            perms = op.perms if op.perms is not None else 0o755
+            args += ["--tmpfs", "%s:rw,exec,nosuid,nodev,mode=%04o" % (dst, perms)]
+        elif op.kind.startswith("dev-bind"):
+            args += ["--device", "%s:%s" % (op.src, dst)]
+        else:
+            ro = ",ro=true" if op.kind.startswith("ro-") else ""
+            args += ["--mount", "type=bind,%s,%s%s" % (csv_field("source=" + op.src),
+                                                       csv_field("destination=" + dst), ro)]
+    return args, skel
+
+
+def enclosing_mount(path, mounts):
+    """The deepest mount target strictly above path, or None (the skeleton)."""
+    best = None
+    for m in mounts:
+        if m != path and is_under(path, m) and (best is None or len(m) > len(best)):
+            best = m
+    return best
+
+
+def selinux_enabled(host):
+    return host.read_file("/sys/fs/selinux/enforce") is not None
+
+
+def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra_env=None,
+                      name="cwrap-session", root="ROOTFS"):
+    """Complete `podman run` command line for a session. Returns (argv, info dict); info["skeleton"]
+    must be made in `root` (podman_make_skeleton) before running it."""
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    mounts, chdir, start_dir = collect_mounts(ctx, use_cwd)
+    links = parse_links(ctx)
+    etc_dir = ensure_identity(ctx)
+    ops = sandbox_ops(ctx, mounts, links, etc_dir)
+    caps = podman_caps(ctx)
+    margs, skel = podman_mount_plan(ctx, ops, links)
+    argv = ["podman", "run", "--rm", "-i"]
+    if interactive and sys.stdout.isatty():
+        argv.append("-t")
+    argv += ["--name", name, "--label", "cwrap.profile=" + ctx.profile, "--label", "cwrap.kind=" + kind,
+             "--detach-keys", "", "--log-driver", "none", "--rootfs"]
+    argv += podman_userns_args(ctx)
+    if caps.get("oci_runtime") == "crun":
+        # the user's supplementary groups keep working for group-owned host directories
+        argv += ["--group-add", "keep-groups"]
+    if selinux_enabled(ctx.host):
+        # the host's /usr and the homes cannot be relabelled for containers (as toolbox does)
+        argv += ["--security-opt", "label=disable"]
+    argv += ["--cap-drop", "all", "--security-opt", "no-new-privileges", "--pids-limit", "-1",
+             "--shm-size", ctx.cfg.get("podman", "shm_size", "2g") or "2g"]
+    if caps.get("init"):
+        argv.append("--init")
+    argv += podman_network_args(ctx, caps)
+    argv += ["--hostname", ctx.hostname() or ctx.host.hostname]
+    if caps.get("cgroup_manager") == "systemd":
+        argv += ["--cgroup-parent", unit_names(ctx.profile)[1]]
+    argv += margs
+    env = session_env(ctx, kind)
+    if start_dir:
+        env["CWRAP_START_DIR"] = start_dir
+    env.update(extra_env or {})
+    for k in sorted(env):
+        argv += ["-e", "%s=%s" % (k, env[k])]
+    argv += ["-w", chdir, root, "/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog_args)
+    return argv, {"ops": ops, "mounts": mounts, "links": links, "chdir": chdir, "start_dir": start_dir,
+                  "skeleton": skel, "name": name, "root": root}
+
+
+def podman_sessions_dir(ctx):
+    return os.path.join(ctx.sbx.run, "sessions")
+
+
+def remove_tree(ctx, path):
+    """rm -rf, also of files podman left owned by a subordinate id."""
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        ctx.host.run(["podman", "unshare", "rm", "-rf", path], timeout=60)
+
+
+def clean_podman_sessions(ctx):
+    """Remove the skeletons of sessions that ended (their lock is no longer held)."""
+    d = podman_sessions_dir(ctx)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for n in names:
+        if n.endswith(".lock"):
+            continue
+        path, lock = os.path.join(d, n), os.path.join(d, n + ".lock")
+        try:
+            fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            try:
+                if time.time() - os.lstat(path).st_mtime < 120:
+                    continue                    # being set up right now
+            except OSError:
+                continue
+            fd = None
+        except OSError:
+            continue
+        try:
+            if fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue                            # still running
+        remove_tree(ctx, path)
+        if fd is not None:
+            try:
+                os.unlink(lock)
+            except OSError:
+                pass
+            os.close(fd)
+
+
+def new_podman_session(ctx, kind):
+    """(container name, skeleton root, lock fd). The lock is held, inherited by podman, for as long
+    as the session runs."""
+    d = podman_sessions_dir(ctx)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    name = "cwrap-%s-%s-%s" % (ctx.profile.lstrip("."), kind, os.urandom(3).hex())
+    lock = os.path.join(d, name + ".lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.set_inheritable(fd, True)
+    root = os.path.join(d, name)
+    os.mkdir(root, 0o755)
+    return name, root, fd
+
+
+def podman_make_skeleton(ctx, skel, root):
+    """Make the session's root directory tree (root is new and only ours) and the mount points in
+    host directories (walked without following links: they are writable inside sandboxes)."""
+    def p(path):
+        return os.path.join(root, path.lstrip("/"))
+    for path in sorted(skel["dirs"]):
+        os.makedirs(p(path), exist_ok=True)
+    for path in sorted(skel["dirs"]):
+        os.chmod(p(path), skel["dirs"][path])
+    for path in skel["files"]:
+        os.makedirs(os.path.dirname(p(path)), exist_ok=True)
+        open(p(path), "a").close()
+    for path, target in sorted(skel["links"].items()):
+        os.makedirs(os.path.dirname(p(path)), exist_ok=True)
+        os.symlink(target, p(path))
+    for base, rel, is_dir in skel["host"]:
+        try:
+            if is_dir:
+                os.close(open_dir_nofollow(base, rel, create=True))
+                continue
+            parent, leaf = os.path.split(rel)
+            fd = open_dir_nofollow(base, parent, create=True)
+            try:
+                if not lexists_at(fd, leaf):
+                    os.close(os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+                                     dir_fd=fd))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise CwrapError("cannot make the mount point %s in %s: %s" % (rel, base, exc))
+
+
+def podman_session(ctx, kind, prog):
+    """Run a session (shell/run/claude) as a podman container; replaces this process with podman."""
+    if ctx.dry_run:
+        argv, _ = build_podman_argv(ctx, kind, prog)
+        print(shjoin(argv))
+        return 0
+    clean_podman_sessions(ctx)
+    take_profile_lock(ctx)
+    name, root, _lock = new_podman_session(ctx, kind)
+    argv, info = build_podman_argv(ctx, kind, prog, name=name, root=root)
+    podman_make_skeleton(ctx, info["skeleton"], root)
+    debug(shjoin(argv))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)
+
+
+def podman_run_once(ctx, prog, timeout=60, extra_env=None):
+    """A short non-interactive command in a fresh podman sandbox (doctor, init): (rc, out, err)."""
+    clean_podman_sessions(ctx)
+    name, root, lock = new_podman_session(ctx, "run")
+    try:
+        argv, info = build_podman_argv(ctx, "run", prog, interactive=False, use_cwd=False,
+                                       extra_env=extra_env, name=name, root=root)
+        podman_make_skeleton(ctx, info["skeleton"], root)
+        return ctx.host.run(argv, timeout=timeout)
+    finally:
+        os.close(lock)
+        clean_podman_sessions(ctx)
+
+
+# ---------------------------------------------------------------------------------------------------
 # sessions
 # ---------------------------------------------------------------------------------------------------
 
@@ -1606,7 +2001,10 @@ def cmd_sync_config(ctx):
 
 
 def prepare_session(ctx):
-    if not shutil.which("bwrap"):
+    tool = ctx.runtime()
+    if tool == "podman":
+        podman_caps(ctx)                       # fails early without podman
+    elif not shutil.which("bwrap"):
         raise CwrapError("bwrap (bubblewrap) is not installed; see `cwrap doctor`")
     if not ctx.dry_run:
         ctx.sbx.ensure()
@@ -1627,6 +2025,8 @@ def cmd_session(ctx, kind, prog_args):
     else:
         raise CwrapError("unknown session kind %s" % kind)
     prepare_session(ctx)
+    if ctx.runtime() == "podman":
+        return podman_session(ctx, kind, prog)
     argv, _ = build_bwrap_argv(ctx, kind, prog)
     if ctx.dry_run:
         print(shjoin(argv))
@@ -1643,6 +2043,10 @@ def cmd_session(ctx, kind, prog_args):
 def run_in_sandbox(ctx, prog, timeout=60):
     """Run a short non-interactive command in a fresh sandbox (doctor, init). Returns (rc, out, err)."""
     prepare_session(ctx)
+    if ctx.runtime() == "podman":
+        if getattr(ctx, "_lockfd", None) is None:
+            ctx._lockfd = take_profile_lock(ctx)
+        return podman_run_once(ctx, prog, timeout, extra_env={"CWRAP_SKIP_INIT": "1"})
     argv, _ = build_bwrap_argv(ctx, "run", prog, interactive=False, use_cwd=False,
                                extra_env={"CWRAP_SKIP_INIT": "1"})
     if getattr(ctx, "_lockfd", None) is None:
@@ -2029,21 +2433,13 @@ def cmd_config(ctx):
     raise CwrapError("usage: cwrap config [show | path | set SECTION.KEY VALUE]")
 
 
-def cmd_doctor(ctx):
+def doctor_bwrap(ctx, res):
+    """bwrap checks of `cwrap doctor`. False: nothing else can work."""
     host = ctx.host
-    results = []
-
-    def res(level, msg):
-        results.append(level)
-        color = {"OK": "1;32", "WARN": "1;33", "FAIL": "1;31", "INFO": "1;36"}[level]
-        print("%s %s" % (_c(color, "%-4s" % level), msg))
-
-    for p in ctx.cfg.problems:
-        res("WARN", "config: " + p)
     bwrap = host.which("bwrap")
     if not bwrap:
         res("FAIL", "bwrap (bubblewrap) is not installed")
-        return 1
+        return False
     _, ver, _ = host.run(["bwrap", "--version"], timeout=10)
     try:
         setuid = bool(os.stat(bwrap).st_mode & 0o4000)
@@ -2075,6 +2471,65 @@ def cmd_doctor(ctx):
                       "unconfined (no profile for its path)" if apparmor_label() in ("", "unconfined")
                       else "under the AppArmor profile '%s'" % apparmor_label(),
                       os.path.join(repo_dir(), "config", "apparmor", "cwrap"), os.path.realpath(__file__)))
+        return False
+    return True
+
+
+def doctor_podman(ctx, res):
+    """podman checks of `cwrap doctor` ([sandbox] runtime = podman). False: nothing else can work."""
+    host = ctx.host
+    try:
+        caps = podman_caps(ctx)
+    except CwrapError as exc:
+        res("FAIL", str(exc))
+        return False
+    res("OK", "podman %s at %s (runtime podman: the host system is the sandbox's root, no image)"
+        % (caps["version"], host.which("podman")))
+    if version_tuple(caps["version"]) < (3, 4):
+        res("WARN", "podman older than 3.4 is untested")
+    if podman_single_id(ctx):
+        res("INFO", "user namespace: single-id (no subordinate ids for %s in /etc/subuid, /etc/subgid): "
+                    "only your own uid and gid exist in the sandbox" % host.user)
+    else:
+        res("OK", "user namespace: keep-id (subordinate ids in /etc/subuid and /etc/subgid)")
+    try:
+        net = podman_network_args(ctx, caps)
+        mode = ctx.network()
+        if mode == "isolated":
+            res("OK", "isolated network through %s: the host's 127.0.0.1 and abstract sockets (X11, D-Bus) "
+                      "are not reachable; services on the host's LAN addresses are" % net[1].split(":")[0])
+        else:
+            res("INFO", "network mode %s" % mode)
+    except CwrapError as exc:
+        res("FAIL", str(exc))
+    if caps.get("cgroup_manager") != "systemd":
+        res("WARN", "podman's cgroup manager is '%s', not systemd: sessions are not placed in the "
+                    "profile's slice, so [systemd] limits do not apply to them" % caps.get("cgroup_manager"))
+    if not caps.get("init"):
+        res("WARN", "catatonit is missing (podman --init): exited processes in a sandbox are not reaped")
+    if caps.get("oci_runtime") != "crun":
+        res("INFO", "OCI runtime %s: supplementary groups are not kept (crun's keep-groups)"
+            % (caps.get("oci_runtime") or "unknown"))
+    if selinux_enabled(host):
+        res("INFO", "SELinux: sandboxes run with label=disable (the host /usr and homes cannot be relabelled)")
+    return True
+
+
+def cmd_doctor(ctx):
+    host = ctx.host
+    results = []
+
+    def res(level, msg):
+        results.append(level)
+        color = {"OK": "1;32", "WARN": "1;33", "FAIL": "1;31", "INFO": "1;36"}[level]
+        print("%s %s" % (_c(color, "%-4s" % level), msg))
+
+    for p in ctx.cfg.problems:
+        res("WARN", "config: " + p)
+    if ctx.runtime() == "podman":
+        if not doctor_podman(ctx, res):
+            return 1
+    elif not doctor_bwrap(ctx, res):
         return 1
     rc, out, err = systemctl(ctx, "is-system-running", timeout=10)
     if out.strip() in ("running", "degraded", "starting", "initializing"):
@@ -2109,46 +2564,49 @@ def cmd_doctor(ctx):
     if not os.path.exists(os.path.join(ctx.repo, "lib", "host", "dialog.py")):
         res("FAIL", "lib/host/dialog.py is missing from the install")
     # --- GUI instance: host programs, xpra, apps --------------------------------------------------
-    for prog, pkg, level in (("Xvfb", "xvfb", "FAIL"), ("dbus-daemon", "dbus", "FAIL"), ("xauth", "xauth", "FAIL"),
-                             ("gnome-keyring-daemon", "gnome-keyring", "WARN"),
-                             ("secret-tool", "libsecret-tools", "WARN")):
-        if not host.which(prog):
-            res(level, "%s is missing (package %s): %s" % (
-                prog, pkg, "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
-    try:
-        xp = find_xpra(ctx)
-        res("OK", "xpra %s (%s)" % (xp["version"], xp["kind"]))
-        env = dict(os.environ)
-        env.update(xp["host_env"])
-        probe = ("import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; "
-                 "gi.require_foreign('cairo'); import cairo, PIL; import xpra.client.gtk3")
-        try:
-            r = subprocess.run(["python3", "-c", probe], env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, timeout=60)
-            if r.returncode == 0:
-                res("OK", "xpra's Python modules load (GTK 3, cairo, PIL)")
-            else:
-                last = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
-                res("FAIL", "xpra's Python modules do not load: %s (packages python3-gi gir1.2-gtk-3.0 "
-                            "python3-gi-cairo python3-cairo python3-pil)" % last)
-        except (OSError, subprocess.SubprocessError) as exc:
-            res("FAIL", "cannot run python3 for the xpra check: %s" % exc)
-    except CwrapError as exc:
-        res("FAIL", "%s (admin: cwrap admin fetch xpra)" % exc)
-    for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
-        cur = app_current(ctx, app)
-        if found:
-            res("OK", "%s %s" % (app, cur[0]))
-        else:
-            res("WARN", "%s is not installed in %s (admin: cwrap admin fetch %s)" % (app, ctx.apps, app))
-    ff = firefox_path(ctx)
-    if ff == "/usr/bin/firefox":
-        res("OK", "browser: the host's Firefox")
-    elif ff:
-        res("OK", "browser: Firefox %s from the install" % app_current(ctx, "firefox")[0])
+    if ctx.runtime() == "podman":
+        res("INFO", "GUI apps (desktop, code, browser) are not available with runtime podman yet")
     else:
-        res("WARN", "no browser for the sandbox (the host Firefox is missing or a snap/flatpak; admin: "
-                    "cwrap admin fetch firefox): signing in to Claude needs one")
+        for prog, pkg, level in (("Xvfb", "xvfb", "FAIL"), ("dbus-daemon", "dbus", "FAIL"), ("xauth", "xauth", "FAIL"),
+                                 ("gnome-keyring-daemon", "gnome-keyring", "WARN"),
+                                 ("secret-tool", "libsecret-tools", "WARN")):
+            if not host.which(prog):
+                res(level, "%s is missing (package %s): %s" % (
+                    prog, pkg, "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
+        try:
+            xp = find_xpra(ctx)
+            res("OK", "xpra %s (%s)" % (xp["version"], xp["kind"]))
+            env = dict(os.environ)
+            env.update(xp["host_env"])
+            probe = ("import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; "
+                     "gi.require_foreign('cairo'); import cairo, PIL; import xpra.client.gtk3")
+            try:
+                r = subprocess.run(["python3", "-c", probe], env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, timeout=60)
+                if r.returncode == 0:
+                    res("OK", "xpra's Python modules load (GTK 3, cairo, PIL)")
+                else:
+                    last = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
+                    res("FAIL", "xpra's Python modules do not load: %s (packages python3-gi gir1.2-gtk-3.0 "
+                                "python3-gi-cairo python3-cairo python3-pil)" % last)
+            except (OSError, subprocess.SubprocessError) as exc:
+                res("FAIL", "cannot run python3 for the xpra check: %s" % exc)
+        except CwrapError as exc:
+            res("FAIL", "%s (admin: cwrap admin fetch xpra)" % exc)
+        for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
+            cur = app_current(ctx, app)
+            if found:
+                res("OK", "%s %s" % (app, cur[0]))
+            else:
+                res("WARN", "%s is not installed in %s (admin: cwrap admin fetch %s)" % (app, ctx.apps, app))
+        ff = firefox_path(ctx)
+        if ff == "/usr/bin/firefox":
+            res("OK", "browser: the host's Firefox")
+        elif ff:
+            res("OK", "browser: Firefox %s from the install" % app_current(ctx, "firefox")[0])
+        else:
+            res("WARN", "no browser for the sandbox (the host Firefox is missing or a snap/flatpak; admin: "
+                        "cwrap admin fetch firefox): signing in to Claude needs one")
     if (ctx.cfg.get("claude", "install", "native") or "native") != "none" and not host.which("curl"):
         res("WARN", "curl is missing: Claude Code cannot install itself into the sandbox home "
                     "(install curl, or set [claude] install = none)")
@@ -2182,7 +2640,9 @@ def cmd_doctor(ctx):
             res("WARN", "network mode 'host': sandboxed programs can reach your real X display through "
                         "its abstract socket (see docs/SECURITY.md); use --net none where that matters")
     t = host.legacy_tiocsti()
-    if t:
+    if ctx.runtime() == "podman":
+        res("OK", "interactive sessions get their own terminal (podman -t): input cannot be injected into yours")
+    elif t:
         res("WARN", "the kernel allows TIOCSTI (dev.tty.legacy_tiocsti=1): an interactive sandbox could "
                     "inject input into your terminal after it exits")
     elif t is False:
@@ -3220,6 +3680,9 @@ def write_keyring_password_file(ctx):
 
 def ensure_instance(ctx, quiet=False):
     """Start the profile's GUI instance unless it runs. Returns its instance dict."""
+    if ctx.runtime() == "podman":
+        raise CwrapError("GUI apps (desktop, code, browser, --gui) are not available with [sandbox] "
+                         "runtime = podman yet")
     if not ctx.dry_run:
         check_running(ctx)
         wait_unit_settled(ctx)
@@ -4282,7 +4745,7 @@ def common_parser():
     p.add_argument("--profile")
     p.add_argument("--gpu", dest="gpu", action="store_const", const=True, default=None)
     p.add_argument("--no-gpu", dest="gpu", action="store_const", const=False)
-    p.add_argument("--net", choices=["host", "none"])
+    p.add_argument("--net", choices=["host", "none", "isolated"])
     p.add_argument("--ro", action="append", metavar="PATH")
     p.add_argument("--rw", action="append", metavar="PATH")
     p.add_argument("-v", "--volume", action="append", metavar="SPEC")

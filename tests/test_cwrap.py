@@ -149,10 +149,15 @@ class ConfigTest(Base):
         self.assertEqual(ctx.network(), "none")
         self.assertEqual(ctx.cfg.get("env", "A"), "b")
 
-    def test_isolated_not_yet(self):
+    def test_isolated_needs_podman(self):
         ctx = self.ctx(ini="[network]\nmode = isolated\n")
         with self.assertRaises(cw.CwrapError):
             ctx.network()
+        self.assertEqual(self.ctx(ini="runtime = podman\n[network]\nmode = isolated\n").network(), "isolated")
+
+    def test_network_auto(self):
+        self.assertEqual(self.ctx().network(), "host")
+        self.assertEqual(self.ctx(ini="runtime = podman\n").network(), "isolated")
 
     def test_relative_and_tmpfs_paths(self):
         ctx = self.ctx(ini="home = h\ntmp = tmpfs\nvar = /abs/var\n")
@@ -165,6 +170,139 @@ class ConfigTest(Base):
         self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "lab", "home"))
         self.assertTrue(ctx.sbx.run.endswith("/cwrap/lab"))
         self.assertTrue(ctx.sbx.wrkbind.endswith("/cwrap/.wrk/lab"))     # not in the run dir
+
+
+class PodmanTest(Base):
+    """[sandbox] runtime = podman: the bwrap op list as a podman command line plus a skeleton root."""
+
+    CAPS = {"version": "4.9.3", "pasta": True, "slirp4netns": True, "init": True,
+            "cgroup_manager": "systemd", "oci_runtime": "crun"}
+
+    def pctx(self, ini="", caps=None, **kw):
+        ctx = self.ctx(ini="runtime = podman\n" + ini, **kw)
+        ctx._podman_caps = dict(self.CAPS, **(caps or {}))
+        ctx.sbx.ensure()                 # as prepare_session does (mount points need existing dirs)
+        return ctx
+
+    def build(self, ctx, prog=("true",)):
+        argv, info = cw.build_podman_argv(ctx, "run", list(prog), interactive=False)
+        return argv, info
+
+    def opt_values(self, argv, opt):
+        return [argv[i + 1] for i, a in enumerate(argv) if a == opt]
+
+    def test_basic_argv(self):
+        argv, info = self.build(self.pctx())
+        self.assertEqual(argv[:4], ["podman", "run", "--rm", "-i"])
+        self.assertNotIn("-t", argv)
+        self.assertIn("--rootfs", argv)
+        self.assertIn("--userns=keep-id", argv)            # FakeHost: no subuid file entry? see below
+        self.assertEqual(self.opt_values(argv, "--network"), ["pasta"])
+        self.assertEqual(self.opt_values(argv, "--cgroup-parent"), ["cwrap-default.slice"])
+        self.assertEqual(self.opt_values(argv, "--group-add"), ["keep-groups"])
+        self.assertIn("--init", argv)
+        tail = argv[argv.index("-w"):]
+        self.assertEqual(tail[2:], ["ROOTFS", "/bin/bash", cw.SANDBOX_LIB + "/entry.sh", "true"])
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        self.assertIn("source=/usr,destination=/usr,ro=true", mounts)
+        self.assertIn("destination=/etc/passwd,ro=true", mounts)
+        self.assertNotIn("destination=/sys", mounts)        # podman's own /proc, /dev, /sys, DNS
+        self.assertNotIn("resolve", mounts)
+        skel = info["skeleton"]
+        uid = os.getuid()
+        self.assertEqual(skel["dirs"]["/run"], 0o755)
+        self.assertEqual(skel["dirs"]["/run/user/%d" % uid], 0o700)
+        self.assertEqual(skel["dirs"]["/run/cwrap"], 0o700)
+        self.assertIn("/run/cwrap/lib", skel["dirs"])       # mount point inside the skeleton /run
+        tmpfs = self.opt_values(argv, "--tmpfs")
+        self.assertIn("/var:rw,exec,nosuid,nodev,mode=0755", tmpfs)
+        self.assertIn("/var/tmp:rw,exec,nosuid,nodev,mode=1777", tmpfs)
+        for name in cw.USR_LINKS:
+            if os.path.islink("/" + name):
+                self.assertEqual(skel["links"]["/" + name], os.readlink("/" + name))
+
+    def setUp(self):
+        super().setUp()
+        # FakeHost reads /etc/subuid through read_file: give alice subordinate ids by default
+        self.subids = {"/etc/subuid": "alice:100000:65536\n", "/etc/subgid": "alice:100000:65536\n"}
+
+    def ctx(self, *a, **kw):
+        kw.setdefault("files", self.subids)
+        return super().ctx(*a, **kw)
+
+    def test_single_id(self):
+        ctx = self.pctx(files={"/etc/subuid": "bob:100000:65536\n", "/etc/subgid": ""})
+        argv, _ = self.build(ctx)
+        uid, gid = os.getuid(), ctx.host.gid
+        self.assertIn("%d:0:1" % uid, self.opt_values(argv, "--uidmap"))
+        self.assertIn("net.ipv4.ping_group_range=%d %d" % (gid, gid), self.opt_values(argv, "--sysctl"))
+        self.assertNotIn("--userns=keep-id", argv)
+        forced = self.build(self.pctx(ini="[podman]\nuserns = keep-id\n", files={}))[0]
+        self.assertIn("--userns=keep-id", forced)
+
+    def test_network_modes(self):
+        self.assertEqual(self.opt_values(self.build(self.pctx(caps={"version": "3.4.4"}))[0], "--network"),
+                         ["slirp4netns:allow_host_loopback=false"])
+        self.assertEqual(self.opt_values(self.build(self.pctx(caps={"pasta": False}))[0], "--network"),
+                         ["slirp4netns:allow_host_loopback=false"])
+        self.assertEqual(self.opt_values(self.build(self.pctx("[network]\nmode = none\n"))[0], "--network"),
+                         ["none"])
+        self.assertEqual(self.opt_values(self.build(self.pctx("[network]\nmode = host\n"))[0], "--network"),
+                         ["host"])
+        with self.assertRaises(cw.CwrapError):
+            self.build(self.pctx("[podman]\nnetwork_backend = pasta\n", caps={"version": "3.4.4"}))
+        with self.assertRaises(cw.CwrapError):
+            self.build(self.pctx(caps={"pasta": False, "slirp4netns": False}))
+
+    def test_links_and_mount_points(self):
+        rota = self.mkdir("rota", "programs")
+        ctx = self.pctx("[links]\n/rota = %s\n[mounts]\n%s = ro\n" % (os.path.dirname(rota), rota))
+        argv, info = self.build(ctx)
+        skel = info["skeleton"]
+        self.assertEqual(skel["links"]["/rota"], os.path.dirname(rota))
+        # the test's paths are below /tmp, i.e. inside the sandbox's own /tmp: the mount point is made
+        # there on the host (outside any mount it would be a skeleton directory)
+        self.assertIn((ctx.sbx.tmp, rota[len("/tmp/"):], True), skel["host"])
+        self.assertIn("destination=%s,ro=true" % rota, " ".join(self.opt_values(argv, "--mount")))
+
+    def test_cwd_mount_point_in_sandbox_home(self):
+        proj = self.mkdir("realhome", "proj")
+        ctx = self.pctx(cwd=proj)
+        argv, info = self.build(ctx)
+        self.assertIn((ctx.sbx.home, "proj", True), info["skeleton"]["host"])
+        root = self.mkdir("root")
+        cw.podman_make_skeleton(ctx, info["skeleton"], root)
+        self.assertTrue(os.path.isdir(os.path.join(ctx.sbx.home, "proj")))
+        self.assertEqual(os.stat(os.path.join(root, "run/cwrap")).st_mode & 0o777, 0o700)
+        self.assertTrue(os.path.islink(os.path.join(root, "bin")) or not os.path.islink("/bin"))
+
+    def test_host_mount_point_refuses_links(self):
+        proj = self.mkdir("realhome", "a", "proj")
+        ctx = self.pctx(cwd=proj)
+        _, info = self.build(ctx)
+        os.symlink("/etc", os.path.join(ctx.sbx.home, "a"))  # planted by a sandbox program
+        with self.assertRaises(cw.CwrapError):
+            cw.podman_make_skeleton(ctx, info["skeleton"], self.mkdir("root"))
+
+    def test_csv_quoting(self):
+        self.assertEqual(cw.csv_field("source=/a,b"), '"source=/a,b"')
+        self.assertEqual(cw.csv_field('source=/a"b,'), '"source=/a""b,"')
+        self.assertEqual(cw.csv_field("source=/plain"), "source=/plain")
+
+    def test_link_inside_mount_refused(self):
+        ops = [cw.Op("bind", "/data", "/tmp"), cw.Op("symlink", "/data/x", "/y")]
+        with self.assertRaises(cw.CwrapError):
+            cw.podman_mount_plan(self.pctx(), ops, [])
+
+    def test_later_op_wins(self):
+        a, b = self.mkdir("a"), self.mkdir("b")
+        ops = [cw.Op("ro-bind", "/data", a), cw.Op("bind", "/data", b)]
+        args, _ = cw.podman_mount_plan(self.pctx(), ops, [])
+        self.assertEqual(args, ["--mount", "type=bind,source=%s,destination=/data" % b])
+
+    def test_gui_refused(self):
+        with self.assertRaises(cw.CwrapError):
+            cw.ensure_instance(self.pctx())
 
 
 class LocalBaseTest(Base):

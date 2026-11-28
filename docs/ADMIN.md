@@ -149,6 +149,27 @@ keep = 3
 The computer must run systemd with a user session (every Ubuntu desktop does): each GUI instance
 is a user service `cwrap-PROFILE.service`.
 
+### Runtime podman (experimental)
+
+`[sandbox] runtime = podman` runs sessions as rootless podman containers instead of bwrap:
+
+- **No image.** The container's root is an empty skeleton directory made for each session under
+  `$XDG_RUNTIME_DIR/cwrap/PROFILE/sessions/`. The host's `/usr` and `/etc` and the same mounts as
+  with bwrap are bound into it.
+- **Isolated network by default** (`[network] mode = auto`), through pasta (podman 4.4 or newer) or
+  slirp4netns. The host's 127.0.0.1 and its abstract sockets, including the X display, are not
+  reachable. Services on the host's LAN addresses still are.
+- **No AppArmor profile needed.** Ubuntu's own podman profiles allow its user namespaces.
+- **SELinux:** sandboxes run with `label=disable`, as toolbox does.
+- **No subordinate ids:** without `/etc/subuid` and `/etc/subgid` entries, sandboxes run in
+  single-id mode (`[podman] userns`), where only the user's own uid and gid exist.
+
+Packages: `podman`, plus `passt` (pasta) or `slirp4netns`, and `catatonit`.
+
+Checked on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9, with and without subordinate ids.
+So far it covers only `shell`, `run` and `claude`. GUI apps and live binds come later.
+`cwrap doctor` shows what the computer offers.
+
 ### Ubuntu 24.04: user namespaces
 
 Ubuntu 24.04 restricts unprivileged user namespaces with AppArmor
