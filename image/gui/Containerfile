@@ -1,8 +1,10 @@
-# cwrap GUI helper (runtime podman): Xvfb and xpra, nothing else. `cwrap admin fetch gui` builds it,
-# exports it, and unpacks it into <install>/apps/gui/VERSION. cwrap runs it from there with
-# `podman run --rootfs` on a skeleton (as for the sandboxes): no image storage is needed to use it.
+# cwrap GUI helper (runtime podman): Xvfb and xpra, nothing else. `cwrap admin fetch gui` builds it
+# (localhost/cwrap-gui:VERSION and :latest), exports it, and unpacks it into
+# <install>/apps/gui/VERSION. cwrap runs it from there with `podman run --rootfs` on a skeleton (as
+# for the sandboxes): no image storage is needed to use it.
 # Debian, so that xpra comes from xpra.org's own builds whatever distribution the host runs.
-# The build uses a fresh storage each time, so the base image is always pulled anew.
+# The image stays in the admin's podman storage (`cwrap admin fetch gui --no-build` unpacks it again);
+# a build pulls a newer base image if there is one, and upgrades its packages.
 FROM docker.io/library/debian:trixie-slim
 ARG XPRA_VERSION
 ADD https://xpra.org/xpra.asc /usr/share/keyrings/xpra.asc
@@ -13,6 +15,7 @@ RUN set -eux; \
     apt="apt-get -o APT::Sandbox::User=root -y --no-install-recommends"; \
     export DEBIAN_FRONTEND=noninteractive; \
     $apt update; \
+    $apt upgrade; \
     $apt install ca-certificates; \
     printf 'Types: deb\nURIs: https://xpra.org\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/xpra.asc\n' \
         > /etc/apt/sources.list.d/xpra.sources; \

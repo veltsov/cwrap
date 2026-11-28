@@ -3618,52 +3618,80 @@ def extract_rootfs_tar(path, dest):
             os.chmod(p, mode)
 
 
-def build_gui_tree(ctx, dest, xpra_version):
-    """Build image/gui/Containerfile with podman, in a temporary storage of its own on local disk
-    (nothing stays in the admin's podman storage), and unpack the result into dest."""
+GUI_IMAGE = "localhost/cwrap-gui"
+
+
+def local_gui_image(ctx):
+    """(tree version, xpra version) of the GUI image last built on this computer, or None."""
+    rc, out, _ = ctx.host.run(["podman", "image", "inspect", "--format",
+                               '{{index .Labels "cwrap.gui.version"}} {{index .Labels "cwrap.gui.xpra"}}',
+                               GUI_IMAGE + ":latest"], timeout=60)
+    w = out.split() if rc == 0 else []
+    return (w[0], w[1]) if len(w) == 2 else None
+
+
+def latest_gui_local(ctx):
+    """latest_gui for --no-build: the version of the local image, which is exported again."""
+    if not ctx.host.which("podman"):
+        raise CwrapError("--no-build needs podman and the GUI image built on this computer")
+    img = local_gui_image(ctx)
+    if not img:
+        raise CwrapError("no GUI image %s:latest on this computer: build it with cwrap admin fetch gui"
+                         % GUI_IMAGE)
+    return img[0], [("export of %s:%s" % (GUI_IMAGE, img[0].replace("+", "_")), None, 0, "image:" + img[1])]
+
+
+def build_gui_tree(ctx, dest, version, xpra_version, build=True):
+    """Build image/gui/Containerfile with podman as GUI_IMAGE:version (and :latest; the image stays
+    in the admin's podman storage, for `--no-build`), then unpack its files into dest."""
     host = ctx.host
     if not host.which("podman"):
         raise CwrapError("building the GUI tree needs podman")
-    os.makedirs(ctx.sbx.state, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="gui-build.", dir=ctx.sbx.state)
-    # podman refuses a run root longer than 50 characters
-    runroot = tempfile.mkdtemp(prefix="cwgb", dir=host.runtime_dir())
-    pm = ["podman", "--root", os.path.join(work, "storage"), "--runroot", runroot, "--storage-driver", "vfs"]
+    ref = "%s:%s" % (GUI_IMAGE, version.replace("+", "_"))      # "+" is not allowed in tags
     log = os.path.join(os.path.dirname(dest), "build.log")
     cf = gui_containerfile()
-    try:
-        info("building the GUI tree (Debian %s with xpra %s); log: %s" % (GUI_CODENAME, xpra_version, log))
+    if build:
+        info("building the GUI image %s (Debian %s with xpra %s); log: %s"
+             % (ref, GUI_CODENAME, xpra_version, log))
         with open(log, "w") as fh:
-            argv = pm + ["build", "--build-arg", "XPRA_VERSION=" + xpra_version,
-                         "-t", "localhost/cwrap-gui:build", "-f", cf, os.path.dirname(cf)]
+            argv = ["podman", "build", "--pull=newer" if version_tuple(podman_caps(ctx)["version"]) >= (4,) else "--pull",
+                    "--build-arg", "XPRA_VERSION=" + xpra_version,
+                    "--label", "cwrap.gui.version=" + version, "--label", "cwrap.gui.xpra=" + xpra_version,
+                    "-t", ref, "-t", GUI_IMAGE + ":latest", "-f", cf, os.path.dirname(cf)]
             fh.write("$ %s\n" % shjoin(argv))
             fh.flush()
             rc = subprocess.call(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=fh)
         if rc != 0:
             tail = "".join((host.read_file(log) or "").splitlines(True)[-12:])
             raise CwrapError("podman build failed (exit %d; log %s):\n%s" % (rc, log, tail))
-        rc, cid, err = host.run(pm + ["create", "localhost/cwrap-gui:build", "/bin/true"], timeout=300)
-        if rc != 0:
-            raise CwrapError("podman create failed: %s" % err.strip())
+    os.makedirs(ctx.sbx.state, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="gui-export.", dir=ctx.sbx.state)      # local disk
+    cid = ""
+    try:
+        rc, cid, err = host.run(["podman", "create", ref, "/bin/true"], timeout=300)
+        cid = cid.strip() if rc == 0 else ""
+        if not cid:
+            raise CwrapError("podman create %s failed: %s" % (ref, err.strip()))
         tar = os.path.join(work, "rootfs.tar")
-        rc, _, err = host.run(pm + ["export", "-o", tar, cid.strip()], timeout=1800)
+        rc, _, err = host.run(["podman", "export", "-o", tar, cid], timeout=1800)
         if rc != 0:
             raise CwrapError("podman export failed: %s" % err.strip())
         info("unpacking the GUI tree")
         extract_rootfs_tar(tar, dest)
         for need in ("usr/bin/xpra", "usr/bin/Xvfb", "usr/bin/xauth", "bin/bash"):
             if not os.path.lexists(os.path.join(dest, need)):
-                raise CwrapError("the built GUI tree has no %s" % need)
+                raise CwrapError("the GUI tree from %s has no %s" % (ref, need))
     finally:
-        host.run(pm + ["rm", "-a", "-f"], timeout=120)
-        remove_tree(ctx, work)
-        remove_tree(ctx, runroot)
+        if cid:
+            host.run(["podman", "rm", "-f", cid], timeout=120)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def fetch_app(ctx, app, codename=None, check=False):
     """Make the latest version of app current. True if something changed (or would, with check)."""
     label = app + (" (%s)" % codename if codename else "")
-    ver, files = latest_app(app, codename)
+    no_build = app == "gui" and getattr(ctx.args, "no_build", False)
+    ver, files = latest_gui_local(ctx) if no_build else latest_app(app, codename)
     if not SAFE_VERSION.match(ver):
         raise CwrapError("refusing the odd version name %r of %s" % (ver, label))
     base = app_base(ctx, app, codename)
@@ -3682,7 +3710,7 @@ def fetch_app(ctx, app, codename=None, check=False):
         part = dest + ".partial"
         if os.path.lexists(part):
             remove_tree(ctx, part)
-        build_gui_tree(ctx, part, files[0][3].split(":", 1)[1])
+        build_gui_tree(ctx, part, ver, files[0][3].split(":", 1)[1], build=not no_build)
         os.rename(part, dest)
     if not os.path.isdir(dest):
         part = dest + ".partial"
@@ -3799,7 +3827,8 @@ def cmd_admin(ctx):
         print(xpra_codenames_note(ctx))
         return 0
     if action not in ("fetch", "prune"):
-        raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] | prune [--keep N]]")
+        raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] [--no-build] | "
+                         "prune [--keep N]]")
     lock = None if (ctx.dry_run or a.check) else fetch_lock(ctx)
     old_umask = os.umask(0o022)               # the share: everyone reads what the admin fetched
     try:
@@ -5631,6 +5660,8 @@ def parse_args(argv):
         p.add_argument("names", nargs="*")
         p.add_argument("--check", action="store_true")
         p.add_argument("--keep", type=int)
+        p.add_argument("--no-build", action="store_true",
+                       help="gui: unpack the GUI image built earlier on this computer instead of building")
     if cmd == "browser":
         p.add_argument("url", nargs="?")
         p.add_argument("--from-clipboard", action="store_true")

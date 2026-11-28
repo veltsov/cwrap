@@ -494,6 +494,25 @@ class PodmanGuiTest(PodmanTest):
             cw.extract_rootfs_tar(src, os.path.join(self.tmp, "tree2"))
         self.assertEqual(os.listdir(outside), [])
 
+    def test_no_build_uses_local_image(self):
+        ctx = self.pctx(argv=("admin", "fetch", "gui", "--no-build"))
+        self.assertTrue(ctx.args.no_build)
+        answers = {"inspect": (0, "7.0-r0-1+abcd1234 7.0-r0-1\n", "")}
+        calls = []
+
+        def run(argv, timeout=60, input_text=None):
+            calls.append(argv)
+            return answers.get(argv[2] if len(argv) > 2 else "", (1, "", "no such image"))
+        ctx.host.run = run
+        with unittest.mock.patch.object(ctx.host, "which", lambda n: "/usr/bin/" + n):
+            ver, files = cw.latest_gui_local(ctx)
+            self.assertEqual(ver, "7.0-r0-1+abcd1234")
+            self.assertEqual(files[0][3], "image:7.0-r0-1")
+            self.assertIn("localhost/cwrap-gui:latest", calls[0])
+            answers.clear()
+            with self.assertRaisesRegex(cw.CwrapError, "admin fetch gui"):
+                cw.latest_gui_local(ctx)
+
     def test_latest_gui_version(self):
         with unittest.mock.patch.object(cw, "latest_xpra", lambda code: ("7.0-r0-1", [])):
             ver, files = cw.latest_gui()

@@ -185,16 +185,24 @@ Packages: `podman`, plus `passt` (pasta) or `slirp4netns`, and `catatonit`.
     are started in it with `podman exec`. It gets the helper's X socket and cookie read-only, shares
     its IPC namespace for MIT-SHM, and has the isolated network. The host display is not reachable
     from it.
-- **Build the GUI tree:** `cwrap admin fetch gui` builds it once per install from
-  `image/gui/Containerfile`. The build runs with podman in a temporary storage of its own on
-  local disk, and takes about 2 minutes. The result, about 480 MB, is unpacked into `apps/gui` as
-  plain files. Using it needs no podman image storage, so NFS homes are fine. Building needs podman
-  and subordinate ids on the admin's computer. `cwrap admin fetch all` skips the GUI tree where
-  podman is missing.
+- **Build the GUI tree:** `cwrap admin fetch gui` builds the image `localhost/cwrap-gui` from
+  `image/gui/Containerfile` in the admin's podman storage, which takes about 2 minutes. It is tagged
+  with its version and `latest`, and kept there. Its files, about 480 MB, are unpacked into
+  `apps/gui/VERSION`. Using the tree needs no podman image storage, so users' NFS homes are fine.
+  - `cwrap admin fetch gui --no-build` unpacks the image already built on this computer, for
+    example into another install.
+  - Building needs podman, subordinate ids and a podman storage on local disk on the admin's
+    computer.
+  - `cwrap admin fetch all` skips the GUI tree where podman is missing.
+  - Old images stay until removed with `podman rmi localhost/cwrap-gui:TAG`.
 - **Capabilities:** sandboxes get `CAP_SYS_CHROOT`. Podman's seccomp filter allows `chroot` only
   with it, and the browsers' own sandboxes (Chromium/Electron, Firefox) need `chroot` in a user
   namespace of their own. Inside the container it gives nothing more: the container's root stays
   the root, and `no-new-privileges` blocks set-id programs.
+
+- **`--gpu`** gives the sandboxes the NVIDIA devices and `/dev/dri` (`--device`), with the
+  driver libraries from the host's `/usr`, as with bwrap. CUDA works with and without
+  subordinate ids. GUI apps still draw in software on the virtual display.
 
 Checked on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9, with and without subordinate ids.
 `cwrap doctor` shows what the computer offers.
