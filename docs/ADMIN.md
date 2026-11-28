@@ -166,9 +166,16 @@ is a user service `cwrap-PROFILE.service`.
 
 Packages: `podman`, plus `passt` (pasta) or `slirp4netns`, and `catatonit`.
 
+- **Live binds without bindfs.** `cwrap wrkbind` uses `lib/host/nsmount.py`, run through
+  `podman unshare`. It copies the host directory with `open_tree`, enters each running container's
+  mount namespace, and attaches the copy with `move_mount`. Read-only binds use `mount_setattr`.
+  Nothing is mounted on the host, so there is no FUSE mount to get stuck on NFS. Unbinding is a lazy
+  detach inside the containers. The binds are listed in `$XDG_RUNTIME_DIR/cwrap/PROFILE/binds.json`.
+  Needs kernel 5.2 or newer, and 5.12 or newer for read-only binds.
+
 Checked on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9, with and without subordinate ids.
-So far it covers only `shell`, `run` and `claude`. GUI apps and live binds come later.
-`cwrap doctor` shows what the computer offers.
+So far it covers `shell`, `run`, `claude` and live binds. GUI apps come later. `cwrap doctor` shows
+what the computer offers.
 
 ### Ubuntu 24.04: user namespaces
 

@@ -180,6 +180,12 @@ read-only.
 Live binds are removed when the GUI instance stops. Binds made while no GUI instance runs stay
 until `cwrap wrkunbind`, the end of the next GUI instance, or logout.
 
+With `[sandbox] runtime = podman` (experimental), live binds work without bindfs, and nothing is
+mounted on your computer. `cwrap wrkbind` mounts the directory directly inside each running sandbox
+of the profile, at its own path (`[own+wrk]`) and under `/wrk`. Sandboxes started later get it from
+the start. A sandbox that runs in the directory itself keeps its own mount, even after
+`cwrap wrkunbind`. These binds stay until `cwrap wrkunbind` or logout.
+
 ### The GUI instance
 
 Claude Desktop, VS Code and the browser of one profile run together in its *GUI instance*. It

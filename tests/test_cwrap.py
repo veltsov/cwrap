@@ -305,6 +305,109 @@ class PodmanTest(Base):
             cw.ensure_instance(self.pctx())
 
 
+class PodmanLiveBindTest(PodmanTest):
+    """Live binds with runtime podman: a list in the run dir, mounts at session start, injection."""
+
+    def setUp(self):
+        super().setUp()
+        # the test directories are below /tmp, a system directory, where binds at the own path are
+        # refused; here it stands for an ordinary place
+        orig = cw.SYSTEM_DIRS
+        cw.SYSTEM_DIRS = tuple(d for d in orig if d != "/tmp")
+        self.addCleanup(setattr, cw, "SYSTEM_DIRS", orig)
+
+    def pctx(self, *a, **kw):
+        kw.setdefault("argv", ("shell",))     # not --dry-run: the bind list is really written
+        ctx = super().pctx(*a, **kw)
+        calls = ctx.host.__dict__.setdefault("podman_calls", [])
+        real_run = ctx.host.run
+
+        def run(argv, timeout=60, input_text=None):
+            if argv and argv[0] == "podman":
+                calls.append((list(argv), input_text))
+                return 0, "", ""                # no running containers
+            return real_run(argv, timeout, input_text)
+        ctx.host.run = run
+        return ctx
+
+    def test_bind_list_and_session_mounts(self):
+        proj = self.mkdir("realhome", "proj")
+        data = self.mkdir("data")
+        ctx = self.pctx()
+        rel, problems, n = cw.podman_wrkbind(ctx, proj, None, False)
+        self.assertEqual((rel, problems, n), (proj.lstrip("/"), [], 0))
+        cw.podman_wrkbind(ctx, data, "d", True)
+        self.assertEqual([b["rel"] for b in cw.read_live_binds(ctx)], [proj.lstrip("/"), "d"])
+        argv, info = self.build(ctx)
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        self.assertIn("source=%s,destination=/wrk%s" % (proj, proj), mounts)
+        self.assertIn("source=%s,destination=%s" % (proj, proj), mounts)       # at its own path
+        self.assertIn("source=%s,destination=/wrk/d,ro=true" % data, mounts)
+        self.assertNotIn("destination=/wrk,", mounts)                          # no bindfs directory
+        self.assertIn("/wrk", info["skeleton"]["dirs"])
+        self.assertNotIn(proj, [m.dst for m in info["own_mounts"]])
+
+    def test_session_cwd_wins_over_live_bind(self):
+        proj = self.mkdir("realhome", "proj")
+        ctx = self.pctx(cwd=proj)
+        cw.podman_wrkbind(ctx, proj, None, True)
+        argv, info = self.build(ctx)
+        mine = [a for a in self.opt_values(argv, "--mount") if a.endswith("destination=%s" % proj)
+                or a.endswith("destination=%s,ro=true" % proj)]
+        self.assertEqual(mine, ["type=bind,source=%s,destination=%s" % (proj, proj)])    # rw: the cwd
+        self.assertIn(proj, [m.dst for m in info["own_mounts"]])
+
+    def test_conflicts(self):
+        a, b = self.mkdir("realhome", "a"), self.mkdir("realhome", "a", "b")
+        ctx = self.pctx()
+        cw.podman_wrkbind(ctx, a, None, False)
+        self.assertEqual(cw.podman_wrkbind(ctx, a, None, False)[0], a.lstrip("/"))    # again: no-op
+        with self.assertRaises(cw.CwrapError):
+            cw.podman_wrkbind(ctx, b, None, False)               # nests with the first
+        with self.assertRaises(cw.CwrapError):
+            cw.podman_wrkbind(ctx, a, None, True)                # same place, other mode
+        with self.assertRaises(cw.CwrapError):
+            cw.podman_wrkbind(ctx, os.path.join(ctx.host.home, ".ssh"), None, False)
+
+    def test_unbind_and_find(self):
+        proj = self.mkdir("realhome", "proj")
+        ctx = self.pctx()
+        cw.podman_wrkbind(ctx, proj, "byname", False)
+        cw.podman_wrkbind(ctx, proj, None, False)
+        active = {b["rel"]: b["source"] for b in cw.read_live_binds(ctx)}
+        self.assertEqual(cw.find_bind(ctx, proj, active), proj.lstrip("/"))   # full path preferred
+        self.assertEqual(cw.find_bind(ctx, "byname", active), "byname")
+        self.assertTrue(cw.podman_wrkunbind(ctx, proj.lstrip("/")))
+        self.assertEqual([b["rel"] for b in cw.read_live_binds(ctx)], ["byname"])
+        with self.assertRaises(cw.CwrapError):
+            cw.podman_wrkunbind(ctx, proj.lstrip("/"))
+
+    def test_injection_jobs(self):
+        proj = self.mkdir("realhome", "proj")
+        ctx = self.pctx()
+        sent = []
+        ctx.host.read_file = lambda path, _r=ctx.host.read_file: (
+            "1 0 0:1 / %s rw - ext4 /dev/x rw\n" % proj if path == "/proc/4242/mountinfo" else _r(path))
+
+        def run(argv, timeout=60, input_text=None):
+            if argv[:2] == ["podman", "ps"]:
+                return 0, "c1 c2\n", ""
+            if argv[:2] == ["podman", "inspect"]:
+                return 0, "c1 4242\nc2 4343\n", ""
+            if argv[:2] == ["podman", "unshare"]:
+                jobs = json.loads(input_text)["jobs"]
+                sent.extend(jobs)
+                return 0, json.dumps([{"ok": True}] * len(jobs)), ""
+            return 0, "", ""
+        ctx.host.run = run
+        _, problems, n = cw.podman_wrkbind(ctx, proj, None, False)
+        self.assertEqual((problems, n), ([], 2))
+        targets = sorted((j["pid"], j["dst"]) for j in sent)
+        # c1 already has a mount at the own path (its current directory): only /wrk there
+        self.assertEqual(targets, [(4242, "/wrk" + proj), (4343, proj), (4343, "/wrk" + proj)])
+        self.assertTrue(all(j["op"] == "bind" and j["src"] == proj for j in sent))
+
+
 class LocalBaseTest(Base):
     """[general] local_candidates: the whole sandbox base leaves an NFS home (as in csbx)."""
 
