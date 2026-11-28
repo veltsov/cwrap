@@ -1973,10 +1973,15 @@ def cmd_wrkunbind_podman(ctx):
 #    sees the X socket and cookie read-only.
 # ---------------------------------------------------------------------------------------------------
 
-GUI_PRIV = "/run/cwrap-xpra"          # helper only: xpra socket, host display cookie, ready flag
 GUI_X11AUTH = "/run/cwrap-x11"        # cookie of the sandbox display (read-only in sandboxes)
 X11_DIR = "/tmp/.X11-unix"
 XAUTH_WILD, XAUTH_LOCAL = 0xffff, 256
+
+
+def gui_priv(ctx):
+    """The helper's own dir inside it (xpra socket, host display cookie, ready flag). Named after the
+    profile: the xpra tray menu shows the socket's path, and so which sandbox the windows belong to."""
+    return "/run/cwrap-" + ctx.profile
 
 
 def gui_tree(ctx):
@@ -2076,7 +2081,7 @@ def build_helper_argv(ctx, tree, name, root, disp, hx):
            Op("ro-bind", "/etc/passwd", os.path.join(etc_dir, "passwd")),
            Op("ro-bind", "/etc/group", os.path.join(etc_dir, "group")),
            Op("tmpfs", "/run", perms=0o755), Op("tmpfs", "/tmp", perms=0o1777),
-           Op("bind", X11_DIR, dirs["x11"]), Op("bind", GUI_PRIV, dirs["priv"]),
+           Op("bind", X11_DIR, dirs["x11"]), Op("bind", gui_priv(ctx), dirs["priv"]),
            Op("bind", GUI_X11AUTH, dirs["auth"]),
            Op("ro-bind", SANDBOX_LIB, os.path.join(ctx.repo, "lib", "sandbox"))]
     ops += [Op("symlink", dst, target) for dst, target in tree_links(tree).items()]
@@ -2094,7 +2099,7 @@ def build_helper_argv(ctx, tree, name, root, disp, hx):
     if version_tuple(caps.get("version")) >= (4,):
         argv += ["--ipc", "shareable"]
     argv += ["--shm-size", ctx.cfg.get("podman", "shm_size", "2g") or "2g"] + margs
-    env = {"CWRAP_XPRA_DISPLAY": str(disp), "CWRAP_CLIPBOARD": ctx.cfg.get("gui", "clipboard", "both") or "both",
+    env = {"CWRAP_XPRA_DISPLAY": str(disp), "CWRAP_XPRA_PRIV": gui_priv(ctx), "CWRAP_CLIPBOARD": ctx.cfg.get("gui", "clipboard", "both") or "both",
            "CWRAP_XPRA_SERVER_ARGS": ctx.cfg.get("gui", "server_args", ""), "LANG": "C.UTF-8",
            "PATH": "/usr/local/bin:/usr/bin:/bin"}
     for k in sorted(env):
@@ -2222,10 +2227,10 @@ class PodmanInstance:
         return proc, info
 
     def client_argv(self):
-        hx = self.host_display
-        return ["podman", "exec", "-e", "DISPLAY=" + hx["display"], "-e", "XAUTHORITY=%s/host.xauth" % GUI_PRIV,
+        hx, priv = self.host_display, gui_priv(self.ctx)
+        return ["podman", "exec", "-e", "DISPLAY=" + hx["display"], "-e", "XAUTHORITY=%s/host.xauth" % priv,
                 "-e", "HOME=/tmp/xpra-home", "-e", "XDG_RUNTIME_DIR=/tmp/xpra-run", self.helper,
-                "xpra", "attach", "socket://%s/xpra.sock" % GUI_PRIV]
+                "xpra", "attach", "socket://%s/xpra.sock" % priv]
 
     def helper_alive(self):
         return os.path.exists(os.path.join(gui_host_dirs(self.ctx)["priv"], "ready"))

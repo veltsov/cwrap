@@ -13,16 +13,18 @@
 #                    socket is bound at /tmp/.X11-unix/X<host display> here only (it shows as an
 #                    empty file in the sandboxes)
 #   /run/cwrap-x11   Xauthority: the cookie of the sandbox display (read-only in the sandboxes)
-#   /run/cwrap-xpra  helper only: xpra.sock, host.xauth (cookie for the host display), ready
+#   /run/cwrap-PROFILE  helper only: xpra.sock, host.xauth (cookie for the host display), ready
+#                    (named after the profile: the xpra tray menu shows the socket path)
 # Environment:
 #   CWRAP_XPRA_DISPLAY       display number of the sandbox display
+#   CWRAP_XPRA_PRIV          the helper's own dir (above)
 #   CWRAP_CLIPBOARD          off | both | to-sandbox | from-sandbox
 #   CWRAP_XPRA_SERVER_ARGS   extra server options (whitespace separated)
 
 set -u
 
 N="${CWRAP_XPRA_DISPLAY:-100}"
-PRIV=/run/cwrap-xpra
+PRIV="${CWRAP_XPRA_PRIV:-/run/cwrap-xpra}"
 AUTH=/run/cwrap-x11/Xauthority
 LIB=/run/cwrap/lib
 log() { printf 'cwrap-xpra: %s\n' "$*" >&2; }

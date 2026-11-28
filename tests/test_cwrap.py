@@ -361,11 +361,12 @@ class PodmanGuiTest(PodmanTest):
         self.assertIn("source=%s/usr,destination=/usr,ro=true" % tree, mounts)
         self.assertIn("source=/tmp/.X11-unix/X0,destination=/tmp/.X11-unix/X0", mounts)
         dirs = cw.gui_host_dirs(ctx)
-        self.assertIn("source=%s,destination=/run/cwrap-xpra" % dirs["priv"], mounts)
+        self.assertIn("source=%s,destination=/run/cwrap-default" % dirs["priv"], mounts)
         self.assertIn("source=%s,destination=/tmp/.X11-unix" % dirs["x11"], mounts)
         self.assertEqual(skel["links"], {"/bin": "usr/bin", "/lib": "usr/lib"})
         self.assertIn((dirs["x11"], "X0", False), skel["host"])     # the host socket's mount point
         self.assertIn("CWRAP_CLIPBOARD=to-sandbox", self.opt_values(argv, "-e"))
+        self.assertIn("CWRAP_XPRA_PRIV=/run/cwrap-default", self.opt_values(argv, "-e"))
         self.assertEqual(argv[-3:], ["ROOT", "/bin/bash", cw.SANDBOX_LIB + "/xpra-helper.sh"])
         # podman 3.4: no "shareable" (its default IPC namespace can be joined); TCP display: host network
         ctx = self.pctx(caps={"version": "3.4.4"})
