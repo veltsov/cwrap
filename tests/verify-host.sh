@@ -3,6 +3,7 @@
 # pieces work together? Run it after installing cwrap on a new machine or OS release.
 #
 #   tests/verify-host.sh [--gui] [--keep] [--runtime podman|bwrap] [--scratch DIR] [--allow-nfs]
+#                         [--storage-tmpfs] [--set SECTION.KEY=VALUE]...
 #
 #   --gui        also start a GUI instance (needs a graphical session: an xpra tray icon appears
 #                for a few seconds; no app windows open)
@@ -11,6 +12,9 @@
 #   --scratch DIR  make the scratch directory in DIR (default: ~/.cache, or with ~/.cache on a
 #                network filesystem the first usable [sandbox] local_candidates disk)
 #   --allow-nfs  run on a network filesystem when no local disk is found (slow; podman may time out)
+#   --storage-tmpfs  podman's storage on the runtime tmpfs ($XDG_RUNTIME_DIR), not in the scratch
+#                directory (as on a diskless computer: e.g. --scratch /nfs/dir --allow-nfs --storage-tmpfs)
+#   --set SECTION.KEY=VALUE  a setting of the throwaway profile, e.g. --set podman.userns=single
 #
 # Nothing of yours is used or changed: the checks run in a throwaway profile "verify" with its own
 # config dir, a fake home, its own sandbox base and podman's own storage (not yours: its own
@@ -28,6 +32,8 @@ keep=no
 runtime=""
 scratch=""
 allow_nfs=no
+storage_tmpfs=no
+sets=()
 orig_args=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,7 +43,9 @@ while [ $# -gt 0 ]; do
                    case "${runtime}" in podman|bwrap) ;; *) echo "--runtime: podman or bwrap" >&2; exit 2 ;; esac ;;
         --scratch) scratch="${2:-}"; shift; [ -n "${scratch}" ] || { echo "--scratch DIR" >&2; exit 2; } ;;
         --allow-nfs) allow_nfs=yes ;;
-        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --storage-tmpfs) storage_tmpfs=yes ;;
+        --set) case "${2:-}" in *.*=*) sets+=("$2") ;; *) echo "--set SECTION.KEY=VALUE" >&2; exit 2 ;; esac; shift ;;
+        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -116,9 +124,11 @@ if command -v podman >/dev/null; then
         */cwrap-verify.??????) ;;
         *) echo "unexpected scratch directory ${P_made}" >&2; exit 2 ;;
     esac
-    mkdir -p "${T}/config/containers" "${T}/storage"
+    S="${T}/storage"
+    [ "${storage_tmpfs}" = yes ] && S="${P_made}/storage"
+    mkdir -p "${T}/config/containers" "${S}"
     # vfs: works everywhere, and cwrap's containers have no image layers to copy (--rootfs)
-    printf '[storage]\ndriver = "vfs"\ngraphroot = "%s"\nrunroot = "%s"\n' "${T}/storage" "${P_made}/run" \
+    printf '[storage]\ndriver = "vfs"\ngraphroot = "%s"\nrunroot = "%s"\n' "${S}" "${P_made}/run" \
         > "${T}/config/containers/storage.conf"
     printf '[engine]\ntmp_dir = "%s"\n' "${P_made}/tmp" > "${T}/config/containers/containers.conf"
 fi
@@ -148,6 +158,9 @@ EOF
 if [ -n "${runtime}" ]; then
     sed -i "s|^\[sandbox\]\$|[sandbox]\nruntime = ${runtime}|" "${XDG_CONFIG_HOME}/cwrap/profiles/verify.ini"
 fi
+for kv in ${sets[@]+"${sets[@]}"}; do
+    "${cwrap}" --profile verify config set "${kv%%=*}" "${kv#*=}" >/dev/null || { echo "--set ${kv}: refused" >&2; exit 2; }
+done
 
 cw() { "${cwrap}" --profile verify "$@"; }
 inside() { (cd "${HOME}/proj" && cw run "$@" 2>/dev/null); }
@@ -230,7 +243,7 @@ if [ "${rt}" = podman ]; then
         g="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
         r="$(podman info --format '{{.Store.RunRoot}}' 2>/dev/null)"
         case "${g}|${r}" in
-            "${T}/storage|${P_made}/run") ok "podman's scratch storage set up ($(( $(date +%s) - t0 ))s; $(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null))" ;;
+            "${S}|${P_made}/run") ok "podman's scratch storage set up ($(( $(date +%s) - t0 ))s; $(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null))" ;;
             *) bad "podman would use other storage (${g}, ${r}), not the scratch one: stopping"; exit 1 ;;
         esac
     else
