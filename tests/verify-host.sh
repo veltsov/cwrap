@@ -117,7 +117,8 @@ if command -v podman >/dev/null; then
         *) echo "unexpected scratch directory ${P_made}" >&2; exit 2 ;;
     esac
     mkdir -p "${T}/config/containers" "${T}/storage"
-    printf '[storage]\ngraphroot = "%s"\nrunroot = "%s"\n' "${T}/storage" "${P_made}/run" \
+    # vfs: works everywhere, and cwrap's containers have no image layers to copy (--rootfs)
+    printf '[storage]\ndriver = "vfs"\ngraphroot = "%s"\nrunroot = "%s"\n' "${T}/storage" "${P_made}/run" \
         > "${T}/config/containers/storage.conf"
     printf '[engine]\ntmp_dir = "%s"\n' "${P_made}/tmp" > "${T}/config/containers/containers.conf"
 fi
