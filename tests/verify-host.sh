@@ -75,17 +75,15 @@ case "${T}" in
 esac
 T_made="${T}"
 T="$(readlink -f "${T}")"          # cwrap works with real paths (~/.cache may be a symlink)
-# podman keeps its storage in your data directory and reads ~/.config/containers: the fake home and
-# config directory must not change that (a new, empty storage, on NFS with an NFS home, makes the
-# first container starts slow enough for doctor's checks to time out)
+# podman keeps its storage in your data directory and reads its settings from ~/.config/containers:
+# the fake home and config directory must not change that (a new, empty storage, on NFS with an NFS
+# home, makes the first container starts slow enough for doctor's checks to time out). Podman must
+# find its settings in their usual place: a storage.conf given in CONTAINERS_STORAGE_CONF counts as
+# the system's, whose storage path rootless podman ignores.
 real_config="${XDG_CONFIG_HOME:-${real_home}/.config}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-${real_home}/.local/share}"
-[ -z "${CONTAINERS_STORAGE_CONF:-}" ] && [ -f "${real_config}/containers/storage.conf" ] &&
-    export CONTAINERS_STORAGE_CONF="${real_config}/containers/storage.conf"
-[ -z "${CONTAINERS_CONF:-}" ] && [ -f "${real_config}/containers/containers.conf" ] &&
-    export CONTAINERS_CONF="${real_config}/containers/containers.conf"
-[ -z "${CONTAINERS_REGISTRIES_CONF:-}" ] && [ -f "${real_config}/containers/registries.conf" ] &&
-    export CONTAINERS_REGISTRIES_CONF="${real_config}/containers/registries.conf"
+mkdir -p "${T}/config"
+[ -d "${real_config}/containers" ] && ln -s "${real_config}/containers" "${T}/config/containers"
 export XDG_CONFIG_HOME="${T}/config"
 export HOME="${T}/home"
 export SSH_AUTH_SOCK="/cwrap-verify-leak"           # must not reach the sandbox
@@ -128,7 +126,8 @@ diagnostics() {   # appended to the log (not shown)
     done
     sec "podman"
     podman version 2>&1 | head -12
-    echo "CONTAINERS_STORAGE_CONF=${CONTAINERS_STORAGE_CONF:-} CONTAINERS_CONF=${CONTAINERS_CONF:-} XDG_DATA_HOME=${XDG_DATA_HOME}"
+    echo "XDG_DATA_HOME=${XDG_DATA_HOME}, settings: $(ls -d "${real_config}"/containers/*.conf 2>/dev/null | tr '\n' ' ')"
+    [ -f "${real_config}/containers/storage.conf" ] && grep -v '^\s*#' "${real_config}/containers/storage.conf" | grep .
     timeout 60 podman info --format 'graphroot {{.Store.GraphRoot}} ({{.Store.GraphDriverName}})
 runroot {{.Store.RunRoot}}
 oci runtime {{.Host.OCIRuntime.Name}} {{.Host.OCIRuntime.Version}}
