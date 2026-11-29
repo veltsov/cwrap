@@ -1,20 +1,20 @@
 #!/bin/bash
 # cwrap (runtime podman): main program of a profile's GUI helper container. The helper runs from
-# cwrap's GUI tree (apps/gui: Debian with xpra and Xvfb), has no network (or the host's, for a TCP
-# DISPLAY) and no sandbox home, and is the only part that can reach the host's X display:
+# cwrap's GUI tree (apps/gui: Debian with xpra and Xvfb), has no network, no sandbox home and no
+# access to the host's display:
 #
 #   apps (sandbox containers) --X11 socket--> Xvfb + xpra server --xpra socket--> xpra client --> host display
 #
-# The xpra client is not started here: cwrap's supervisor runs it with `podman exec` (it restarts
-# it, and asks whether to quit when the user disconnects).
+# The xpra client is not started here: cwrap's supervisor runs it in a container of its own, from
+# the same tree, in the host's IPC namespace (MIT-SHM with the host X server); it restarts it, and
+# asks whether to quit when the user disconnects.
 #
 # Directories (from the launcher):
-#   /tmp/.X11-unix   the sandbox display's socket X$N; read-only in the sandboxes. The host's own X
-#                    socket is bound at /tmp/.X11-unix/X<host display> here only (it shows as an
-#                    empty file in the sandboxes)
+#   /tmp/.X11-unix   the sandbox display's socket X$N; read-only in the sandboxes
 #   /run/cwrap-x11   Xauthority: the cookie of the sandbox display (read-only in the sandboxes)
-#   /run/cwrap-PROFILE  helper only: xpra.sock, host.xauth (cookie for the host display), ready
-#                    (named after the profile: the xpra tray menu shows the socket path)
+#   /run/cwrap-PROFILE  helper and client only: xpra.sock, host.xauth (cookie for the host display,
+#                    used by the client), the client's mmap file, ready (named after the profile:
+#                    the xpra tray menu shows the socket path)
 # Environment:
 #   CWRAP_XPRA_DISPLAY       display number of the sandbox display
 #   CWRAP_XPRA_PRIV          the helper's own dir (above)
@@ -53,10 +53,10 @@ esac
 xvfb="Xvfb -screen 0 8192x4096x24 -dpi 96 +extension GLX +extension RANDR +extension RENDER +extension Composite -extension DOUBLE-BUFFER -nolisten tcp -nolisten local -noreset -auth ${AUTH}"
 # XPRA_CLIENT_CAN_SHUTDOWN=0: the tray's "Shutdown Session" is greyed out (it would kill the apps
 # without letting them save); --start-new-commands=no: no "Run Command" menu (it would run programs
-# here, next to the host display)
+# here, next to the sandboxes' display)
 # shellcheck disable=SC2086
 XPRA_CLIENT_CAN_SHUTDOWN=0 python3 "${LIB}/xpra-server.py" /usr/bin/xpra start ":${N}" --daemon=no \
-    --bind="${PRIV}/xpra.sock" --xvfb="${xvfb}" \
+    --bind="${PRIV}/xpra.sock" --mmap="${PRIV}" --xvfb="${xvfb}" \
     --mdns=no --pulseaudio=no --speaker=off --microphone=off --webcam=no --printing=no \
     --file-transfer=no --open-files=no --open-url=no --html=off --systemd-run=no \
     --start-via-proxy=no --dbus-launch= --notifications=yes --exit-with-children=no --start-new-commands=no \

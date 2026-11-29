@@ -1954,10 +1954,11 @@ def cmd_wrkunbind_podman(ctx):
 
 
 # ---------------------------------------------------------------------------------------------------
-# GUI with runtime podman. Two containers per profile, started by the instance supervisor:
-#  - the GUI helper: Xvfb and the xpra server (and, through `podman exec`, the xpra client) from the
-#    GUI tree <install>/apps/gui (Debian + xpra, built by `cwrap admin fetch gui`), no network and no
-#    sandbox home; the only part that can reach the host's display
+# GUI with runtime podman. Three containers per profile, started by the instance supervisor:
+#  - the GUI helper: Xvfb and the xpra server from the GUI tree <install>/apps/gui (Debian + xpra,
+#    built by `cwrap admin fetch gui`); no network, no sandbox home, no host display
+#  - the xpra client, from the same tree, in the host's IPC namespace (MIT-SHM with the host X
+#    server); the only part that can reach the host's display. Restarted after a disconnect.
 #  - the desktop sandbox: a normal sandbox (host /usr) running instance-init.sh (session bus, keyring);
 #    apps are started in it with `podman exec`. It shares the helper's IPC namespace (MIT-SHM) and
 #    sees the X socket and cookie read-only.
@@ -1969,7 +1970,8 @@ XAUTH_WILD, XAUTH_LOCAL = 0xffff, 256
 
 
 def gui_priv(ctx):
-    """The helper's own dir inside it (xpra socket, host display cookie, ready flag). Named after the
+    """The helper's own dir, also in the client (xpra socket, host display cookie, the client's mmap
+    file, ready flag). Named after the
     profile: the xpra tray menu shows the socket's path, and so which sandbox the windows belong to."""
     return "/run/cwrap-" + ctx.profile
 
@@ -2062,30 +2064,33 @@ def tree_links(tree):
     return res
 
 
-def build_helper_argv(ctx, tree, name, root, disp, hx):
-    """`podman run` of the GUI helper. disp: the sandbox display number; hx: host_x_display."""
-    caps = podman_caps(ctx)
+def gui_tree_ops(ctx, tree):
+    """Mounts of the containers that run from the GUI tree (helper and client): the tree's system,
+    the generated passwd/group and the helper's own dir."""
     dirs = gui_host_dirs(ctx)
     etc_dir = ensure_identity(ctx)
     ops = [Op("ro-bind", "/usr", os.path.join(tree, "usr")), Op("ro-bind", "/etc", os.path.join(tree, "etc")),
            Op("ro-bind", "/etc/passwd", os.path.join(etc_dir, "passwd")),
            Op("ro-bind", "/etc/group", os.path.join(etc_dir, "group")),
            Op("tmpfs", "/run", perms=0o755), Op("tmpfs", "/tmp", perms=0o1777),
-           Op("bind", X11_DIR, dirs["x11"]), Op("bind", gui_priv(ctx), dirs["priv"]),
-           Op("bind", GUI_X11AUTH, dirs["auth"]),
-           Op("ro-bind", SANDBOX_LIB, os.path.join(ctx.repo, "lib", "sandbox"))]
+           Op("bind", gui_priv(ctx), dirs["priv"])]
     ops += [Op("symlink", dst, target) for dst, target in tree_links(tree).items()]
-    if hx["socket"]:
-        if hx["number"] == disp:
-            raise CwrapError("the host display is :%d, the number of the sandbox display: set [gui] display "
-                             "to another number" % disp)
-        ops.append(Op("bind", "%s/X%d" % (X11_DIR, hx["number"]), hx["socket"]))
+    return ops
+
+
+def build_helper_argv(ctx, tree, name, root, disp):
+    """`podman run` of the GUI helper (Xvfb and the xpra server; no network, no host display).
+    disp: the sandbox display number."""
+    caps = podman_caps(ctx)
+    dirs = gui_host_dirs(ctx)
+    ops = gui_tree_ops(ctx, tree) + [
+        Op("bind", X11_DIR, dirs["x11"]), Op("bind", GUI_X11AUTH, dirs["auth"]),
+        Op("ro-bind", SANDBOX_LIB, os.path.join(ctx.repo, "lib", "sandbox"))]
     margs, skel = podman_mount_plan(ctx, ops, {})
-    net = ["--network", "none"] if hx["socket"] else ["--network", "host"]
     argv = ["podman", "run", "-d", "--rm", "--name", name, "--label", "cwrap.instance=" + ctx.profile,
             "--label", "cwrap.kind=xpra", "--log-driver", "k8s-file",
             "--log-opt", "path=" + os.path.join(ctx.sbx.run, "xpra.log")]
-    argv += podman_common_args(ctx, caps, net, host_network=not hx["socket"])
+    argv += podman_common_args(ctx, caps, ["--network", "none"])
     if version_tuple(caps.get("version")) >= (4,):
         argv += ["--ipc", "shareable"]
     argv += ["--shm-size", ctx.cfg.get("podman", "shm_size", "2g") or "2g"] + margs
@@ -2096,6 +2101,33 @@ def build_helper_argv(ctx, tree, name, root, disp, hx):
         argv += ["-e", "%s=%s" % (k, env[k])]
     argv += [root, "/bin/bash", SANDBOX_LIB + "/xpra-helper.sh"]
     return argv, skel
+
+
+def build_client_argv(ctx, tree, name, root, hx):
+    """`podman run` of the host xpra client (exits when it disconnects; the supervisor restarts it).
+
+    A container of its own, in the host's IPC namespace: it draws on the host display, and GTK uses
+    MIT-SHM with the host X server, which attaches the client's SysV segments by id in the host's
+    namespace. From the helper's namespace those ids name other segments on the host (a crash with
+    BadValue, or the image of another program). It sees nothing of the sandboxes: only the
+    helper's own dir (xpra.sock, the host cookie, its mmap file) and the host X socket."""
+    caps = podman_caps(ctx)
+    ops = gui_tree_ops(ctx, tree)
+    if hx["socket"]:
+        ops.append(Op("bind", "%s/X%d" % (X11_DIR, hx["number"]), hx["socket"]))
+    margs, skel = podman_mount_plan(ctx, ops, {})
+    net = ["--network", "none"] if hx["socket"] else ["--network", "host"]
+    argv = ["podman", "run", "--rm", "--name", name, "--label", "cwrap.instance=" + ctx.profile,
+            "--label", "cwrap.kind=xpra-client", "--log-driver", "none", "--ipc", "host"]
+    argv += podman_common_args(ctx, caps, net, host_network=not hx["socket"]) + margs
+    priv = gui_priv(ctx)
+    env = {"DISPLAY": hx["display"], "XAUTHORITY": priv + "/host.xauth", "HOME": "/tmp/xpra-home",
+           "XDG_RUNTIME_DIR": "/tmp/xpra-run", "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    for k in sorted(env):
+        argv += ["-e", "%s=%s" % (k, env[k])]
+    # --mmap=DIR: the client creates its mmap file there (random name), the server opens it there
+    return argv + [root, "/bin/sh", "-c", 'mkdir -p -m 0700 "$HOME" "$XDG_RUNTIME_DIR" && exec xpra "$@"',
+                   "xpra", "attach", "socket://%s/xpra.sock" % priv, "--mmap=" + priv], skel
 
 
 def gui_display_number(ctx):
@@ -2151,7 +2183,9 @@ class PodmanInstance:
 
     def __init__(self, ctx, env):
         self.ctx, self.env = ctx, env
-        self.helper = self.worker = None
+        self.helper = self.worker = self.client = None
+        self.client_root = None
+        self.clients = 0
         self.locks = []
         self.tree = gui_tree(ctx)
         if not self.tree:
@@ -2184,7 +2218,7 @@ class PodmanInstance:
             pass
         name, root, lock = new_podman_session(ctx, "xpra")
         self.locks.append(lock)
-        argv, skel = build_helper_argv(ctx, self.tree[1], name, root, gui_display_number(ctx), hx)
+        argv, skel = build_helper_argv(ctx, self.tree[1], name, root, gui_display_number(ctx))
         podman_make_skeleton(ctx, skel, root)
         debug(shjoin(argv))
         rc, out, err = ctx.host.run(argv, timeout=120)
@@ -2199,6 +2233,11 @@ class PodmanInstance:
                 raise CwrapError("the GUI helper did not become ready:\n" + "\n".join(tail))
             time.sleep(0.15)
         self.host_display = hx
+        name, self.client_root, lock = new_podman_session(ctx, "xclient")
+        self.locks.append(lock)
+        self.client_base = name
+        _, skel = build_client_argv(ctx, self.tree[1], name, self.client_root, hx)
+        podman_make_skeleton(ctx, skel, self.client_root)
 
     def start_worker(self, kind_args, envs, pass_fds):
         ctx = self.ctx
@@ -2217,16 +2256,18 @@ class PodmanInstance:
         return proc, info
 
     def client_argv(self):
-        hx, priv = self.host_display, gui_priv(self.ctx)
-        return ["podman", "exec", "-e", "DISPLAY=" + hx["display"], "-e", "XAUTHORITY=%s/host.xauth" % priv,
-                "-e", "HOME=/tmp/xpra-home", "-e", "XDG_RUNTIME_DIR=/tmp/xpra-run", self.helper,
-                "xpra", "attach", "socket://%s/xpra.sock" % priv]
+        """A new client container (a new name each time: the last one may still be being removed)."""
+        if self.client:
+            remove_containers(self.ctx, [self.client])
+        self.clients += 1
+        self.client = "%s-%d" % (self.client_base, self.clients)
+        return build_client_argv(self.ctx, self.tree[1], self.client, self.client_root, self.host_display)[0]
 
     def helper_alive(self):
         return os.path.exists(os.path.join(gui_host_dirs(self.ctx)["priv"], "ready"))
 
     def stop(self):
-        remove_containers(self.ctx, [self.worker, self.helper])
+        remove_containers(self.ctx, [self.client, self.worker, self.helper])
         for fd in self.locks:
             try:
                 os.close(fd)
@@ -3194,9 +3235,9 @@ def cmd_doctor(ctx):
         if host.env.get("DISPLAY"):
             try:
                 hx = host_x_display(host.env)
-                res("OK", "display %s: %s" % (hx["display"], "through its socket %s (the GUI helper has no "
+                res("OK", "display %s: %s" % (hx["display"], "through its socket %s (the xpra client container has no "
                                               "network)" % hx["socket"] if hx["socket"] else
-                                              "over TCP (the GUI helper uses the host network)"))
+                                              "over TCP (the xpra client container uses the host network)"))
             except CwrapError as exc:
                 res("WARN", str(exc))
     else:
@@ -4811,7 +4852,7 @@ def cmd_instance_supervisor(ctx):
                "to-sandbox": ["--clipboard=yes", "--clipboard-direction=to-server"],
                "from-sandbox": ["--clipboard=yes", "--clipboard-direction=to-client"]}[cb]
     if pod:
-        client = pod.client_argv()         # in the helper: the xpra server's mmap is local there
+        client = []                        # options; the command is new for each start (client container)
     else:
         # --mmap=DIR: the client creates its mmap file there under a random name (mkstemp, O_EXCL)
         client = xp["host_cmd"] + ["attach", "socket://" + p["sock"], "--mmap=" + p["shared"]]
@@ -4853,10 +4894,11 @@ def cmd_instance_supervisor(ctx):
                     "sandbox ends.\nKeep running: nothing changes." % (name, QUIT_BUTTON),
                     ["Keep running", QUIT_BUTTON])
         if cl["proc"] is None and now >= cl["next"] and bw.poll() is None and not state["stop"]:
+            argv = (pod.client_argv() + client) if pod else client
             with open_state(p["client_log"], "a") as log:
-                log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(client)))
+                log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(argv)))
                 log.flush()
-                cl["proc"] = subprocess.Popen(client, env=cenv, stdin=subprocess.DEVNULL, stdout=log,
+                cl["proc"] = subprocess.Popen(argv, env=cenv, stdin=subprocess.DEVNULL, stdout=log,
                                               stderr=log, start_new_session=True)
         d = cl["dialog"]
         if d is not None and d.poll() is not None:

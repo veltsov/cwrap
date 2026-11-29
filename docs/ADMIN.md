@@ -174,13 +174,16 @@ Packages: `podman`, plus `passt` (pasta) or `slirp4netns`, and `catatonit`.
   Needs kernel 5.2 or newer, and 5.12 or newer for read-only binds.
 
 - **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, Xvfb or xauth on the host.
-  Each GUI instance is two containers:
-  - **The GUI helper** runs Xvfb and the xpra server, and also the xpra client, which
-    cwrap starts in it with `podman exec`. It has no network, and no network either when the
-    display is a socket. A TCP display such as `ssh -X` is the exception: it uses the host network.
-    It sees the host display's socket and a copy of its cookie, but no sandbox home. Its root is
-    the **GUI tree** `apps/gui/VERSION`: Debian with xpra.org's xpra, the same on every host
-    distribution.
+  Each GUI instance is three containers, all from the same profile:
+  - **The GUI helper** runs Xvfb and the xpra server. It has no network, no sandbox home and no
+    way to the host display. Its root is the **GUI tree** `apps/gui/VERSION`: Debian with
+    xpra.org's xpra, the same on every host distribution.
+  - **The xpra client** runs from the same tree in a container of its own, restarted after the
+    tray's Disconnect. It sees only the host display's socket, a copy of its cookie and the
+    helper's xpra socket. It is in the host's IPC namespace: GTK uses MIT-SHM with the host X
+    server, which looks the shared-memory segments up by number in the host's namespace (from any
+    other namespace the numbers name other programs' segments, and the client crashes). It has no
+    network, except with a TCP display such as `ssh -X`, which needs the host network.
   - **The desktop sandbox** is an ordinary sandbox running the session bus and the keyring. Apps
     are started in it with `podman exec`. It gets the helper's X socket and cookie read-only, shares
     its IPC namespace for MIT-SHM, and has the isolated network. The host display is not reachable

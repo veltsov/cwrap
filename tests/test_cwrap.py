@@ -349,8 +349,7 @@ class PodmanGuiTest(PodmanTest):
         tree = self.tree()
         for d in cw.gui_host_dirs(ctx).values():
             os.makedirs(d)                      # as reset_gui_dirs does before the start
-        hx = {"display": ":0", "number": 0, "socket": "/tmp/.X11-unix/X0"}
-        argv, skel = cw.build_helper_argv(ctx, tree, "h", "ROOT", 100, hx)
+        argv, skel = cw.build_helper_argv(ctx, tree, "h", "ROOT", 100)
         self.assertEqual(argv[:5], ["podman", "run", "-d", "--rm", "--name"])
         self.assertIn("cwrap.instance=default", self.opt_values(argv, "--label"))
         self.assertNotIn("cwrap.profile=default", self.opt_values(argv, "--label"))   # no live binds
@@ -359,29 +358,54 @@ class PodmanGuiTest(PodmanTest):
         self.assertNotIn("--cap-add", argv)
         mounts = " ".join(self.opt_values(argv, "--mount"))
         self.assertIn("source=%s/usr,destination=/usr,ro=true" % tree, mounts)
-        self.assertIn("source=/tmp/.X11-unix/X0,destination=/tmp/.X11-unix/X0", mounts)
+        self.assertNotIn("/tmp/.X11-unix/X0", mounts)           # the host display is the client's
         dirs = cw.gui_host_dirs(ctx)
         self.assertIn("source=%s,destination=/run/cwrap-default" % dirs["priv"], mounts)
         self.assertIn("source=%s,destination=/tmp/.X11-unix" % dirs["x11"], mounts)
         self.assertEqual(skel["links"], {"/bin": "usr/bin", "/lib": "usr/lib"})
-        self.assertIn((dirs["x11"], "X0", False), skel["host"])     # the host socket's mount point
         self.assertIn("CWRAP_CLIPBOARD=to-sandbox", self.opt_values(argv, "-e"))
         self.assertIn("CWRAP_XPRA_PRIV=/run/cwrap-default", self.opt_values(argv, "-e"))
         self.assertEqual(argv[-3:], ["ROOT", "/bin/bash", cw.SANDBOX_LIB + "/xpra-helper.sh"])
-        # podman 3.4: no "shareable" (its default IPC namespace can be joined); TCP display: host network
+        # podman 3.4: no "shareable" (its default IPC namespace can be joined)
         ctx = self.pctx(caps={"version": "3.4.4"})
-        argv, skel = cw.build_helper_argv(ctx, tree, "h", "ROOT", 100, {"display": "localhost:10", "number": 10,
-                                                                         "socket": None})
+        argv, skel = cw.build_helper_argv(ctx, tree, "h", "ROOT", 100)
         self.assertNotIn("--ipc", argv)
+        self.assertEqual(self.opt_values(argv, "--network"), ["none"])
+
+    def test_client_argv(self):
+        """The host client: its own container in the host's IPC namespace (MIT-SHM with the host X
+        server), with the helper's dir and the host X socket only."""
+        ctx = self.pctx()
+        tree = self.tree()
+        for d in cw.gui_host_dirs(ctx).values():
+            os.makedirs(d)
+        hx = {"display": ":1.0", "number": 1, "socket": "/tmp/.X11-unix/X1"}
+        argv, skel = cw.build_client_argv(ctx, tree, "c", "CROOT", hx)
+        self.assertEqual(argv[:3], ["podman", "run", "--rm"])
+        self.assertNotIn("-d", argv)                             # the supervisor waits for it
+        self.assertEqual(self.opt_values(argv, "--ipc"), ["host"])
+        self.assertEqual(self.opt_values(argv, "--network"), ["none"])
+        self.assertIn("cwrap.instance=default", self.opt_values(argv, "--label"))
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        dirs = cw.gui_host_dirs(ctx)
+        self.assertIn("source=/tmp/.X11-unix/X1,destination=/tmp/.X11-unix/X1", mounts)
+        self.assertIn("source=%s,destination=/run/cwrap-default" % dirs["priv"], mounts)
+        self.assertNotIn(dirs["x11"], mounts)                    # nothing of the sandbox display
+        self.assertNotIn(dirs["auth"], mounts)
+        self.assertNotIn(cw.SANDBOX_LIB, mounts)
+        env = self.opt_values(argv, "-e")
+        self.assertIn("DISPLAY=:1.0", env)
+        self.assertIn("XAUTHORITY=/run/cwrap-default/host.xauth", env)
+        self.assertEqual(argv[-3:], ["attach", "socket:///run/cwrap-default/xpra.sock", "--mmap=/run/cwrap-default"])
+        # a TCP display (ssh -X): the host network, no socket
+        argv, _ = cw.build_client_argv(ctx, tree, "c", "CROOT", {"display": "localhost:10", "number": 10,
+                                                                 "socket": None})
         self.assertEqual(self.opt_values(argv, "--network"), ["host"])
         self.assertNotIn("X10", " ".join(self.opt_values(argv, "--mount")))
-        with self.assertRaisesRegex(cw.CwrapError, "display"):
-            cw.build_helper_argv(ctx, tree, "h", "ROOT", 0, hx)
 
     def test_helper_single_id_no_network(self):
         ctx = self.pctx(files={"/etc/subuid": "", "/etc/subgid": ""})
-        argv, _ = cw.build_helper_argv(ctx, self.tree(), "h", "ROOT", 100,
-                                       {"display": ":0", "number": 0, "socket": "/tmp/.X11-unix/X0"})
+        argv, _ = cw.build_helper_argv(ctx, self.tree(), "h", "ROOT", 100)
         self.assertIn("--uidmap", argv)
         self.assertIn("--sysctl", argv)          # its own network namespace (none)
 
