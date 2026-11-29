@@ -66,7 +66,7 @@ else
             # ask_keyring_password = yes: nothing stored on the host. gnome-keyring shows its own
             # dialogs (gcr-prompter, on this instance's display): set a password the first time, then
             # unlock at each start, when an app first needs a secret.
-            gnome-keyring-daemon --start --components=secrets >/dev/null
+            "${LIB}/keyring-daemon.sh" --start --components=secrets >/dev/null
             log "keyring: will ask for its password when an app needs it"
             ;;
         off) ;;

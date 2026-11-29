@@ -151,14 +151,14 @@ class ConfigTest(Base):
         self.assertEqual(ctx.cfg.get("env", "A"), "b")
 
     def test_isolated_needs_podman(self):
-        ctx = self.ctx(ini="[network]\nmode = isolated\n")
+        ctx = self.ctx(ini="runtime = bwrap\n[network]\nmode = isolated\n")
         with self.assertRaises(cw.CwrapError):
             ctx.network()
-        self.assertEqual(self.ctx(ini="runtime = podman\n[network]\nmode = isolated\n").network(), "isolated")
+        self.assertEqual(self.ctx(ini="[network]\nmode = isolated\n").network(), "isolated")
 
     def test_network_auto(self):
-        self.assertEqual(self.ctx().network(), "host")
-        self.assertEqual(self.ctx(ini="runtime = podman\n").network(), "isolated")
+        self.assertEqual(self.ctx(ini="runtime = bwrap\n").network(), "host")
+        self.assertEqual(self.ctx().network(), "isolated")          # podman is the default
 
     def test_relative_and_tmpfs_paths(self):
         ctx = self.ctx(ini="home = h\ntmp = tmpfs\nvar = /abs/var\n")
@@ -203,7 +203,8 @@ class PodmanTest(Base):
         self.assertEqual(self.opt_values(argv, "--group-add"), ["keep-groups"])
         self.assertIn("--init", argv)
         tail = argv[argv.index("-w"):]
-        self.assertEqual(tail[2:], ["ROOTFS", "/bin/bash", cw.SANDBOX_LIB + "/entry.sh", "true"])
+        # the user's processes start without the container's ambient capability (setpriv)
+        self.assertEqual(tail[2:], ["ROOTFS"] + cw.podman_drop_caps(None) + ["/bin/bash", cw.SANDBOX_LIB + "/entry.sh", "true"])
         mounts = " ".join(self.opt_values(argv, "--mount"))
         self.assertIn("source=/usr,destination=/usr,ro=true", mounts)
         self.assertIn("destination=/etc/passwd,ro=true", mounts)
@@ -433,8 +434,8 @@ class PodmanGuiTest(PodmanTest):
         self.assertNotIn("-t", argv)
         self.assertIn("CWRAP_START_DIR=%s" % ctx.host.home, argv)
         i = argv.index("cwrap-default-gui-1")
-        self.assertEqual(argv[i + 1:], ["/usr/bin/python3", "-I", cw.SANDBOX_LIB + "/reap.py", "/bin/bash",
-                                        cw.SANDBOX_LIB + "/entry.sh", "prog", "x"])
+        self.assertEqual(argv[i + 1:], cw.podman_drop_caps(ctx) + ["/usr/bin/python3", "-I", cw.SANDBOX_LIB + "/reap.py",
+                                        "/bin/bash", cw.SANDBOX_LIB + "/entry.sh", "prog", "x"])
         argv, _ = cw.join_argv(ctx, inst, [], {}, start_dir="/srv", tty=True)
         self.assertIn("-t", argv)
         self.assertNotIn(cw.SANDBOX_LIB + "/reap.py", argv)
@@ -1179,7 +1180,7 @@ class SystemdTest(Base):
         self.assertEqual(cw.systemd_properties(ctx), ([], []))
 
     def gui_ctx(self, ini=""):
-        ctx = self.ctx(argv=("desktop",), ini="[desktop]\nkeyring = off\n" + ini)
+        ctx = self.ctx(argv=("desktop",), ini="runtime = bwrap\n[desktop]\nkeyring = off\n" + ini)
         ctx.host.env["DISPLAY"] = ":0"
         ctx.host.which = lambda name: "/usr/bin/" + name
         return ctx

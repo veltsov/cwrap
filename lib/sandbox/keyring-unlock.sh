@@ -11,7 +11,7 @@
 
 pwfile="${1:-/run/cwrap/keyring-password}"
 
-if ! gnome-keyring-daemon --unlock --components=secrets < "${pwfile}" >/dev/null; then
+if ! "$(dirname "$0")/keyring-daemon.sh" --unlock --components=secrets < "${pwfile}" >/dev/null; then
     echo "cwrap: warning: could not start gnome-keyring-daemon" >&2
     exit 1
 fi

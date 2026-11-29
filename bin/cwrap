@@ -111,9 +111,10 @@ tmp_clean = stale
 # empty: keep the host's hostname
 hostname =
 umask = inherit
-# what builds the sandbox: bwrap (bubblewrap) | podman (rootless podman, the host system as the
-# container's root; GUI apps not yet)
-runtime = bwrap
+# what builds the sandbox: podman (rootless podman, the host system as the container's root; GUI
+# apps need the GUI tree: cwrap admin fetch gui) | bwrap (bubblewrap; the earlier runtime, kept as
+# a fallback)
+runtime = podman
 
 [network]
 # auto (bwrap: host, podman: isolated) | host | none | isolated (podman only: own network stack
@@ -747,7 +748,7 @@ class Context:
         return mode == "on"
 
     def runtime(self):
-        rt = (self.cfg.get("sandbox", "runtime", "bwrap") or "bwrap").strip().lower()
+        rt = (self.cfg.get("sandbox", "runtime", "podman") or "podman").strip().lower()
         if rt not in ("bwrap", "podman"):
             raise CwrapError("[sandbox] runtime must be bwrap or podman (got '%s')" % rt)
         return rt
@@ -1539,6 +1540,16 @@ def podman_common_args(ctx, caps, network_args, host_network=False):
     return argv
 
 
+def podman_drop_caps(ctx):
+    """Prefix of every program started in a sandbox container: podman gives the user the container's
+    added capability (CAP_SYS_CHROOT) as an ambient capability; the user's processes start without
+    it. The browsers' own sandboxes do not need it (they chroot in a user namespace of their own;
+    podman's seccomp filter allows chroot because the container has the capability). libcap-ng
+    programs (gnome-keyring on RHEL) abort on such a partial set."""
+    return ["/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--"] \
+        if os.path.exists("/usr/bin/setpriv") else []
+
+
 def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra_env=None,
                       name="cwrap-session", root="ROOTFS", extra_ops=(), ipc=None, labels=()):
     """Complete `podman run` command line for a session. Returns (argv, info dict); info["skeleton"]
@@ -1553,7 +1564,8 @@ def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extr
     own = list(mounts)
     mounts = live_bind_mounts(ctx) + mounts
     ops = [op for op in sandbox_ops(ctx, mounts, links, etc_dir, extra_ops) if op.origin != "wrkbind"]
-    ops.append(Op("dir", WRK_DIR, perms=0o755))       # live binds are mounted below it, not bindfs
+    # live binds are mounted below it (not bindfs); read-only for the user like the bwrap runtime's
+    ops.append(Op("dir", WRK_DIR, perms=0o555))
     caps = podman_caps(ctx)
     margs, skel = podman_mount_plan(ctx, ops, links)
     argv = ["podman", "run", "--rm", "-i"]
@@ -1580,7 +1592,7 @@ def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extr
     env.update(extra_env or {})
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
-    argv += ["-w", chdir, root, "/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog_args)
+    argv += ["-w", chdir, root] + podman_drop_caps(ctx) + ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog_args)
     return argv, {"ops": ops, "mounts": mounts, "own_mounts": own, "links": links, "chdir": chdir,
                   "start_dir": start_dir, "skeleton": skel, "name": name, "root": root}
 
@@ -2287,6 +2299,7 @@ def podman_join_argv(ctx, inst, prog, env, start_dir=None, tty=False, reap=False
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
     argv.append(inst["container"])
+    argv += podman_drop_caps(ctx)
     if reap:
         argv += ["/usr/bin/python3", "-I", SANDBOX_LIB + "/reap.py"]
     return argv + ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog)
@@ -5544,8 +5557,15 @@ def cmd_status(ctx):
         if usage:
             print("  %s: %s" % (unit_names(prof)[1], usage))
         if binds:
-            inplace = set(inplace_mounts(ctx, inst).values()) if inst else set()
-            print("  live binds ([own+wrk]: also at the own path in the GUI instance):")
+            pbinds = read_live_binds(ctx, prof)
+            if pbinds:
+                # runtime podman: injected into every sandbox of the profile, at the own path too
+                inplace = {b["source"] for b in pbinds if live_bind_inplace(ctx, b)}
+                where = "in every sandbox of the profile"
+            else:
+                inplace = set(inplace_mounts(ctx, inst).values()) if inst else set()
+                where = "in the GUI instance"
+            print("  live binds ([own+wrk]: also at the own path %s):" % where)
             print("\n".join(format_binds(binds, inplace, "    ")))
     if not shown:
         print("no sandbox running")

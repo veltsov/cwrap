@@ -15,7 +15,7 @@
 [sandbox]
 # base = auto          ; ~/cwrap (each profile in ~/cwrap/NAME/), or local disk when your home is on NFS
 # tmp_clean = stale    ; never | stale | all
-# runtime = bwrap      ; bwrap | podman (experimental: isolated network, live binds without bindfs, xpra from apps/gui)
+# runtime = podman     ; podman | bwrap (the earlier runtime, kept as a fallback: no isolated network, bindfs, host xpra)
 
 [network]
 # mode = auto          ; auto (bwrap: host, podman: isolated) | host | none | isolated (podman only)

@@ -22,8 +22,8 @@
 #                        in ~/.config/cwrap/profiles/default.ini
 #   --clipboard MODE     clipboard between the sandbox and your desktop: both (default), to-sandbox,
 #                        from-sandbox or off; in cwrap.ini
-#   --runtime RUNTIME    bwrap or podman (experimental): what runs the sandboxes; in cwrap.ini.
-#                        Default: the group config's choice, else bwrap
+#   --runtime RUNTIME    podman or bwrap (the earlier runtime, a fallback): what runs the sandboxes;
+#                        in cwrap.ini. Default: the group config's choice, else podman
 #   (all four can be changed later: cwrap [--profile NAME] config set SECTION.KEY VALUE)
 #
 # Packages are installed with aptdcon (aptdaemon) or pkcon (PackageKit). On Aalto workstations and
@@ -91,9 +91,9 @@ fi
 
 # the runtime this installation will use: --runtime, else what the configuration says (group.ini)
 if [ -z "${runtime}" ]; then
-    runtime="$("${here}/bin/cwrap" _runtime 2>/dev/null || echo bwrap)"
+    runtime="$("${here}/bin/cwrap" _runtime 2>/dev/null || echo podman)"
 fi
-case "${runtime}" in bwrap|podman) ;; *) runtime=bwrap ;; esac
+case "${runtime}" in bwrap|podman) ;; *) runtime=podman ;; esac
 echo "sandbox runtime: ${runtime}"
 
 # --- host packages -----------------------------------------------------------------------------------
