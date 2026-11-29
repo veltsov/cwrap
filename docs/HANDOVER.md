@@ -1,5 +1,11 @@
 # claude-wrap — handover (2026-11-26)
 
+> **Historical (bwrap era, 2026-11).** This note describes the original bwrap design and its
+> development. The default runtime is now podman: the current design is in
+> [SECURITY.md](SECURITY.md) and [ADMIN.md](ADMIN.md), and the podman feasibility tests are in
+> [tests/podman-spike/README.md](../tests/podman-spike/README.md). Kept for the reasoning behind
+> the parts both runtimes share.
+
 Start here when continuing in a new session. The full design is in `docs/PLAN.md`. This note covers context that is not in the plan.
 
 ## Status

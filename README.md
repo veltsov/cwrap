@@ -1,14 +1,15 @@
 # cwrap: Claude Desktop, Claude Code and VS Code in a sandbox
 
 cwrap runs Claude Desktop, Claude Code, VS Code, Firefox and any command-line tool in a
-lightweight sandbox on Linux (Ubuntu 22.04 and 24.04). Programs in the sandbox see their own
-home directory, not yours, and only the project directories you give them. Their windows appear
+lightweight sandbox on Linux (Ubuntu 22.04 to 26.04, RHEL 9 and its clones). Programs in the
+sandbox see their own home directory, not yours, and only the project directories you give them. Their windows appear
 on your desktop as usual, with a magenta frame and `[cwrap]` in the title.
 
-It is built on [bubblewrap](https://github.com/containers/bubblewrap) (the sandbox of Flatpak)
-and [xpra](https://xpra.org) (for the windows). There is no container image: the sandbox uses
-your computer's own system, read-only, so it starts quickly and needs no extra disk
-space beyond the sandbox's home.
+It is built on rootless [podman](https://podman.io) and [xpra](https://xpra.org) (for the
+windows). There is no container image for the apps: the sandbox uses your computer's own system,
+read-only, so it starts quickly and needs no extra disk space beyond the sandbox's home. The
+earlier runtime, [bubblewrap](https://github.com/containers/bubblewrap) (the sandbox of Flatpak),
+can still be chosen (`[sandbox] runtime = bwrap`).
 
 This guide is for users. Maintainers of the shared installation read [docs/ADMIN.md](docs/ADMIN.md);
 what the sandbox protects and what it does not is in [docs/SECURITY.md](docs/SECURITY.md).
@@ -32,13 +33,15 @@ what the sandbox protects and what it does not is in [docs/SECURITY.md](docs/SEC
 - **Sign-ins stay inside.** Claude Desktop and VS Code keep their logins in a keyring inside the
   sandbox, unlocked automatically.
 
-The network is shared with your computer (programs need the internet). See
-[docs/SECURITY.md](docs/SECURITY.md) for the details and the limits.
+- **Its own network.** Programs reach the internet, but not services that listen only on your
+  computer (`localhost` ports, such as a Jupyter server or a database).
+
+See [docs/SECURITY.md](docs/SECURITY.md) for the details and the limits.
 
 ## Install
 
-You need a graphical Ubuntu session and the cwrap installation, either on the group's network
-share or as a copy on your laptop.
+You need a graphical session (Ubuntu, or RHEL 9 and its clones) and the cwrap installation,
+either on the group's network share or as a copy on your laptop.
 
 **On a computer with the share mounted** (here: `/m/phys/rota/software/cwrap`):
 
@@ -48,11 +51,11 @@ share or as a copy on your laptop.
 
 The installer
 
-1. checks the system packages cwrap needs (bubblewrap, Xvfb, xpra's libraries, gnome-keyring,
-   ...) and offers to install missing ones. This works without root rights if you are the
-   computer's primary user; otherwise ask IT to install the listed packages.
-2. checks that the sandbox can run (on Ubuntu 24.04 AppArmor may forbid it; the message says
-   what IT has to allow),
+1. checks the system packages cwrap needs (podman, passt or slirp4netns, catatonit, dbus,
+   gnome-keyring, ...) and offers to install missing ones. This works without root rights if you
+   are the computer's primary user; otherwise ask IT to install the listed packages. Your
+   computer needs no xpra: it comes with the installation.
+2. checks that the sandbox can run (rootless podman; the message says what is missing),
 3. links the `cwrap` command into `~/.local/bin` (or `~/bin`),
 4. runs `cwrap init`: creates your configuration file and the sandbox home, generates an SSH key
    for the sandbox and installs Claude Code into the sandbox home,
@@ -65,6 +68,7 @@ Options (all can be changed later with `cwrap config set`, see [Configuration](#
 | `--cwrap-base DIR` | where cwrap stores the sandboxes, instead of `~/cwrap` (or a local disk when your home is on NFS) |
 | `--default-home DIR` | the sandbox home of the default profile, e.g. one you already have |
 | `--clipboard MODE` | `both` (default), `to-sandbox`, `from-sandbox` or `off` |
+| `--runtime RUNTIME` | `podman` (default) or `bwrap`, the earlier runtime |
 | `--no-menu` | no application menu entries |
 | `--no-packages` | only report missing packages |
 
@@ -167,24 +171,20 @@ cwrap wrkbind                           # list
 cwrap wrkunbind ~/projects/other        # remove
 ```
 
-The directory then appears
+The directory then appears in every running sandbox of the profile, and in those started later:
 
-- at its **own path** in the GUI instance (Claude Desktop, VS Code, `--gui` shells), and
-- as **`/wrk/<its full path>`** in all sandboxes of the profile, e.g.
-  `/wrk/home/you/projects/other` (standalone shells already running see it only there).
+- at its **own path**, and
+- as **`/wrk/<its full path>`**, e.g. `/wrk/home/you/projects/other`.
 
-The list marks each one `[own+wrk]` or `[wrk]`. System directories such as `/tmp` or `/opt`
-only get the `/wrk` path. `cwrap wrkbind DIR NAME` makes it `/wrk/NAME` instead; `--ro` makes it
-read-only.
+The list (and `cwrap status`) marks each one `[own+wrk]` or `[wrk]`. System directories such as
+`/tmp` or `/opt` only get the `/wrk` path. `cwrap wrkbind DIR NAME` makes it `/wrk/NAME` instead;
+`--ro` makes it read-only. Nothing is mounted on your computer itself. A sandbox that runs in the
+directory itself keeps its own mount, even after `cwrap wrkunbind`. Live binds stay until
+`cwrap wrkunbind` or logout.
 
-Live binds are removed when the GUI instance stops. Binds made while no GUI instance runs stay
-until `cwrap wrkunbind`, the end of the next GUI instance, or logout.
-
-With `[sandbox] runtime = podman` (experimental), live binds work without bindfs, and nothing is
-mounted on your computer. `cwrap wrkbind` mounts the directory directly inside each running sandbox
-of the profile, at its own path (`[own+wrk]`) and under `/wrk`. Sandboxes started later get it from
-the start. A sandbox that runs in the directory itself keeps its own mount, even after
-`cwrap wrkunbind`. These binds stay until `cwrap wrkunbind` or logout.
+With the bwrap runtime, live binds need bindfs on your computer. The directory appears at its own
+path only in the GUI instance (elsewhere under `/wrk`), and the binds are removed when the GUI
+instance stops.
 
 ### The GUI instance
 
@@ -202,10 +202,9 @@ starts with the first of them and keeps running in the background; the xpra tray
 - Shells and commands join it with `--gui`: `cwrap --gui shell` runs in the same environment as
   the apps (display, keyring, `/tmp`). Without `--gui`, `shell`, `run` and `claude` start a
   separate, short-lived sandbox with the same home.
-- With `[sandbox] runtime = podman` (experimental), the instance runs as two containers: a GUI
-  helper with xpra and nothing else, which alone can reach your display, and the desktop sandbox
-  where the apps run, with the isolated network. Your computer needs no xpra. Your admin builds the
-  helper once with `cwrap admin fetch gui`. Everything above works the same way.
+- Behind the scenes the instance is three containers: the desktop sandbox where the apps run, a
+  GUI helper with the private display and the xpra server, and the xpra client, which alone can
+  reach your display. `cwrap status` shows the instance as one.
 
 ### Clipboard
 
@@ -274,7 +273,7 @@ idle_stop = 15m         ; 30m, 2h, never
 mode = off              ; on: NVIDIA and DRI devices in the sandbox (or cwrap --gpu)
 
 [network]
-mode = host             ; none: no network at all (or cwrap --net none)
+mode = auto             ; isolated (podman default) | host: also localhost ports | none (or cwrap --net none)
 
 [systemd]
 MemoryMax = 8G          ; limits for everything of the profile together
@@ -290,7 +289,7 @@ put what you need there, or list the files in `[copy_from_host]`. Files in `~/.b
 |---|----|
 | your configuration | `~/.config/cwrap/cwrap.ini`, `~/.config/cwrap/profiles/NAME.ini` |
 | sandbox home, /tmp | `~/cwrap/PROFILE/home`, `~/cwrap/PROFILE/tmp` (or on local disk, see `cwrap doctor`) |
-| logs of the GUI instance | `$XDG_RUNTIME_DIR/cwrap/PROFILE/instance.log`, `client.log` |
+| logs of the GUI instance | `$XDG_RUNTIME_DIR/cwrap/PROFILE/instance.log`, `client.log` (xpra client), `xpra.log` (xpra server; cleared at the next start) |
 | logs of the apps | `~/.cache/cwrap/{desktop,code,browser}.log` in the sandbox home |
 | the GUI instance as a service | `systemctl --user status cwrap-PROFILE` |
 
@@ -301,10 +300,16 @@ sandbox needs access (GitHub, GitLab), and only there.
 
 Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap status`.
 
-- **`bwrap cannot create a user namespace`** (Ubuntu 24.04): AppArmor restricts user namespaces;
-  IT must allow them for `/usr/bin/bwrap`. The installer and `cwrap doctor` say so.
-- **No window appears, but the app runs** (`cwrap status` shows it): look for errors in
-  `client.log` (see above). `cwrap stop`, then start the app again.
+- **podman does not start** (`cwrap doctor`): podman, passt or slirp4netns, and catatonit must be
+  installed. Without subordinate ids (`/etc/subuid`, often missing for directory-service accounts)
+  cwrap uses podman's single-id mode, which works too.
+- **`podman ps` shows containers named `cwrap-PROFILE-...`**: they belong to cwrap. After a crash,
+  `cwrap stop --force` removes them; the next start does as well.
+- **`bwrap cannot create a user namespace`** (bwrap runtime, Ubuntu 24.04): AppArmor restricts
+  user namespaces; IT must allow them for `/usr/bin/bwrap`. The installer and `cwrap doctor` say
+  so.
+- **No window appears, but the app runs, or windows flicker** (`cwrap status` shows it): look for
+  errors in `client.log` and `xpra.log` (see above). `cwrap stop`, then start the app again.
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
   `cwrap keyring status`; `cwrap keyring reset` starts a new, empty keyring (sign in again).
@@ -314,4 +319,4 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   about unknown keys point to typos. GUI settings take effect at the next start of the GUI
   instance (`cwrap stop`).
 - **`--dry-run`** shows what a command would do without doing it (for `shell`/`run`/`claude`:
-  the full bwrap command line).
+  the full podman or bwrap command line).

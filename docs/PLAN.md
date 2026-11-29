@@ -1,5 +1,11 @@
 # claude-wrap: lightweight bwrap sandbox for Claude Desktop / Claude Code / VS Code
 
+> **Historical (bwrap era, 2026-11).** This note describes the original bwrap design and its
+> development. The default runtime is now podman: the current design is in
+> [SECURITY.md](SECURITY.md) and [ADMIN.md](ADMIN.md), and the podman feasibility tests are in
+> [tests/podman-spike/README.md](../tests/podman-spike/README.md). Kept for the reasoning behind
+> the parts both runtimes share.
+
 ## Context
 
 `claude-cont` (csbx) works, but it is too heavy. Each user loads a podman image of about 4 GB, a start takes about 6.5 s, and roughly a third of its commits fight podman's own problems (storage on NFS, fuse-overlayfs, subuids, single-id mode). `~/bin/agrun` is light but leaky. It shares the network, PID, IPC namespaces and the whole environment. It has no `--new-session` and no `--die-with-parent`. It exposes the host X socket and leaves stale sockets in its on-disk `/run/user`. `claude-desktop-hardened-linux` contributes two useful ideas:

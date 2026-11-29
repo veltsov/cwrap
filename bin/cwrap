@@ -5599,10 +5599,10 @@ commands:
                           the sandbox keyring that holds Claude Desktop's sign-in
   wrkbind [DIR [NAME] [--ro]]
                           show live binds, or make host DIR visible in the running sandboxes of the
-                          profile: as /wrk/<full path of DIR> (with NAME: /wrk/NAME), and in the
-                          GUI instance also at its own path. Removed when the GUI instance stops;
-                          made while none runs, they stay until wrkunbind, the end of the next
-                          GUI instance, or logout. (cwrap code DIR and shell --gui do this themselves)
+                          profile and in those started later: as /wrk/<full path of DIR> (with
+                          NAME: /wrk/NAME) and at its own path; until wrkunbind or logout. (Runtime
+                          bwrap: at its own path only in the GUI instance, removed when it stops.)
+                          cwrap code DIR and shell --gui do this themselves
   wrkunbind NAME|PATH|--all
                           remove a live bind (NAME, /wrk/PATH or the host directory)
   init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
@@ -5638,7 +5638,7 @@ options (before the command; for run/claude put them before the command or end t
   --env KEY=VALUE         set a variable in the sandbox
   --force                 allow mounts that are normally refused
   --dry-run               show what would be done instead of doing it (shell/run/claude: print
-                          the bwrap command)
+                          the podman or bwrap command)
 
 debugging:
   --config FILE           use FILE in place of the profile file; refuses to run while the profile (or
