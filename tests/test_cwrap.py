@@ -741,6 +741,32 @@ class PodmanLiveBindTest(PodmanTest):
         self.assertTrue(all(j["op"] == "bind" and j["src"] == proj for j in sent))
 
 
+class SessionRecordTest(Base):
+    """`cwrap status` lists the running podman sessions with their own directories."""
+
+    def test_running_sessions_and_format(self):
+        import fcntl
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        rec = {"kind": "shell", "own": ["/p/GL"],
+               "dirs": [["/p/GL", "/p/GL", "rw", "current directory"],
+                        ["/a/data", "/data", "ro", "/home/u/.config/cwrap/profiles/x.ini"]]}
+        for n in ("cwrap-x-shell-aaaaaa", "cwrap-x-shell-bbbbbb"):
+            with open(os.path.join(d, n + ".json"), "w") as fh:
+                json.dump(rec, fh)
+            open(os.path.join(d, n + ".lock"), "w").close()
+        fd = os.open(os.path.join(d, "cwrap-x-shell-aaaaaa.lock"), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        with unittest.mock.patch.object(cw, "lock_held", lambda p: p.endswith("aaaaaa.lock")):
+            got = cw.running_sessions(d)
+        self.assertEqual([n for n, _ in got], ["cwrap-x-shell-aaaaaa"])   # the other one ended
+        lines = [l.rstrip() for l in cw.format_session_dirs(got[0][1])]
+        self.assertEqual(lines[0].split(), ["/p/GL", "current", "directory"])
+        self.assertIn("/data <- /a/data", lines[1])
+        self.assertIn("read-only", lines[1])
+        self.assertTrue(lines[1].endswith("[mounts] in x.ini"))
+
+
 class LocalBaseTest(Base):
     """[sandbox] local_candidates: the whole sandbox base leaves an NFS home (as in csbx)."""
 

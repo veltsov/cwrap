@@ -141,7 +141,7 @@ window's title, so you always know where you are.
 | `cwrap browser [URL]` | the sandbox's Firefox (`--clipboard`: the address you copied) |
 | `cwrap shell` | interactive shell; `cwrap shell -c 'CMD'` runs one command line |
 | `cwrap run CMD [ARGS]` | run a program |
-| `cwrap status` | what runs, memory use, live binds |
+| `cwrap status` | what runs (each sandbox with its own directories), memory use, live binds |
 | `cwrap stop` | quit the GUI instance (apps may ask to save) |
 | `cwrap wrkbind DIR` | make a directory visible in running sandboxes |
 | `cwrap doctor` | check the computer and the sandbox |

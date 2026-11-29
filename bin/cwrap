@@ -1865,6 +1865,50 @@ def podman_make_skeleton(ctx, skel, root):
             raise CwrapError("cannot make the mount point %s in %s: %s" % (rel, base, exc))
 
 
+def write_session_record(ctx, name, kind, info):
+    """The session's own mounts: `cwrap wrkunbind` must leave them alone, `cwrap status` lists them."""
+    write_state(os.path.join(podman_sessions_dir(ctx), name + ".json"), json.dumps({
+        "kind": kind,
+        "own": sorted(set(resolve_through_links(m.dst, info["links"]) for m in info["own_mounts"])),
+        "dirs": [[m.src, m.dst, m.mode, m.origin] for m in info["own_mounts"]]}))
+
+
+def running_sessions(sessions_dir):
+    """[(container name, record)] of the podman sessions in a profile's sessions dir that still run
+    (their lock is held)."""
+    try:
+        names = sorted(n[:-5] for n in os.listdir(sessions_dir) if n.endswith(".json"))
+    except OSError:
+        return []
+    res = []
+    for n in names:
+        if not lock_held(os.path.join(sessions_dir, n + ".lock")):
+            continue
+        try:
+            with open_state(os.path.join(sessions_dir, n + ".json")) as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict):
+            res.append((n, rec))
+    return res
+
+
+def format_session_dirs(rec):
+    """Lines 'DIR [<- SOURCE]  [read-only]  (origin)' of a session's own host directories."""
+    rows = []
+    for d in rec.get("dirs", []):
+        if not (isinstance(d, list) and len(d) == 4):
+            continue
+        src, dst, mode, origin = d
+        if origin.startswith("/"):
+            origin = "[mounts] in %s" % os.path.basename(origin)
+        rows.append(("%s <- %s" % (dst, src) if src != dst else dst,
+                     "read-only" if mode == "ro" else "", origin))
+    width = max([len(r[0]) for r in rows] + [0])
+    return ["%-*s  %-9s  %s" % (width, a, b, c) for a, b, c in rows]
+
+
 def podman_session(ctx, kind, prog):
     """Run a session (shell/run/claude) as a podman container; replaces this process with podman."""
     if ctx.dry_run:
@@ -1878,10 +1922,7 @@ def podman_session(ctx, kind, prog):
     name, root, _lock = new_podman_session(ctx, kind)
     argv, info = build_podman_argv(ctx, kind, prog, name=name, root=root)
     podman_make_skeleton(ctx, info["skeleton"], root)
-    # its own mounts, which `cwrap wrkunbind` must leave alone
-    write_state(os.path.join(podman_sessions_dir(ctx), name + ".json"),
-                json.dumps({"own": sorted(set(resolve_through_links(m.dst, info["links"])
-                                              for m in info["own_mounts"]))}))
+    write_session_record(ctx, name, kind, info)
     debug(shjoin(argv))
     sys.stdout.flush()
     sys.stderr.flush()
@@ -2431,9 +2472,7 @@ class PodmanInstance:
                                        name=name, root=root, extra_ops=podman_instance_ops(ctx),
                                        ipc=self.helper)
         podman_make_skeleton(ctx, info["skeleton"], root)
-        write_state(os.path.join(podman_sessions_dir(ctx), name + ".json"),
-                    json.dumps({"own": sorted(set(resolve_through_links(m.dst, info["links"])
-                                                  for m in info["own_mounts"]))}))
+        write_session_record(ctx, name, "gui", info)
         debug(shjoin(argv))
         self.worker = name
         proc = subprocess.Popen(argv, pass_fds=tuple(pass_fds) + tuple(self.locks), stdin=subprocess.DEVNULL)
@@ -5756,6 +5795,14 @@ def cmd_status(ctx):
         usage = slice_usage(ctx, prof) if (inst or active) else ""
         if usage:
             print("  %s: %s" % (unit_names(prof)[1], usage))
+        sessions = running_sessions(os.path.join(d, "sessions")) if (inst or active) else []
+        if sessions:
+            print("  sandboxes now, with their own host directories (besides the live binds):")
+            for n, rec in sessions:
+                dirs = format_session_dirs(rec)
+                print("    %s%s" % (n, "" if dirs else ": none"))
+                for line in dirs:
+                    print("      " + line.rstrip())
         if relay:
             try:
                 spec = json.loads(ctx.host.read_file(os.path.join(forward_run_dir(ctx, prof), "spec.json")) or "[]")
