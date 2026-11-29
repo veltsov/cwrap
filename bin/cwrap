@@ -86,9 +86,6 @@ DEFAULT_CONFIG = """
 [general]
 # profile used when neither --profile nor $CWRAP_PROFILE is given (honoured in group.ini and cwrap.ini)
 profile = default
-# local disks for the whole sandbox base when the home is on NFS (first usable one wins); FUSE
-# mounts and podman storage must not be on NFS
-local_candidates = /l/$USER /var/tmp/$USER
 
 [profile]
 # no: this profile does not include ~/.config/cwrap/cwrap.ini (only group.ini and the profile file)
@@ -98,9 +95,12 @@ include_user_config = yes
 ask_keyring_password = no
 
 [sandbox]
-# where the sandboxes are stored: auto = ~/cwrap, or local disk ([general] local_candidates) when
-# the home is on NFS; each profile gets <base>/<profile>/
+# where the sandboxes are stored: auto = ~/cwrap, or local disk (local_candidates) when the home is
+# on NFS; each profile gets <base>/<profile>/
 base = auto
+# local disks for the whole sandbox base when the home is on NFS (first usable one wins); FUSE
+# mounts and podman storage must not be on NFS
+local_candidates = /l/$USER /var/tmp/$USER
 # sandbox home, /tmp and /var: a path relative to <base>/<profile>, an absolute path, or tmpfs
 # (tmp and var only). Two running profiles may never share them.
 home = home
@@ -218,9 +218,6 @@ for _sec in _cp.sections():
         KNOWN_KEYS[_sec] = set(_cp[_sec].keys())
 del _cp, _sec
 
-# renamed keys: (old section, old key) -> (section, key). The old name is still read, with a note.
-RENAMED_KEYS = {("sandbox", "local_candidates"): ("general", "local_candidates")}
-
 
 # ---------------------------------------------------------------------------------------------------
 # messages
@@ -291,13 +288,6 @@ class Config:
             dst = self.data.setdefault(s, {})
             for key, value in cp.items(sec, raw=True):
                 k = key.strip() if s in FREEFORM else key.strip().lower()
-                if (s, k) in RENAMED_KEYS:
-                    ns, nk = RENAMED_KEYS[(s, k)]
-                    self.problems.append("%s: [%s] %s is now [%s] %s (still read; please rename)"
-                                         % (source, s, k, ns, nk))
-                    self.data.setdefault(ns, {})[nk] = value.strip()
-                    self.origin[(ns, nk)] = source
-                    continue
                 if s not in FREEFORM and s not in KNOWN_KEYS:
                     self.problems.append("%s: unknown section [%s]" % (source, sec))
                 elif s in KNOWN_KEYS and k not in KNOWN_KEYS[s]:
@@ -596,7 +586,7 @@ def resolve_sandbox_base(cfg, host, profile):
     if value and value != "auto":
         return SandboxPaths(os.path.abspath(expand_value(value, host)), profile, "configured", cfg, host)
     if host.is_network_fs(host.home):
-        for cand in cfg.get("general", "local_candidates", "").split():
+        for cand in cfg.get("sandbox", "local_candidates", "").split():
             c = expand_value(cand, host)
             if c and host.can_create_dir(c) and not host.is_network_fs(c if os.path.exists(c)
                                                                          else os.path.dirname(c)):
@@ -604,8 +594,8 @@ def resolve_sandbox_base(cfg, host, profile):
                                     "home is on %s; using local disk %s" % (host.fs_type(host.home), c),
                                     cfg, host)
         return SandboxPaths(os.path.join(host.home, PROG), profile,
-                            "home is on %s but no local candidate is writable ([general] local_candidates = %s)"
-                            % (host.fs_type(host.home), cfg.get("general", "local_candidates", "")),
+                            "home is on %s but no local candidate is writable ([sandbox] local_candidates = %s)"
+                            % (host.fs_type(host.home), cfg.get("sandbox", "local_candidates", "")),
                             cfg, host)
     return SandboxPaths(os.path.join(host.home, PROG), profile, "home is on local disk", cfg, host)
 
@@ -3585,13 +3575,42 @@ def latest_app(app, codename=None):
 GUI_TREE_DROP = ("etc/shadow", "etc/shadow-", "etc/gshadow", "etc/gshadow-", "var/cache/debconf/passwords.dat")
 
 
-def extract_rootfs_tar(path, dest):
+class Progress:
+    """Progress of a long step on stderr: one updating line on a terminal, else a line per 25%."""
+
+    def __init__(self, label, total):
+        self.label, self.total, self.shown, self.tty = label, max(total, 1), -1, sys.stderr.isatty()
+        self.last = 0.0
+
+    def update(self, done, force=False):
+        pct = min(100, int(done * 100 / self.total))
+        if self.tty:
+            now = time.time()
+            if force or (pct != self.shown and now - self.last >= 0.2):
+                self.last, self.shown = now, pct
+                sys.stderr.write("\r%s: %3d%% (%d of %d MB)" % (self.label, pct, done >> 20, self.total >> 20))
+                sys.stderr.flush()
+        elif pct // 25 > self.shown // 25 or (force and pct != self.shown):
+            self.shown = pct
+            print("%s: %d%%" % (self.label, pct), file=sys.stderr)
+
+    def done(self):
+        self.update(self.total, force=True)
+        if self.tty:
+            sys.stderr.write("\n")
+
+
+def extract_rootfs_tar(path, dest, label=None):
     """Unpack a container's exported root into dest (new), as plain files of the caller, readable by
-    everyone (the install is shared): no devices, no set-id bits, no password files."""
+    everyone (the install is shared): no devices, no set-id bits, no password files. label: show
+    progress under that name."""
     os.mkdir(dest, 0o755)
     real = os.path.realpath(dest)
+    prog = Progress(label, os.path.getsize(path)) if label else None
     with tarfile.open(path) as tf:
         for m in tf:
+            if prog:
+                prog.update(m.offset_data + m.size)
             name = os.path.normpath(m.name.lstrip("/"))
             if name in ("", ".") or name == ".." or name.startswith("../"):
                 continue
@@ -3604,20 +3623,14 @@ def extract_rootfs_tar(path, dest):
                 m.linkname = os.path.normpath(m.linkname.lstrip("/"))
                 if m.linkname.startswith("..") or m.linkname in GUI_TREE_DROP:
                     continue
-            m.mode = (m.mode & 0o777) | 0o600 | (0o100 if m.isdir() else 0)
+            # the final mode at once (a second pass over the tree is slow on a network share)
+            m.mode = 0o755 if m.isdir() or m.mode & 0o111 else 0o644
             if hasattr(tarfile, "tar_filter"):
                 tf.extract(m, dest, filter="tar")
             else:
                 tf.extract(m, dest)
-    for d, dirs, files in os.walk(dest):
-        for n in dirs + files:
-            p = os.path.join(d, n)
-            st = os.lstat(p)
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            mode = stat.S_IMODE(st.st_mode) & 0o755
-            mode |= 0o755 if stat.S_ISDIR(st.st_mode) else (0o644 | (0o111 if mode & 0o111 else 0))
-            os.chmod(p, mode)
+    if prog:
+        prog.done()
 
 
 GUI_IMAGE = "localhost/cwrap-gui"
@@ -3675,11 +3688,12 @@ def build_gui_tree(ctx, dest, version, xpra_version, build=True):
         if not cid:
             raise CwrapError("podman create %s failed: %s" % (ref, err.strip()))
         tar = os.path.join(work, "rootfs.tar")
+        info("exporting the GUI image")
         rc, _, err = host.run(["podman", "export", "-o", tar, cid], timeout=1800)
         if rc != 0:
             raise CwrapError("podman export failed: %s" % err.strip())
-        info("unpacking the GUI tree")
-        extract_rootfs_tar(tar, dest)
+        info("unpacking the GUI tree into %s" % dest)
+        extract_rootfs_tar(tar, dest, label="cwrap: unpacking")
         for need in ("usr/bin/xpra", "usr/bin/Xvfb", "usr/bin/xauth", "bin/bash"):
             if not os.path.lexists(os.path.join(dest, need)):
                 raise CwrapError("the GUI tree from %s has no %s" % (ref, need))

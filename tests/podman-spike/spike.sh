@@ -31,7 +31,7 @@ RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 # /tmp and /wrk on the disk base ($B).
 # Nothing of the base stays on NFS (FUSE unmounts there are unreliable; podman storage must be
 # local): when the home is on a network filesystem, the WHOLE base moves to the first usable local
-# candidate, as cwrap's (and csbx's) [general] local_candidates = /l/$USER /var/tmp/$USER.
+# candidate, as cwrap's (and csbx's) [sandbox] local_candidates = /l/$USER /var/tmp/$USER.
 is_netfs() { case "$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" in nfs*|cifs|smb*|afs|ceph|glusterfs|fuse.sshfs|lustre|gpfs|beegfs) return 0;; esac; return 1; }
 local_base() {
     if [ -n "${SPIKE_BASE:-}" ]; then echo "$SPIKE_BASE"; return; fi

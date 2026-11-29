@@ -1,11 +1,9 @@
 # Group defaults for cwrap. Copy to <install>/group.ini (next to bin/, not in git) and edit.
 # Users override any value in ~/.config/cwrap/cwrap.ini.
 
-[general]
+[sandbox]
 # local disks for the whole sandbox base when home directories are on NFS (first usable one wins)
 local_candidates = /l/$USER /var/tmp/$USER
-
-[sandbox]
 # what runs the sandboxes: bwrap, or podman (experimental; needs `cwrap admin fetch gui` for GUI apps)
 # runtime = podman
 

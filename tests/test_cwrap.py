@@ -625,7 +625,7 @@ class PodmanLiveBindTest(PodmanTest):
 
 
 class LocalBaseTest(Base):
-    """[general] local_candidates: the whole sandbox base leaves an NFS home (as in csbx)."""
+    """[sandbox] local_candidates: the whole sandbox base leaves an NFS home (as in csbx)."""
 
     class NfsHomeHost(FakeHost):
         def fs_type(self, path):
@@ -637,21 +637,14 @@ class LocalBaseTest(Base):
         cfg._merge_text(text, "group.ini")
         return cw.resolve_sandbox_base(cfg, host, "default"), cfg
 
-    def test_general_local_candidates(self):
+    def test_local_candidates(self):
         local = self.mkdir("l")
-        sbx, cfg = self.resolve("[general]\nlocal_candidates = /nonexistent/x %s\n" % local)
+        sbx, cfg = self.resolve("[sandbox]\nlocal_candidates = /nonexistent/x %s\n" % local)
         self.assertEqual(sbx.base, os.path.join(local, "cwrap"))
         self.assertEqual(cfg.problems, [])
 
-    def test_old_sandbox_key_still_read(self):
-        local = self.mkdir("l")
-        sbx, cfg = self.resolve("[sandbox]\nlocal_candidates = %s\n" % local)
-        self.assertEqual(sbx.base, os.path.join(local, "cwrap"))
-        self.assertEqual(cfg.origin[("general", "local_candidates")], "group.ini")
-        self.assertTrue(any("is now [general] local_candidates" in p for p in cfg.problems))
-
     def test_no_usable_candidate_stays_in_home(self):
-        sbx, _ = self.resolve("[general]\nlocal_candidates = /nonexistent/x\n")
+        sbx, _ = self.resolve("[sandbox]\nlocal_candidates = /nonexistent/x\n")
         self.assertTrue(sbx.base.startswith(os.path.join(self.tmp, "realhome")))
         self.assertIn("/nonexistent/x", sbx.reason)
 

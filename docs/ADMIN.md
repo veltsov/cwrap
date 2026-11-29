@@ -97,7 +97,7 @@ settings and their meaning are listed with comments in `config/cwrap.ini.example
 `cwrap config show`. The ones a group typically sets:
 
 ```ini
-[general]
+[sandbox]
 local_candidates = /l/$USER /var/tmp/$USER   ; local disks for the sandbox base when homes are on NFS
 
 [links]
