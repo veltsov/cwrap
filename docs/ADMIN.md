@@ -354,11 +354,20 @@ tests/verify-host.sh --gui       # also the GUI instance (an xpra tray icon appe
 tests/verify-host.sh --runtime bwrap   # the other runtime than the configured one
 ```
 
-`verify-host.sh` uses a scratch profile with a fake home under `~/.cache`; it does not touch the
-user's profiles or keyring and removes everything at the end. Under podman it also checks the
-isolated network, live binds without host mounts, and the three GUI containers (what each one can
-reach, and that a lost xpra client is restarted). Run it on each new distribution release and after
-larger cwrap changes. The unit tests (`python3 -m unittest tests/test_cwrap.py`) need
+`verify-host.sh` uses a scratch profile with a fake home, its own sandbox base and podman's own
+storage, all in one scratch directory under `~/.cache` that is removed at the end. It does not
+touch the user's profiles, keyring or podman storage.
+- **Home on NFS:** the scratch directory goes to the first usable `[sandbox] local_candidates`
+  disk. If none is usable, it stops: give a local directory with `--scratch DIR`, or accept NFS
+  with `--allow-nfs`.
+- **Podman:** before the checks it sets up the scratch storage (timed) and stops unless podman
+  really uses it.
+- **Log:** each run leaves `~/cwrap-verify-HOST-DATE.log` with the output and the details for a
+  failure (versions, filesystems, podman, configuration, the GUI instance's logs).
+
+Under podman it also checks the isolated network, live binds without host mounts, and the three GUI
+containers (what each one can reach, and that a lost xpra client is restarted). Run it on each new
+distribution release and after larger cwrap changes. The unit tests (`python3 -m unittest tests/test_cwrap.py`) need
 no sandbox at all.
 
 ## When users report problems

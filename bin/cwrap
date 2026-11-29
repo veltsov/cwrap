@@ -78,7 +78,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_runtime", "_base"]
+            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_runtime", "_base", "_local_candidates"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -5774,6 +5774,11 @@ def main(argv=None):
         c = args.cmd
         if c == "_runtime":
             print(ctx.runtime())                 # for install.sh
+            return 0
+        if c == "_local_candidates":
+            # for verify-host.sh: [sandbox] local_candidates, expanded, one per line
+            for cand in cfg.get("sandbox", "local_candidates", "").split():
+                print(expand_value(cand, host))
             return 0
         if c == "_base":
             # for install.sh and verify-host.sh: "auto|configured BASE" (auto: resolved now, e.g. a

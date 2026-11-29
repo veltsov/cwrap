@@ -2,18 +2,21 @@
 # cwrap end-to-end check on a real computer: does the sandbox isolate what it should, and do the
 # pieces work together? Run it after installing cwrap on a new machine or OS release.
 #
-#   tests/verify-host.sh [--gui] [--keep] [--runtime podman|bwrap]
+#   tests/verify-host.sh [--gui] [--keep] [--runtime podman|bwrap] [--scratch DIR] [--allow-nfs]
 #
-#   --gui      also start a GUI instance (needs a graphical session: an xpra tray icon appears for
-#              a few seconds; no app windows open)
-#   --keep     keep the scratch directory (for debugging)
-#   --runtime  check this runtime (default: the one the installation's configuration chooses)
+#   --gui        also start a GUI instance (needs a graphical session: an xpra tray icon appears
+#                for a few seconds; no app windows open)
+#   --keep       keep the scratch directory (for debugging)
+#   --runtime    check this runtime (default: the one the installation's configuration chooses)
+#   --scratch DIR  make the scratch directory in DIR (default: ~/.cache, or with ~/.cache on a
+#                network filesystem the first usable [sandbox] local_candidates disk)
+#   --allow-nfs  run on a network filesystem when no local disk is found (slow; podman may time out)
 #
 # Nothing of yours is used or changed: the checks run in a throwaway profile "verify" with its own
-# config dir and a fake home ($T/home) in a scratch directory under ~/.cache, and its own sandbox
-# base in a scratch directory .verify.XXXXXX next to your sandboxes (where cwrap keeps them: a local
-# disk when your home is on NFS). Both are removed at the end. The sandbox keyring password goes to
-# a file there, not to your keyring. Exit status: 0 when no check failed (warnings are allowed).
+# config dir, a fake home, its own sandbox base and podman's own storage (not yours: its own
+# storage.conf points into the scratch directory), all in one scratch directory that is removed at
+# the end. The sandbox keyring password goes to a file there, not to your keyring.
+# Exit status: 0 when no check failed (warnings are allowed).
 #
 # Each run leaves one text file ~/cwrap-verify-HOST-DATE.log: the output, then the details needed
 # to look into a failure (versions, filesystems, podman's storage, configuration, the logs of the
@@ -23,6 +26,8 @@ set -u
 gui=no
 keep=no
 runtime=""
+scratch=""
+allow_nfs=no
 orig_args=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -30,7 +35,9 @@ while [ $# -gt 0 ]; do
         --keep) keep=yes ;;
         --runtime) runtime="${2:-}"; shift
                    case "${runtime}" in podman|bwrap) ;; *) echo "--runtime: podman or bwrap" >&2; exit 2 ;; esac ;;
-        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --scratch) scratch="${2:-}"; shift; [ -n "${scratch}" ] || { echo "--scratch DIR" >&2; exit 2; } ;;
+        --allow-nfs) allow_nfs=yes ;;
+        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -57,35 +64,68 @@ log="${real_home}/cwrap-verify-$(hostname -s)-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "${log}")) 2>&1
 
 # --- scratch environment ------------------------------------------------------------------------------
-# the scratch sandbox base goes where cwrap keeps your sandboxes (a local disk when your home is on
-# NFS), so the checks see the same filesystem as your own profiles
-user_base="$("${cwrap}" _base 2>/dev/null)"; user_base="${user_base#* }"
-[ -n "${user_base}" ] || user_base="${real_home}/cwrap"
-mkdir -p "${user_base}" && B_made="$(mktemp -d "${user_base}/.verify.XXXXXX")" || exit 2
-case "${B_made}" in
-    "${user_base}"/.verify.??????) ;;
-    *) echo "unexpected scratch directory ${B_made}" >&2; exit 2 ;;
-esac
-B="$(readlink -f "${B_made}")"
-mkdir -p "${real_home}/.cache"
-T="$(mktemp -d "${real_home}/.cache/cwrap-verify.XXXXXX")" || exit 2
+is_netfs() {
+    case "$(stat -f -c %T "$1" 2>/dev/null)" in
+        nfs*|cifs|smb*|fuse.sshfs|afs|lustre|gpfs|ceph|9p) return 0 ;;
+    esac
+    return 1
+}
+if [ -n "${scratch}" ]; then
+    mkdir -p "${scratch}" || exit 2
+    parent="$(readlink -f "${scratch}")"
+    if is_netfs "${parent}" && [ "${allow_nfs}" != yes ]; then
+        echo "--scratch ${scratch} is on a network filesystem: use a local disk, or add --allow-nfs" >&2
+        exit 2
+    fi
+else
+    parent="${real_home}/.cache"
+    mkdir -p "${parent}" || exit 2
+    if is_netfs "${parent}"; then
+        # as cwrap does for the sandboxes: the first usable local disk of [sandbox] local_candidates
+        found=""
+        while IFS= read -r c; do
+            [ -n "${c}" ] || continue
+            if mkdir -p "${c}" 2>/dev/null && [ -w "${c}" ] && ! is_netfs "${c}"; then found="${c}"; break; fi
+        done < <("${cwrap}" _local_candidates 2>/dev/null)
+        if [ -n "${found}" ]; then
+            parent="$(readlink -f "${found}")"
+        elif [ "${allow_nfs}" != yes ]; then
+            echo "~/.cache is on a network filesystem and no [sandbox] local_candidates disk is usable" >&2
+            echo "($("${cwrap}" _local_candidates 2>/dev/null | tr '\n' ' ')): give a local directory with" >&2
+            echo "--scratch DIR, or run on the network filesystem with --allow-nfs" >&2
+            exit 2
+        fi
+    fi
+fi
+T="$(mktemp -d "${parent}/cwrap-verify.XXXXXX")" || exit 2
 case "${T}" in
-    "${real_home}"/.cache/cwrap-verify.??????) ;;
+    "${parent}"/cwrap-verify.??????) ;;
     *) echo "unexpected scratch directory ${T}" >&2; exit 2 ;;
 esac
 T_made="${T}"
 T="$(readlink -f "${T}")"          # cwrap works with real paths (~/.cache may be a symlink)
-# podman keeps its storage in your data directory and reads its settings from ~/.config/containers:
-# the fake home and config directory must not change that (a new, empty storage, on NFS with an NFS
-# home, makes the first container starts slow enough for doctor's checks to time out). Podman must
-# find its settings in their usual place: a storage.conf given in CONTAINERS_STORAGE_CONF counts as
-# the system's, whose storage path rootless podman ignores.
-real_config="${XDG_CONFIG_HOME:-${real_home}/.config}"
-export XDG_DATA_HOME="${XDG_DATA_HOME:-${real_home}/.local/share}"
-mkdir -p "${T}/config"
-[ -d "${real_config}/containers" ] && ln -s "${real_config}/containers" "${T}/config/containers"
+B="${T}/base"
+
+# podman: its own storage in the scratch directory, never yours. The fake config directory has a
+# storage.conf of its own (podman reads it from there, with its storage path), the run root and
+# podman's temporary directory are on the runtime tmpfs (short paths; its own pause process).
+P_made=""
+if command -v podman >/dev/null; then
+    P_made="$(mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap-verify.XXXXXX")" || exit 2
+    case "${P_made}" in
+        */cwrap-verify.??????) ;;
+        *) echo "unexpected scratch directory ${P_made}" >&2; exit 2 ;;
+    esac
+    mkdir -p "${T}/config/containers" "${T}/storage"
+    printf '[storage]\ngraphroot = "%s"\nrunroot = "%s"\n' "${T}/storage" "${P_made}/run" \
+        > "${T}/config/containers/storage.conf"
+    printf '[engine]\ntmp_dir = "%s"\n' "${P_made}/tmp" > "${T}/config/containers/containers.conf"
+fi
+unset CONTAINERS_CONF CONTAINERS_STORAGE_CONF CONTAINERS_REGISTRIES_CONF REGISTRIES_CONFIG_PATH \
+      CONTAINER_HOST CONTAINER_CONNECTION
 export XDG_CONFIG_HOME="${T}/config"
 export HOME="${T}/home"
+export XDG_DATA_HOME="${HOME}/.local/share"
 export SSH_AUTH_SOCK="/cwrap-verify-leak"           # must not reach the sandbox
 mkdir -p "${HOME}/.ssh" "${HOME}/proj" "${XDG_CONFIG_HOME}/cwrap/profiles" "${T}/live" "${T}/live2"
 echo "host secret" > "${HOME}/.ssh/id_verify"
@@ -121,13 +161,12 @@ diagnostics() {   # appended to the log (not shown)
     grep -E '^PRETTY_NAME' /etc/os-release; uname -srm
     id; echo "subuid: $(grep "^$(id -un):" /etc/subuid 2>/dev/null || echo none)"
     sec "filesystems"
-    for d in "${real_home}" "${T}" "${B}" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" "${XDG_DATA_HOME}"; do
+    for d in "${real_home}" "${T}" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; do
         printf '%-12s %s\n' "$(stat -f -c %T "${d}" 2>/dev/null)" "${d}"
     done
     sec "podman"
     podman version 2>&1 | head -12
-    echo "XDG_DATA_HOME=${XDG_DATA_HOME}, settings: $(ls -d "${real_config}"/containers/*.conf 2>/dev/null | tr '\n' ' ')"
-    [ -f "${real_config}/containers/storage.conf" ] && grep -v '^\s*#' "${real_config}/containers/storage.conf" | grep .
+    echo "(the scratch storage of these checks, not yours)"
     timeout 60 podman info --format 'graphroot {{.Store.GraphRoot}} ({{.Store.GraphDriverName}})
 runroot {{.Store.RunRoot}}
 oci runtime {{.Host.OCIRuntime.Name}} {{.Host.OCIRuntime.Version}}
@@ -137,8 +176,9 @@ cgroup manager {{.Host.CgroupManager}}' 2>&1
     g="$(timeout 60 podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
     [ -n "${g}" ] && echo "graphroot filesystem: $(stat -f -c %T "${g}" 2>/dev/null)"
     podman ps -a --format '{{.Names}} {{.Status}} {{.Labels}}' 2>&1 | grep -i cwrap | head -20
-    sec "cwrap _base, config"
-    cw _base 2>&1; cw config show 2>&1
+    show "${T}/podman-init.log"
+    sec "cwrap config"
+    cw config show 2>&1
     sec "cwrap --dry-run run true"
     (cd "${HOME}" && cw --dry-run run true 2>&1)
     show "${T}/init.log" "${T}/doctor.log" "${T}/probe.log" "${T}/gui.log"
@@ -159,22 +199,43 @@ cleanup() {
     diagnostics "${orig_args[@]+"${orig_args[@]}"}" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >> "${log}"
     echo "log: ${log}"
     if [ "${keep}" = yes ]; then
-        echo "scratch directories kept: ${T} ${B}"
-    elif [ "${rt:-}" = podman ]; then
-        # files the sandboxes made under subordinate ids (if any) need podman's namespace to remove
-        HOME="${real_home}" podman unshare rm -rf "${T_made}/" "${B_made}/" 2>/dev/null ||
-            HOME="${real_home}" rm -rf "${T_made}/" "${B_made}/"
-    else
-        HOME="${real_home}" rm -rf "${T_made}/" "${B_made}/"
+        echo "scratch directory kept: ${T} ${P_made}"
+        return
     fi
+    if [ -n "${P_made}" ]; then
+        # files the sandboxes made under subordinate ids (and podman's storage) need podman's
+        # namespace to remove; then end the scratch storage's own pause process
+        podman unshare rm -rf "${T_made}/" 2>/dev/null
+        pp="$(cat "${P_made}/tmp/pause.pid" 2>/dev/null)"
+        [ -n "${pp}" ] && kill "${pp}" 2>/dev/null
+        podman unshare rm -rf "${P_made}/" 2>/dev/null
+        rm -rf "${P_made}/" 2>/dev/null
+    fi
+    rm -rf "${T_made}/"
 }
 trap cleanup EXIT
 
 rt="$(cw _runtime 2>/dev/null)"
-echo "cwrap: $("${cwrap}" version 2>/dev/null), runtime ${rt:-?}   scratch: ${T}, sandbox base ${B}"
+echo "cwrap: $("${cwrap}" version 2>/dev/null), runtime ${rt:-?}   scratch: ${T} ($(stat -f -c %T "${T}"))"
 
 # --- setup ------------------------------------------------------------------------------------------------
 section "setup"
+if [ "${rt}" = podman ]; then
+    # podman sets up the scratch storage at its first command; do it here, timed, and make sure it
+    # is the scratch one before any check runs a container
+    t0=$(date +%s)
+    if timeout 300 podman info >"${T}/podman-init.log" 2>&1 && timeout 120 podman unshare true >>"${T}/podman-init.log" 2>&1; then
+        g="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
+        r="$(podman info --format '{{.Store.RunRoot}}' 2>/dev/null)"
+        case "${g}|${r}" in
+            "${T}/storage|${P_made}/run") ok "podman's scratch storage set up ($(( $(date +%s) - t0 ))s; $(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null))" ;;
+            *) bad "podman would use other storage (${g}, ${r}), not the scratch one: stopping"; exit 1 ;;
+        esac
+    else
+        bad "podman could not set up the scratch storage:"; tail -5 "${T}/podman-init.log" | sed 's/^/        /'
+        exit 1
+    fi
+fi
 if cw init >"${T}/init.log" 2>&1; then
     ok "cwrap init (sandbox home, identity files)"
 else
@@ -263,21 +324,35 @@ esac
 # --- live binds -------------------------------------------------------------------------------------------
 section "live binds"
 if [ "${rt}" = podman ]; then
-    # injected into the running containers: no bindfs, nothing mounted on the host
-    cw --no-cwd run sh -c "for i in \$(seq 50); do [ -e '/wrk${T}/live/hello' ] && [ -e '${T}/live/hello' ] && exit 0; sleep 0.2; done; exit 1" \
-        >/dev/null 2>&1 &
+    # injected into the running containers: no bindfs, nothing mounted on the host. A directory
+    # gets its own path too unless it is in a system directory (e.g. a scratch dir under /var/tmp)
+    cw --no-cwd run sh -c "for i in \$(seq 50); do [ -e '/wrk${T}/live/hello' ] && break; sleep 0.2; done; sleep 0.5
+        [ -e '/wrk${T}/live/hello' ] || exit 1; [ -e '${T}/live/hello' ] && echo own; exit 0" \
+        >"${T}/waiter.out" 2>/dev/null &
     waiter=$!
     sleep 1
-    if cw wrkbind "${T}/live" >/dev/null 2>&1 && wait "${waiter}"; then
-        ok "cwrap wrkbind: a directory appears in an already running sandbox, at /wrk/<path> and its own path"
+    cw wrkbind "${T}/live" >/dev/null 2>&1
+    own=no
+    cw wrkbind 2>/dev/null | grep -q "\[own+wrk\] ${T}/live\$" && own=yes
+    if wait "${waiter}"; then
+        if [ "${own}" = yes ] && grep -qx own "${T}/waiter.out"; then
+            ok "cwrap wrkbind: a directory appears in an already running sandbox, at /wrk/<path> and its own path"
+        elif [ "${own}" = yes ]; then
+            bad "cwrap wrkbind: the directory appeared under /wrk, but not at its own path"
+        else
+            ok "cwrap wrkbind: a directory appears in an already running sandbox at /wrk/<path> (${T} is in a system directory: no own path)"
+        fi
     else
         bad "cwrap wrkbind: the directory did not appear in the running sandbox"
     fi
     grep -q "${T}/live" /proc/self/mountinfo && bad "a live bind is mounted on the host" || ok "nothing mounted on the host for live binds"
-    cw status 2>/dev/null | grep -q "\[own+wrk\] ${T}/live\$" && ok "cwrap status lists it as [own+wrk]" || bad "cwrap status: $(cw status 2>&1 | grep live)"
-    check "a sandbox started later gets it too" inside cat "${T}/live/hello"
+    label="$([ "${own}" = yes ] && echo "\[own+wrk\] ${T}/live" || echo "\[wrk\] *\/wrk${T}/live")"
+    cw status 2>/dev/null | grep -q "${label}\$" && ok "cwrap status lists it as $(echo "${label}" | cut -d' ' -f1 | tr -d '\\')" ||
+        bad "cwrap status: $(cw status 2>&1 | grep live)"
+    owncheck() { [ "${own}" = yes ] && echo "$1" || echo true; }
+    check "a sandbox started later gets it too" inside sh -c "cat '/wrk${T}/live/hello' && $(owncheck "cat '${T}/live/hello'")"
     cw wrkbind --ro "${T}/live2" >/dev/null 2>&1
-    check "a --ro live bind is read-only" inside sh -c "test -e '${T}/live2/hello' && ! touch '${T}/live2/x' 2>/dev/null && ! touch '/wrk${T}/live2/x' 2>/dev/null"
+    check "a --ro live bind is read-only" inside sh -c "test -e '/wrk${T}/live2/hello' && ! touch '/wrk${T}/live2/x' 2>/dev/null && $(owncheck "! touch '${T}/live2/x' 2>/dev/null")"
     check "/wrk is read-only inside" inside sh -c '! touch /wrk/x 2>/dev/null'
     cw wrkunbind --all >/dev/null 2>&1
     [ -z "$(cw wrkbind 2>/dev/null | grep '\[wrk\]\|\[own+wrk\]')" ] && ok "cwrap wrkunbind --all" || bad "binds left after wrkunbind --all"
@@ -359,7 +434,9 @@ if [ "${gui}" = yes ]; then
             for _ in $(seq 40); do new="$(ctr xpra-client)"; [ -n "${new}" ] && [ "${new}" != "${client}" ] && break; sleep 0.5; done
             [ -n "${new}" ] && [ "${new}" != "${client}" ] && ok "a lost xpra client is restarted (${new})" || bad "the xpra client was not restarted"
         fi
-        if [ "${rt}" = podman ] || command -v bindfs >/dev/null; then
+        if [ "${own:-yes}" = no ]; then
+            warn "not checked: a directory joining the GUI instance at its own path (${T} is in a system directory)"
+        elif [ "${rt}" = podman ] || command -v bindfs >/dev/null; then
             out="$(cd "${T}/live2" && cw --gui run sh -c 'pwd; cat hello' 2>/dev/null)"
             [ "${out}" = "$(printf '%s\nlive bind 2' "${T}/live2")" ] &&
                 ok "a directory joins the running GUI instance at its own path" || bad "directory not at its own path in the GUI instance: ${out}"
