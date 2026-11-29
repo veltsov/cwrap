@@ -3,7 +3,7 @@
 
 Run `cwrap help` for usage. Python 3.8+ standard library only.
 
-Design notes (see docs/PLAN.md and docs/HANDOVER.md):
+Design notes (see docs/ADMIN.md and docs/SECURITY.md; ideas for later in docs/FUTURE.md):
   * The sandbox is the host system itself: /usr and /etc are bound read-only, there is no OS image.
   * It has its own persistent home (mounted at the same path as the real $HOME), its own /tmp
     (persistent on disk by default), and a private /run.
