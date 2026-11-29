@@ -57,9 +57,11 @@ The installer
    computer needs no xpra: it comes with the installation.
 2. checks that the sandbox can run (rootless podman; the message says what is missing),
 3. links the `cwrap` command into `~/.local/bin` (or `~/bin`),
-4. runs `cwrap init`: creates your configuration file and the sandbox home, generates an SSH key
-   for the sandbox and installs Claude Code into the sandbox home,
-5. adds **Claude (cwrap)**, **VS Code (cwrap)** and **Firefox (cwrap)** to your application menu.
+4. writes where your sandboxes are stored to your configuration file (`~/cwrap`, or a local disk
+   such as `/l/$USER/cwrap` when your home is on NFS; `--cwrap-base` to choose), so they stay there,
+5. runs `cwrap init`: creates the sandbox home, generates an SSH key for the sandbox and installs
+   Claude Code into the sandbox home,
+6. adds **Claude (cwrap)**, **VS Code (cwrap)** and **Firefox (cwrap)** to your application menu.
 
 Options (all can be changed later with `cwrap config set`, see [Configuration](#configuration)):
 

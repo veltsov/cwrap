@@ -10,9 +10,10 @@
 #   --runtime  check this runtime (default: the one the installation's configuration chooses)
 #
 # Nothing of yours is used or changed: the checks run in a throwaway profile "verify" with its own
-# config dir, a fake home ($T/home) and its own sandbox base, all in a scratch directory under
-# ~/.cache that is removed at the end. The sandbox keyring password goes to a file there, not to
-# your keyring. Exit status: 0 when no check failed (warnings are allowed).
+# config dir and a fake home ($T/home) in a scratch directory under ~/.cache, and its own sandbox
+# base in a scratch directory .verify.XXXXXX next to your sandboxes (where cwrap keeps them: a local
+# disk when your home is on NFS). Both are removed at the end. The sandbox keyring password goes to
+# a file there, not to your keyring. Exit status: 0 when no check failed (warnings are allowed).
 
 set -u
 gui=no
@@ -45,6 +46,16 @@ section() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
 # --- scratch environment ------------------------------------------------------------------------------
 real_home="${HOME}"
+# the scratch sandbox base goes where cwrap keeps your sandboxes (a local disk when your home is on
+# NFS), so the checks see the same filesystem as your own profiles
+user_base="$("${cwrap}" _base 2>/dev/null)"; user_base="${user_base#* }"
+[ -n "${user_base}" ] || user_base="${real_home}/cwrap"
+mkdir -p "${user_base}" && B_made="$(mktemp -d "${user_base}/.verify.XXXXXX")" || exit 2
+case "${B_made}" in
+    "${user_base}"/.verify.??????) ;;
+    *) echo "unexpected scratch directory ${B_made}" >&2; exit 2 ;;
+esac
+B="$(readlink -f "${B_made}")"
 mkdir -p "${real_home}/.cache"
 T="$(mktemp -d "${real_home}/.cache/cwrap-verify.XXXXXX")" || exit 2
 case "${T}" in
@@ -63,7 +74,7 @@ echo "live bind" > "${T}/live/hello"
 echo "live bind 2" > "${T}/live2/hello"
 cat > "${XDG_CONFIG_HOME}/cwrap/profiles/verify.ini" <<EOF
 [sandbox]
-base = ${T}/base
+base = ${B}
 [claude]
 install = none
 [desktop]
@@ -88,18 +99,19 @@ cleanup() {
     cw wrkunbind --all >/dev/null 2>&1
     [ -n "${listeners}" ] && kill ${listeners} 2>/dev/null
     if [ "${keep}" = yes ]; then
-        echo "scratch directory kept: ${T}"
+        echo "scratch directories kept: ${T} ${B}"
     elif [ "${rt:-}" = podman ]; then
         # files the sandboxes made under subordinate ids (if any) need podman's namespace to remove
-        HOME="${real_home}" podman unshare rm -rf "${T_made}/" 2>/dev/null || HOME="${real_home}" rm -rf "${T_made}/"
+        HOME="${real_home}" podman unshare rm -rf "${T_made}/" "${B_made}/" 2>/dev/null ||
+            HOME="${real_home}" rm -rf "${T_made}/" "${B_made}/"
     else
-        HOME="${real_home}" rm -rf "${T_made}/"
+        HOME="${real_home}" rm -rf "${T_made}/" "${B_made}/"
     fi
 }
 trap cleanup EXIT
 
 rt="$(cw _runtime 2>/dev/null)"
-echo "cwrap: $("${cwrap}" version 2>/dev/null), runtime ${rt:-?}   scratch: ${T}"
+echo "cwrap: $("${cwrap}" version 2>/dev/null), runtime ${rt:-?}   scratch: ${T}, sandbox base ${B}"
 
 # --- setup ------------------------------------------------------------------------------------------------
 section "setup"
@@ -146,7 +158,7 @@ check "cwrap's host-side run directory is not visible (/run/cwrap holds only lib
 section "sharing"
 inside sh -c 'echo from-sandbox > written' && [ -f "${HOME}/proj/written" ] &&
     ok "current directory is mounted read-write at its own path" || bad "current directory is not shared"
-inside sh -c 'echo t > /tmp/cwrap-verify' && [ -f "${T}/base/verify/tmp/cwrap-verify" ] &&
+inside sh -c 'echo t > /tmp/cwrap-verify' && [ -f "${B}/verify/tmp/cwrap-verify" ] &&
     ok "/tmp is the profile's own persistent directory" || bad "/tmp is not the profile's directory"
 if inside getent hosts example.org >/dev/null; then ok "DNS works inside"; else warn "DNS lookup failed inside (no network here?)"; fi
 [ "$(cw --no-cwd --net none run sh -c 'tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " "' 2>/dev/null)" = lo ] &&

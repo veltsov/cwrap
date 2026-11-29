@@ -17,7 +17,8 @@
 #   --no-packages        only report missing packages, never install
 #   --no-menu            no application menu entries (later: cwrap menu install)
 #   --cwrap-base DIR     where cwrap keeps the sandboxes (homes, /tmp, state) instead of the automatic
-#                        choice (~/cwrap, or a local disk when your home is on NFS); in cwrap.ini
+#                        choice (~/cwrap, or a local disk when your home is on NFS). Either way it
+#                        is written to cwrap.ini, unless the group config sets it
 #   --default-home DIR   the sandbox home of the default profile, e.g. an existing sandbox home;
 #                        in ~/.config/cwrap/profiles/default.ini
 #   --clipboard MODE     clipboard between the sandbox and your desktop: both (default), to-sandbox,
@@ -332,7 +333,17 @@ fi
 
 # --- settings given on the command line ------------------------------------------------------------------
 
-[ -z "${cwrap_base}" ] || "${launcher}" config set sandbox.base "${cwrap_base}"
+if [ -n "${cwrap_base}" ]; then
+    "${launcher}" config set sandbox.base "${cwrap_base}"
+else
+    # the automatic choice is written down, so the sandboxes stay where they are even when the
+    # choice would change later (a local candidate disk missing for a while, a new group default)
+    base="$("${launcher}" _base 2>/dev/null)"
+    case "${base}" in
+        "auto "?*) "${launcher}" config set sandbox.base "${base#auto }" &&
+                   echo "sandbox base: ${base#auto } (in cwrap.ini; change with: cwrap config set sandbox.base DIR)" ;;
+    esac
+fi
 [ -z "${clipboard}" ] || "${launcher}" config set gui.clipboard "${clipboard}"
 case " ${pass[*]+"${pass[*]}"} " in
     *" --runtime "*) "${launcher}" config set sandbox.runtime "${runtime}" ;;
