@@ -208,6 +208,30 @@ starts with the first of them and keeps running in the background; the xpra tray
   GUI helper with the private display and the xpra server, and the xpra client, which alone can
   reach your display. `cwrap status` shows the instance as one.
 
+### Reaching a server on your computer (an MCP server, say)
+
+The sandbox has its own network, so `localhost` inside it is the sandbox's own: a server you run on
+your computer (an MCP server, Jupyter, a database) is not reachable from it. List the ports it may
+reach in `[forward]`:
+
+```ini
+[forward]
+8765 = 8765                    ; localhost:8765 in the sandbox -> localhost:8765 on your computer
+3000 = 127.0.0.1:3001          ; another port number on your computer
+9000 = server.example.org:443  ; another computer
+```
+
+Inside, the server then has the same address as outside, so Claude Code in the sandbox is set up
+with the same command, e.g. `claude mcp add --transport http NAME http://localhost:8765/mcp`.
+
+- Only the listed ports are reachable; everything else on your computer's `localhost` stays closed.
+  Anything in the sandbox can use these servers (and their tools).
+- Sandboxes started after a change get it; the GUI instance at its next start (`cwrap stop`).
+- `cwrap doctor` lists the forwards and says whether something answers there; it works with
+  `--net none` too.
+- Not needed with `[network] mode = host` (and the bwrap runtime), where `localhost` is your
+  computer's anyway.
+
 ### Clipboard
 
 By default copy and paste work in both directions. `cwrap config set gui.clipboard to-sandbox`
@@ -276,6 +300,9 @@ mode = off              ; on: NVIDIA and DRI devices in the sandbox (or cwrap --
 
 [network]
 mode = auto             ; isolated (podman default) | host: also localhost ports | none (or cwrap --net none)
+
+[forward]
+8765 = 8765             ; the sandbox's localhost:8765 reaches your computer's localhost:8765
 
 [systemd]
 MemoryMax = 8G          ; limits for everything of the profile together

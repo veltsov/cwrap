@@ -218,6 +218,21 @@ instance is a user service `cwrap-PROFILE.service`.
   cwrap starts it through the dynamic loader then (`lib/sandbox/keyring-daemon.sh`); it runs
   without locking its memory, as on Ubuntu.
 
+- **Port forwarding (`[forward]`)**, for an MCP server on the host, say. Two mechanisms, chosen per
+  port when a sandbox starts:
+  - **pasta `-T`** (podman 4.4 or newer with pasta): for targets on the host's loopback whose
+    service answers on both `127.0.0.1` and `::1`. pasta passes the sandbox's `127.0.0.1` to the
+    host's `127.0.0.1` and `::1` to `::1`; with a service on one of them only, a client that tries
+    `::1` first (`localhost` on RHEL) would get a reset connection.
+  - **cwrap's relay** for everything else (podman 3.4 with slirp4netns, `--net none`, other
+    addresses, single-family services): the user service `cwrap-PROFILE-forward.service`
+    (`lib/host/forward.py`) listens on Unix sockets in `$XDG_RUNTIME_DIR/cwrap/PROFILE/forward/`,
+    mounted read-only into the sandboxes at `/run/cwrap-forward`, and connects to the configured
+    targets only. In each container `lib/sandbox/forward.py`, started by `entry.sh` with the host's
+    `python3`, listens on `127.0.0.1` and `::1`. The service ends a minute after the profile's last
+    sandbox.
+  - `cwrap doctor` lists each port with its mechanism and whether its target answers;
+    `journalctl --user -u cwrap-PROFILE-forward` shows the relay's connections that failed.
 - **`--gpu`** gives the sandboxes the NVIDIA devices and `/dev/dri` (`--device`), with the
   driver libraries from the host's `/usr`, as with bwrap. CUDA works with and without
   subordinate ids. GUI apps still draw in software on the virtual display.

@@ -196,6 +196,7 @@ cleanup() {
         cw stop --force >/dev/null 2>&1
     fi
     cw wrkunbind --all >/dev/null 2>&1
+    systemctl --user stop cwrap-verify-forward.service >/dev/null 2>&1
     [ -n "${listeners}" ] && kill ${listeners} 2>/dev/null
     diagnostics "${orig_args[@]+"${orig_args[@]}"}" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >> "${log}"
     echo "log: ${log}"
@@ -374,6 +375,59 @@ else
     warn "bindfs is not installed: live binds not checked"
 fi
 
+# --- port forwarding ([forward], runtime podman) --------------------------------------------------------------
+fwd=no
+if [ "${rt}" = podman ]; then
+    section "port forwarding"
+    fetch='import sys, urllib.request
+try: print(urllib.request.urlopen(sys.argv[1], timeout=8).read().decode().strip())
+except Exception as e: print("error: %s" % e)'
+    serve() {   # serve ADDRESS PORT TEXT: a throwaway web server on the host
+        mkdir -p "${T}/www-$2"; echo "$3" > "${T}/www-$2/index.html"
+        python3 -m http.server --bind "$1" --directory "${T}/www-$2" "$2" >/dev/null 2>&1 &
+        listeners="${listeners} $!"
+    }
+    pl=$((20000 + RANDOM % 10000)); pl2=$((pl + 1)); px=$((pl + 2)); pr=$((pl + 3)); pv=$((pl + 4))
+    lan="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+    serve 127.0.0.1 "${pl}" forwarded-local          # on both loopback addresses: pasta can take it
+    python3 -m http.server --bind ::1 --directory "${T}/www-${pl}" "${pl}" >/dev/null 2>&1 &
+    listeners="${listeners} $!"
+    serve 127.0.0.1 "${pv}" forwarded-v4only         # 127.0.0.1 only: cwrap's relay
+    serve 127.0.0.1 "${px}" not-forwarded
+    [ -n "${lan}" ] && serve "${lan}" "${pr}" forwarded-remote
+    sleep 0.5
+    {
+        echo "[forward]"
+        echo "${pl} = ${pl}"
+        echo "${pl2} = 127.0.0.1:${pl}"
+        echo "${pv} = 127.0.0.1:${pv}"
+        [ -n "${lan}" ] && echo "${pr} = ${lan}:${pr}"
+    } >> "${XDG_CONFIG_HOME}/cwrap/profiles/verify.ini"
+    fwd=yes
+    dry="$(cw --dry-run run true 2>/dev/null)"
+    how="$(grep -q -- "-T,${pl}:${pl}" <<<"${dry}" && echo "pasta -T" || echo "cwrap's relay")"
+    howv="$(grep -q -- "-T,${pv}:${pv}" <<<"${dry}" && echo "pasta -T" || echo "cwrap's relay")"
+    out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${pl}/")"
+    [ "${out}" = forwarded-local ] && ok "a host 127.0.0.1 port reaches the sandbox (${how})" || bad "forwarded 127.0.0.1:${pl}: ${out}"
+    out="$(inside python3 -c "${fetch}" "http://localhost:${pl2}/")"
+    [ "${out}" = forwarded-local ] && ok "under another port number, by the name localhost" || bad "forwarded localhost:${pl2} -> ${pl}: ${out}"
+    out="$(inside python3 -c "${fetch}" "http://localhost:${pv}/")"
+    [ "${out}" = forwarded-v4only ] && ok "a service on 127.0.0.1 only, by the name localhost (${howv})" || bad "forwarded localhost:${pv} (127.0.0.1 only): ${out}"
+    out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${px}/")"
+    case "${out}" in error:*) ok "a host port that is not listed stays unreachable" ;; *) bad "unlisted host port ${px} is reachable: ${out}" ;; esac
+    if [ -n "${lan}" ]; then
+        out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${pr}/")"
+        [ "${out}" = forwarded-remote ] && ok "another address (${lan}:${pr}) through cwrap's relay" || bad "forwarded ${lan}:${pr}: ${out}"
+    else
+        warn "no non-loopback address here: forwarding to another address not checked"
+    fi
+    out="$(cd "${HOME}/proj" && cw --net none run python3 -c "${fetch}" "http://127.0.0.1:${pl}/" 2>/dev/null)"
+    [ "${out}" = forwarded-local ] && ok "--net none: the forwarded port still works (relay), nothing else" || bad "--net none forward: ${out}"
+    systemctl --user is-active cwrap-verify-forward.service >/dev/null 2>&1 && ok "the relay runs as cwrap-verify-forward.service" ||
+        bad "the relay service cwrap-verify-forward.service is not running"
+    grep -q "forward: sandbox port ${pl} " <(cw doctor 2>&1) && ok "cwrap doctor lists the forwards" || bad "cwrap doctor does not list the forwards"
+fi
+
 # --- GUI instance -----------------------------------------------------------------------------------------
 if [ "${gui}" = yes ]; then
     section "GUI instance"
@@ -385,6 +439,12 @@ if [ "${gui}" = yes ]; then
         ok "GUI instance started (cwrap-verify.service)"
         d="$(cw --gui run sh -c 'echo $DISPLAY' 2>/dev/null)"
         [ -n "${d}" ] && [ "${d}" != "${DISPLAY}" ] && ok "apps use the sandbox display (${d}), not yours" || bad "sandbox display: '${d}'"
+        if [ "${fwd}" = yes ]; then
+            out="$(cw --gui run python3 -c "${fetch}" "http://127.0.0.1:${pl}/" 2>/dev/null)"
+            [ "${out}" = forwarded-local ] && ok "apps in the GUI instance reach the forwarded port" || bad "GUI instance forward: ${out}"
+            out="$(cw --gui run python3 -c "${fetch}" "http://localhost:${pl2}/" 2>/dev/null)"
+            [ "${out}" = forwarded-local ] && ok "and the second one (a second app: the listener is shared)" || bad "GUI instance forward ${pl2}: ${out}"
+        fi
         busid='busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetId'
         mine="$(${busid} 2>/dev/null)"
         theirs="$(cw --gui run sh -c "${busid}" 2>/dev/null)"

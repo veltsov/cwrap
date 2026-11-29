@@ -20,6 +20,11 @@
 [network]
 # mode = auto          ; auto (bwrap: host, podman: isolated) | host | none | isolated (podman only)
 
+[forward]
+# 8765 = 8765          ; the sandbox's 127.0.0.1:8765 reaches the host's 127.0.0.1:8765 (an MCP server, say)
+# 3000 = 127.0.0.1:3001 ; another port on the host
+# 9000 = server.example.org:443   ; another computer
+
 [gpu]
 # mode = off           ; on: always give the sandbox the GPU (or use cwrap --gpu)
 

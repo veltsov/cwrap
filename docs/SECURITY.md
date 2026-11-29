@@ -71,6 +71,11 @@ GUI apps get the GPU devices only with `--gpu` or `[gpu] mode = on`.
 - **The clipboard**, in both directions by default. While clipboard sharing into the sandbox is
   on, programs in it can read what you copy in other windows, including passwords from a password
   manager. `[gui] clipboard = from-sandbox` or `off` stops that.
+- **Forwarded ports** (`[forward]`): each listed port of the sandbox's `localhost` reaches one
+  configured service outside, such as an MCP server on your computer. Everything in the sandbox
+  can use that service, with whatever rights it gives (local MCP servers usually ask for no
+  password). Only the listed ports are opened, each to its configured address; the sandbox
+  chooses nothing else.
 - **Desktop notifications** from the sandbox are shown on your desktop.
 - **Configured group directories** (`[mounts]` in `group.ini`), usually read-only.
 
@@ -90,6 +95,12 @@ GUI apps get the GPU devices only with `--gpu` or `[gpu] mode = on`.
 
 Machines on your local network (printers, other computers) are reachable in `isolated` and `host`
 mode. Use `none` where that matters.
+
+`[forward]` opens single ports of your computer's (or another computer's) services in `isolated`
+and `none` mode. With pasta, pasta passes them on to your computer's loopback (only where the
+service listens on both `127.0.0.1` and `::1`); otherwise cwrap's relay does: a service of the
+profile on the host listens on Unix sockets in the host-only run directory, mounted read-only into
+the sandboxes, and connects each connection to the configured address only.
 
 ## Things to keep in mind
 

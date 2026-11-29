@@ -312,6 +312,98 @@ class PodmanTest(Base):
         self.assertEqual(self.opt_values(argv, "--cap-add"), ["SYS_CHROOT"])
 
 
+class ForwardTest(Base):
+    """[forward]: pasta -T for the host's 127.0.0.1 where the network is pasta; cwrap's relay else."""
+
+    CAPS, pctx, build, opt_values = PodmanTest.CAPS, PodmanTest.pctx, PodmanTest.build, PodmanTest.opt_values
+
+    def setUp(self):
+        super().setUp()
+        self.dual = {3001, 8765, 9001}            # host ports answering on 127.0.0.1 and ::1
+        p = unittest.mock.patch.object(cw, "loopback_dual_stack", lambda port: port in self.dual)
+        p.start()
+        self.addCleanup(p.stop)
+
+    INI = "[forward]\n8765 = 8765\n3000 = 127.0.0.1:3001\n9000 = mcp.example.org:443\n9001 = [::1]:9001\n"
+
+    def test_parse(self):
+        fw = cw.parse_forwards(self.pctx(self.INI))
+        self.assertEqual([(f["port"], f["host"], f["hport"], f["local"]) for f in fw],
+                         [(3000, "127.0.0.1", 3001, True), (8765, "127.0.0.1", 8765, True),
+                          (9000, "mcp.example.org", 443, False), (9001, "::1", 9001, True)])
+        for bad in ("x = 1", "80 = host:", "80 = 0", "70000 = 1", "80 = a b:1"):
+            with self.assertRaises(cw.CwrapError):
+                cw.parse_forwards(self.pctx("[forward]\n%s\n" % bad))
+
+    def test_pasta_takes_the_local_ones(self):
+        ctx = self.pctx(self.INI)
+        argv, info = self.build(ctx)
+        self.assertEqual(self.opt_values(argv, "--network"), ["pasta:-T,3000:3001,-T,8765:8765,-T,9001:9001"])
+        env = self.opt_values(argv, "-e")
+        self.assertIn("CWRAP_FORWARD_PORTS=9000", env)               # another address: the relay
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        self.assertIn("source=%s,destination=/run/cwrap-forward,ro=true" % cw.forward_run_dir(ctx), mounts)
+
+    def test_pasta_only_for_dual_stack_services(self):
+        self.dual = {8765}            # 3001 answers on one family only (or not at all yet)
+        argv, _ = self.build(self.pctx(self.INI))
+        self.assertEqual(self.opt_values(argv, "--network"), ["pasta:-T,8765:8765"])
+        self.assertIn("CWRAP_FORWARD_PORTS=3000 9000 9001", self.opt_values(argv, "-e"))
+
+    def test_slirp4netns_relays_all(self):
+        ctx = self.pctx(self.INI, caps={"version": "3.4.4", "pasta": False})
+        argv, _ = self.build(ctx)
+        self.assertEqual(self.opt_values(argv, "--network"), ["slirp4netns:allow_host_loopback=false"])
+        self.assertIn("CWRAP_FORWARD_PORTS=3000 8765 9000 9001", self.opt_values(argv, "-e"))
+        self.assertEqual(cw.forward_plan(ctx), ([], cw.parse_forwards(ctx)))
+
+    def test_network_none_relays_all(self):
+        ctx = self.pctx("[network]\nmode = none\n" + self.INI)
+        argv, _ = self.build(ctx)
+        self.assertEqual(self.opt_values(argv, "--network"), ["none"])
+        self.assertIn("CWRAP_FORWARD_PORTS=3000 8765 9000 9001", self.opt_values(argv, "-e"))
+
+    def test_network_host_needs_nothing(self):
+        ctx = self.pctx("[network]\nmode = host\n" + self.INI)
+        argv, _ = self.build(ctx)
+        self.assertEqual(self.opt_values(argv, "--network"), ["host"])
+        self.assertFalse(any(e.startswith("CWRAP_FORWARD_PORTS") for e in self.opt_values(argv, "-e")))
+        self.assertNotIn("/run/cwrap-forward", " ".join(self.opt_values(argv, "--mount")))
+
+    def test_without_forwards(self):
+        argv, _ = self.build(self.pctx())
+        self.assertEqual(self.opt_values(argv, "--network"), ["pasta"])
+        self.assertFalse(any(e.startswith("CWRAP_FORWARD_PORTS") for e in self.opt_values(argv, "-e")))
+
+    def test_relay_service_started_once(self):
+        ctx = self.pctx(self.INI, caps={"version": "3.4.4", "pasta": False}, argv=("shell",))
+        relay = cw.forward_plan(ctx)[1]
+        d = cw.forward_run_dir(ctx)
+        calls, state = [], {"active": False}
+
+        def run(argv, timeout=60, input_text=None):
+            calls.append(argv)
+            if argv[0] == "systemd-run":          # the service makes its sockets
+                state["active"] = True
+                for f in relay:
+                    open(os.path.join(d, "%d.sock" % f["port"]), "w").close()
+                return 0, "", ""
+            if argv[:3] == ["systemctl", "--user", "is-active"]:
+                return 0, "active\n" if state["active"] else "inactive\n", ""
+            return 0, "", ""
+        ctx.host.run = run
+        cw.ensure_forwarder(ctx, relay)
+        run_argv = [c for c in calls if c[0] == "systemd-run"][0]
+        self.assertIn("--unit=cwrap-default-forward.service", run_argv)
+        self.assertIn("--slice=cwrap-default.slice", run_argv)
+        self.assertEqual(run_argv[-2:], [d, os.path.join(ctx.sbx.run, "active.lock")])
+        self.assertEqual(json.loads(open(os.path.join(d, "spec.json")).read())[0],
+                         {"port": 3000, "host": "127.0.0.1", "hport": 3001})
+        calls.clear()
+        cw.ensure_forwarder(ctx, relay)            # running with the same forwards: nothing to do
+        self.assertFalse(any(c[0] == "systemd-run" for c in calls))
+
+
 class PodmanGuiTest(PodmanTest):
     """GUI with runtime podman: the xpra helper container and the desktop sandbox."""
 

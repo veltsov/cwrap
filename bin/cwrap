@@ -121,6 +121,11 @@ runtime = podman
 # through pasta or slirp4netns; the host's 127.0.0.1 and abstract sockets are not reachable)
 mode = auto
 
+[forward]
+# ports of the sandbox's 127.0.0.1 that reach a TCP service outside, e.g. an MCP server on the host
+# (runtime podman; with network host the sandbox reaches the host's localhost anyway):
+#   PORT = [HOST:]PORT     8765 = 8765  |  3000 = 127.0.0.1:3001  |  9000 = server.example.org:443
+
 [podman]
 # user namespace: auto (keep-id with subordinate ids in /etc/subuid and /etc/subgid, else single) |
 # keep-id | single (only your own uid and gid exist in the sandbox)
@@ -210,7 +215,7 @@ keep = 3
 # cwrap-PROFILE.service. An empty value unsets a setting of a lower layer (group.ini).
 """
 
-FREEFORM = ("links", "mounts", "wrkbind", "env", "systemd")
+FREEFORM = ("links", "mounts", "wrkbind", "env", "systemd", "forward")
 KNOWN_KEYS = {}
 _cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
 _cp.read_string(DEFAULT_CONFIG)
@@ -1405,24 +1410,174 @@ def podman_userns_args(ctx, host_network=False):
     return ["--userns=keep-id"]
 
 
+# ---------------------------------------------------------------------------------------------------
+# [forward]: ports of the sandbox's 127.0.0.1 that reach a TCP service outside (an MCP server on the
+# host, say). Runtime podman with its own network (isolated, none) only; with network host the
+# sandbox reaches the host's localhost anyway.
+#  - pasta (podman >= 4.4) forwards ports to the host's loopback itself: `pasta:-T,PORT:HOSTPORT`.
+#    It takes the sandbox's 127.0.0.1 to the host's 127.0.0.1 and ::1 to ::1, so it is used only when
+#    the host service answers on both at the sandbox's start (`localhost` may mean ::1 inside, as on
+#    RHEL, and a connection pasta accepted but cannot pass on is reset, not refused)
+#  - everything else (slirp4netns, network none, other addresses) goes through cwrap's relay: a
+#    service of the profile on the host (lib/host/forward.py) listens on Unix sockets in the run dir
+#    (bound read-only into the sandboxes at /run/cwrap-forward) and connects to the target; in each
+#    container lib/sandbox/forward.py, started by entry.sh, listens on 127.0.0.1/[::1]:PORT and
+#    passes each connection to the socket
+# ---------------------------------------------------------------------------------------------------
+
+FORWARD_DIR = "/run/cwrap-forward"
+LOOPBACK_TARGETS = ("127.0.0.1", "localhost", "::1")
+
+
+def parse_forwards(ctx):
+    """[forward] PORT = [HOST:]PORT  ->  [{"port", "host", "hport", "local"}] sorted by port. local:
+    the host's loopback (pasta may forward it)."""
+    res = []
+    for key, value in ctx.cfg.items("forward"):
+        val = value.strip()
+        m = re.match(r"^(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9.-]+)):(\d+)$", val) or re.match(r"^()()(\d+)$", val)
+        if not key.strip().isdigit() or not m:
+            raise CwrapError("[forward] %s = %s: use 'PORT = [HOST:]PORT' (e.g. 8765 = 127.0.0.1:8765)" % (key, value))
+        port, hport = int(key), int(m.group(3))
+        if not (0 < port < 65536 and 0 < hport < 65536):
+            raise CwrapError("[forward] %s = %s: ports are 1 to 65535" % (key, value))
+        host = m.group(1) or m.group(2) or "127.0.0.1"
+        res.append({"port": port, "host": host, "hport": hport, "local": host in LOOPBACK_TARGETS})
+    return sorted(res, key=lambda f: f["port"])
+
+
+def loopback_dual_stack(port):
+    """True if something on the host answers on both 127.0.0.1:port and [::1]:port."""
+    for fam, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(fam, socket.SOCK_STREAM) as s:
+                s.settimeout(1)
+                s.connect((addr, port))
+        except OSError:
+            return False
+    return True
+
+
+def forward_plan(ctx, caps=None):
+    """(pasta forwards, relay forwards) for this profile's sandboxes; decided once per command."""
+    cached = getattr(ctx, "_forward_plan", None)
+    if cached is not None:
+        return cached
+    plan = ([], [])
+    if ctx.runtime() == "podman" and ctx.network() != "host":
+        fwds = parse_forwards(ctx)
+        pasta = bool(fwds) and ctx.network() == "isolated" and \
+            podman_network_backend(ctx, caps or podman_caps(ctx)) == "pasta"
+        by_pasta = [f for f in fwds if pasta and f["local"] and loopback_dual_stack(f["hport"])]
+        plan = (by_pasta, [f for f in fwds if f not in by_pasta])
+    ctx._forward_plan = plan
+    return plan
+
+
+def forward_run_dir(ctx, prof=None):
+    return os.path.join(ctx.sbx.run_base, prof or ctx.profile, "forward")
+
+
+def forward_unit(prof):
+    return "cwrap-%s-forward.service" % prof.lstrip(".")
+
+
+def ensure_forwarder(ctx, relay):
+    """Start (or restart, when the forwards changed) the profile's relay service on the host."""
+    if not relay or ctx.dry_run:
+        return
+    d = forward_run_dir(ctx)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    spec = json.dumps([{"port": f["port"], "host": f["host"], "hport": f["hport"]} for f in relay], sort_keys=True)
+    unit = forward_unit(ctx.profile)
+    socks = [os.path.join(d, "%d.sock" % f["port"]) for f in relay]
+    active = systemctl(ctx, "is-active", unit)[1].strip() == "active"
+    if active and (ctx.host.read_file(os.path.join(d, "spec.json")) or "") == spec and all(map(os.path.exists, socks)):
+        return
+    if active:
+        systemctl(ctx, "stop", unit)
+    systemctl(ctx, "reset-failed", unit)
+    write_state(os.path.join(d, "spec.json"), spec)
+    argv = ["systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit,
+            "--slice=" + unit_names(ctx.profile)[1], "--description=cwrap port forwarding of profile " + ctx.profile,
+            "/usr/bin/python3", "-I", os.path.join(ctx.repo, "lib", "host", "forward.py"), d,
+            os.path.join(ctx.sbx.run, "active.lock")]
+    debug(shjoin(argv))
+    rc, out, err = ctx.host.run(argv, timeout=30)
+    if rc != 0:
+        raise CwrapError("could not start the port forwarding of profile %s: %s" % (ctx.profile, (err or out).strip()))
+    deadline = time.time() + 10
+    while not all(map(os.path.exists, socks)):
+        if time.time() > deadline:
+            raise CwrapError("the port forwarding of profile %s did not start (journalctl --user -u %s)"
+                             % (ctx.profile, unit))
+        time.sleep(0.05)
+
+
+def forward_session(ctx, relay):
+    """Mounts and environment of a sandbox for the relay forwards."""
+    if not relay:
+        return [], {}
+    return ([Op("ro-bind", FORWARD_DIR, forward_run_dir(ctx), origin="port forwarding")],
+            {"CWRAP_FORWARD_PORTS": " ".join(str(f["port"]) for f in relay)})
+
+
+def doctor_forwards(ctx, caps, res):
+    fwds = parse_forwards(ctx)
+    if not fwds:
+        return
+    if ctx.network() == "host":
+        res("INFO", "[forward] is not used with network mode host: the sandbox reaches the host's "
+                    "localhost itself")
+        return
+    pasta, relay = forward_plan(ctx, caps)
+    pasta_net = ctx.network() == "isolated" and podman_network_backend(ctx, caps) == "pasta"
+    for f in fwds:
+        how = "pasta" if f in pasta else "cwrap's relay"
+        if f not in pasta and f["local"] and pasta_net:
+            how += "; pasta only when the host service answers on both 127.0.0.1 and ::1"
+        target = "%s:%d" % ("[%s]" % f["host"] if ":" in f["host"] else f["host"], f["hport"])
+        try:
+            with socket.create_connection((f["host"], f["hport"]), timeout=3):
+                pass
+            res("OK", "forward: sandbox port %d -> %s (%s)" % (f["port"], target, how))
+        except OSError as exc:
+            res("WARN", "forward: sandbox port %d -> %s (%s): nothing answers there now (%s)"
+                % (f["port"], target, how, exc.strerror or exc))
+    if relay:
+        st = systemctl(ctx, "is-active", forward_unit(ctx.profile))[1].strip()
+        res("INFO", "relay service %s: %s (starts with the profile's first sandbox)"
+            % (forward_unit(ctx.profile), st or "unknown"))
+
+
+def podman_network_backend(ctx, caps):
+    """pasta or slirp4netns for the isolated network."""
+    backend = (ctx.cfg.get("podman", "network_backend", "auto") or "auto").strip().lower()
+    pasta_ok = caps.get("pasta") and version_tuple(caps.get("version")) >= (4, 4)
+    if backend == "auto":
+        return "pasta" if pasta_ok else "slirp4netns"
+    if backend == "pasta" and not pasta_ok:
+        raise CwrapError("[podman] network_backend = pasta needs podman >= 4.4 and pasta (passt)")
+    if backend not in ("pasta", "slirp4netns"):
+        raise CwrapError("[podman] network_backend must be auto, pasta or slirp4netns (got '%s')" % backend)
+    return backend
+
+
 def podman_network_args(ctx, caps):
     mode = ctx.network()
     if mode in ("host", "none"):
         return ["--network", mode]
-    backend = (ctx.cfg.get("podman", "network_backend", "auto") or "auto").strip().lower()
-    pasta_ok = caps.get("pasta") and version_tuple(caps.get("version")) >= (4, 4)
-    if backend == "auto":
-        backend = "pasta" if pasta_ok else "slirp4netns"
+    backend = podman_network_backend(ctx, caps)
     if backend == "pasta":
-        if not pasta_ok:
-            raise CwrapError("[podman] network_backend = pasta needs podman >= 4.4 and pasta (passt)")
-        return ["--network", "pasta"]
-    if backend == "slirp4netns":
-        if not caps.get("slirp4netns"):
-            raise CwrapError("the isolated network needs pasta (podman >= 4.4) or slirp4netns; install one "
-                             "or use [network] mode = host")
-        return ["--network", "slirp4netns:allow_host_loopback=false"]
-    raise CwrapError("[podman] network_backend must be auto, pasta or slirp4netns (got '%s')" % backend)
+        # [forward] to the host's 127.0.0.1: pasta passes the namespace's PORT to the host's HOSTPORT
+        opts = []
+        for f in forward_plan(ctx, caps)[0]:
+            opts += ["-T", "%d:%d" % (f["port"], f["hport"])]
+        return ["--network", "pasta:" + ",".join(opts) if opts else "pasta"]
+    if not caps.get("slirp4netns"):
+        raise CwrapError("the isolated network needs pasta (podman >= 4.4) or slirp4netns; install one "
+                         "or use [network] mode = host")
+    return ["--network", "slirp4netns:allow_host_loopback=false"]
 
 
 def csv_field(text):
@@ -1563,10 +1718,12 @@ def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extr
     # live binds first: a mount of the session itself on the same target (its current directory) wins
     own = list(mounts)
     mounts = live_bind_mounts(ctx) + mounts
-    ops = [op for op in sandbox_ops(ctx, mounts, links, etc_dir, extra_ops) if op.origin != "wrkbind"]
+    caps = podman_caps(ctx)
+    fwd_ops, fwd_env = forward_session(ctx, forward_plan(ctx, caps)[1])
+    ops = [op for op in sandbox_ops(ctx, mounts, links, etc_dir, list(extra_ops) + fwd_ops)
+           if op.origin != "wrkbind"]
     # live binds are mounted below it (not bindfs); read-only for the user like the bwrap runtime's
     ops.append(Op("dir", WRK_DIR, perms=0o555))
-    caps = podman_caps(ctx)
     margs, skel = podman_mount_plan(ctx, ops, links)
     argv = ["podman", "run", "--rm", "-i"]
     if interactive and sys.stdout.isatty():
@@ -1589,6 +1746,7 @@ def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extr
     env = session_env(ctx, kind)
     if start_dir:
         env["CWRAP_START_DIR"] = start_dir
+    env.update(fwd_env)
     env.update(extra_env or {})
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
@@ -1704,6 +1862,8 @@ def podman_session(ctx, kind, prog):
         return 0
     clean_podman_sessions(ctx)
     take_profile_lock(ctx)
+    # after the profile's lock: the relay ends only while no sandbox holds it
+    ensure_forwarder(ctx, forward_plan(ctx)[1])
     name, root, _lock = new_podman_session(ctx, kind)
     argv, info = build_podman_argv(ctx, kind, prog, name=name, root=root)
     podman_make_skeleton(ctx, info["skeleton"], root)
@@ -2253,6 +2413,7 @@ class PodmanInstance:
 
     def start_worker(self, kind_args, envs, pass_fds):
         ctx = self.ctx
+        ensure_forwarder(ctx, forward_plan(ctx)[1])     # the supervisor holds the profile's lock
         name, root, lock = new_podman_session(ctx, "gui")
         self.locks.append(lock)
         argv, info = build_podman_argv(ctx, "gui", kind_args, interactive=False, use_cwd=False, extra_env=envs,
@@ -2709,6 +2870,7 @@ def run_in_sandbox(ctx, prog, timeout=60):
     if ctx.runtime() == "podman":
         if getattr(ctx, "_lockfd", None) is None:
             ctx._lockfd = take_profile_lock(ctx)
+        ensure_forwarder(ctx, forward_plan(ctx)[1])
         return podman_run_once(ctx, prog, timeout, extra_env={"CWRAP_SKIP_INIT": "1"})
     argv, _ = build_bwrap_argv(ctx, "run", prog, interactive=False, use_cwd=False,
                                extra_env={"CWRAP_SKIP_INIT": "1"})
@@ -3162,9 +3324,10 @@ def doctor_podman(ctx, res):
         mode = ctx.network()
         if mode == "isolated":
             res("OK", "isolated network through %s: the host's 127.0.0.1 and abstract sockets (X11, D-Bus) "
-                      "are not reachable; services on the host's LAN addresses are" % net[1].split(":")[0])
+                      "are not reachable; services on the host's LAN addresses are" % re.split("[:,]", net[1])[0])
         else:
             res("INFO", "network mode %s" % mode)
+        doctor_forwards(ctx, caps, res)
     except CwrapError as exc:
         res("FAIL", str(exc))
     if caps.get("cgroup_manager") != "systemd":
@@ -5530,7 +5693,8 @@ def cmd_status(ctx):
         d = os.path.join(ctx.sbx.run_base, prof)
         active = lock_held(os.path.join(d, "active.lock"))
         binds = live_bind_map(ctx, prof)
-        if not active and not binds:
+        relay = systemctl(ctx, "is-active", forward_unit(prof))[1].strip() == "active"
+        if not active and not binds and not relay:
             continue
         shown += 1
         line = "profile %-12s" % prof
@@ -5556,6 +5720,13 @@ def cmd_status(ctx):
         usage = slice_usage(ctx, prof) if (inst or active) else ""
         if usage:
             print("  %s: %s" % (unit_names(prof)[1], usage))
+        if relay:
+            try:
+                spec = json.loads(ctx.host.read_file(os.path.join(forward_run_dir(ctx, prof), "spec.json")) or "[]")
+            except ValueError:
+                spec = []
+            print("  port forwarding (cwrap's relay): %s" % ", ".join(
+                "%d -> %s:%d" % (f["port"], f["host"], f["hport"]) for f in spec))
         if binds:
             pbinds = read_live_binds(ctx, prof)
             if pbinds:
