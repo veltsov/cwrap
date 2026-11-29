@@ -1168,6 +1168,17 @@ def hidden_ops(ops, links=()):
     return res
 
 
+def etc_file_target(path):
+    """Where to bind over an /etc file: the file itself, or, when it is a symlink to a file inside /etc
+    (RHEL: /etc/nsswitch.conf -> /etc/authselect/nsswitch.conf), its target (bwrap cannot mount on a
+    symlink)."""
+    if os.path.islink(path):
+        target = os.path.realpath(path)
+        if is_under(target, "/etc") and os.path.isfile(target):
+            return target
+    return path
+
+
 def system_ops(ctx, etc_dir):
     """The host system part of the sandbox: /usr, /etc (with identity overlays), DNS, /proc, /dev, /sys."""
     host = ctx.host
@@ -1182,7 +1193,7 @@ def system_ops(ctx, etc_dir):
     for f in ("passwd", "group", "nsswitch.conf", "hosts"):
         src = os.path.join(etc_dir, f)
         if os.path.exists(src) or (ctx.dry_run and f != "hosts"):
-            ops.append(Op("ro-bind", "/etc/" + f, src, origin="identity"))
+            ops.append(Op("ro-bind", etc_file_target("/etc/" + f), src, origin="identity"))
     # DNS: /etc/resolv.conf is often a symlink into /run (systemd-resolved, NetworkManager)
     try:
         target = os.path.realpath("/etc/resolv.conf")
@@ -3400,7 +3411,7 @@ def cmd_doctor(ctx):
     for prog, pkg, level in host_progs:
         if not host.which(prog):
             res(level, "%s is missing (package %s): %s" % (
-                prog, pkg, "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
+                prog, pkg_names(host, pkg), "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
     if podman:
         tree = gui_tree(ctx)
         if tree:
@@ -3431,12 +3442,12 @@ def cmd_doctor(ctx):
                     res("OK", "xpra's Python modules load (GTK 3, cairo, PIL)")
                 else:
                     last = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
-                    res("FAIL", "xpra's Python modules do not load: %s (packages python3-gi gir1.2-gtk-3.0 "
-                                "python3-gi-cairo python3-cairo python3-pil)" % last)
+                    res("FAIL", "xpra's Python modules do not load: %s (packages %s)" % (last, pkg_names(
+                        host, "python3-gi", "gir1.2-gtk-3.0", "python3-gi-cairo", "python3-cairo", "python3-pil")))
             except (OSError, subprocess.SubprocessError) as exc:
                 res("FAIL", "cannot run python3 for the xpra check: %s" % exc)
         except CwrapError as exc:
-            res("FAIL", "%s (admin: cwrap admin fetch xpra)" % exc)
+            res("FAIL", "%s%s" % (exc, "" if os_rpm(host) else " (admin: cwrap admin fetch xpra)"))
     for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
         cur = app_current(ctx, app)
         if found:
@@ -3575,6 +3586,28 @@ def os_codename(host):
     return m.group(1) if m else ""
 
 
+RPM_PACKAGES = {"xvfb": "xorg-x11-server-Xvfb", "xauth": "xorg-x11-xauth", "libsecret-tools": "libsecret",
+                "python3-gi": "python3-gobject", "gir1.2-gtk-3.0": "gtk3", "python3-gi-cairo": "python3-cairo",
+                "python3-pil": "python3-pillow"}
+
+
+def os_rpm(host):
+    """Fedora, RHEL or a clone (Rocky, Alma): rpm package names, no bundled xpra."""
+    text = host.read_file("/etc/os-release") or ""
+    return bool(re.search(r'^(ID|ID_LIKE)=.*\b(rhel|fedora|centos)\b', text, re.M))
+
+
+def pkg_names(host, *debs):
+    """The packages' names on this distribution (Debian's or RPM's)."""
+    rpm = os_rpm(host)
+    out = []
+    for d in debs:
+        n = RPM_PACKAGES.get(d, d) if rpm else d
+        if n not in out:
+            out.append(n)
+    return " ".join(out)
+
+
 def find_xpra(ctx):
     """Which xpra to use. Returns dict(kind, version, host_cmd, host_env, root) where root is the
     extracted tree inside the sandbox (None: host xpra from /usr). Raises if none is usable."""
@@ -3595,7 +3628,10 @@ def find_xpra(ctx):
             problems.append("host xpra %s is older than %d" % (m.group(0) if m else "?", minimum))
         else:
             problems.append("no host xpra")
-    if want in ("auto", "bundled"):
+    if want in ("auto", "bundled") and os_rpm(host):
+        problems.append("no bundled xpra for RPM distributions: install the package xpra (EPEL, or xpra.org's "
+                        "repository)")
+    elif want in ("auto", "bundled"):
         code = os_codename(host)
         cur = app_current(ctx, "xpra", code) if code else None
         if cur:
@@ -4374,7 +4410,7 @@ def sandbox_keyring_password(ctx, create=True):
         return _read_or_create_password_file(pf, create and not ctx.dry_run), pf
     problem = None
     if not host.which("secret-tool"):
-        problem = "secret-tool is not installed (package libsecret-tools)"
+        problem = "secret-tool is not installed (package %s)" % pkg_names(host, "libsecret-tools")
     else:
         attrs = ["service", PROG, "profile", ctx.profile]
         rc, out, err = host.run(["secret-tool", "lookup"] + attrs, timeout=60)

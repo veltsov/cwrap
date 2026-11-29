@@ -113,7 +113,7 @@ if grep -qsE '^(ID|ID_LIKE)=.*(rhel|fedora|centos)' "${CWRAP_TEST_OS_RELEASE:-/e
 pkg() {  # pkg DEBIAN-NAME: the package name on this distribution
     if [ "${rpm_names}" = yes ]; then
         case "$1" in
-            bubblewrap|dbus|rsync|curl|xclip|podman|passt|slirp4netns|catatonit|bindfs) echo "$1" ;;
+            bubblewrap|dbus|rsync|curl|xclip|podman|passt|slirp4netns|catatonit|bindfs|xpra) echo "$1" ;;
             xvfb) echo xorg-x11-server-Xvfb ;;
             xauth) echo xorg-x11-xauth ;;
             gnome-keyring) echo gnome-keyring ;;
@@ -153,6 +153,9 @@ check_packages() {
             want catatonit "reaps exited processes in the sandboxes (podman --init)"
     else
         have bwrap    || need bubblewrap "runs the sandbox"
+        if [ "${rpm_names}" = yes ]; then   # no bundled xpra for RHEL: EPEL's (or xpra.org's) package
+            have xpra || need xpra "sandbox windows on your desktop (from EPEL)"
+        fi
         have Xvfb     || need xvfb "the sandbox's own display (GUI apps)"
         have xauth    || need xauth "access control of the sandbox display"
         pyhas python3-gi-cairo 'import gi; gi.require_foreign("cairo")' ||

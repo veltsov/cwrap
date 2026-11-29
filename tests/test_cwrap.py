@@ -1036,6 +1036,25 @@ class IdentityTest(Base):
         self.assertTrue(out["hosts"].endswith("127.0.1.1 box\n"))
         self.assertNotIn("hosts", cw.identity_files(h, hostname=""))
 
+    def test_etc_symlink_target(self):
+        # RHEL: /etc/nsswitch.conf -> /etc/authselect/nsswitch.conf (bwrap cannot mount on a symlink)
+        links = {"/etc/nsswitch.conf": "/etc/authselect/nsswitch.conf", "/etc/hosts": "/run/elsewhere/hosts"}
+        with unittest.mock.patch.object(cw.os.path, "islink", lambda p: p in links), \
+                unittest.mock.patch.object(cw.os.path, "realpath", lambda p: links.get(p, p)), \
+                unittest.mock.patch.object(cw.os.path, "isfile", lambda p: True):
+            self.assertEqual(cw.etc_file_target("/etc/nsswitch.conf"), "/etc/authselect/nsswitch.conf")
+            self.assertEqual(cw.etc_file_target("/etc/passwd"), "/etc/passwd")
+            self.assertEqual(cw.etc_file_target("/etc/hosts"), "/etc/hosts")      # outside /etc: as is
+
+    def test_os_rpm_package_names(self):
+        rocky = FakeHost(self.tmp, files={"/etc/os-release": 'ID="rocky"\nID_LIKE="rhel centos fedora"\n'})
+        ubuntu = FakeHost(self.tmp, files={"/etc/os-release": "ID=ubuntu\nID_LIKE=debian\n"})
+        self.assertTrue(cw.os_rpm(rocky))
+        self.assertFalse(cw.os_rpm(ubuntu))
+        self.assertEqual(cw.pkg_names(rocky, "xvfb", "python3-gi-cairo", "python3-cairo"),
+                         "xorg-x11-server-Xvfb python3-cairo")
+        self.assertEqual(cw.pkg_names(ubuntu, "xvfb"), "xvfb")
+
     def test_ensure_identity_writes_and_caches(self):
         ctx = self.ctx(argv=("shell",))
         d = cw.ensure_identity(ctx)

@@ -150,6 +150,7 @@ its clones it uses their package names and suggests `dnf`.
 | xvfb, xauth | bwrap | the sandbox's private display (podman: in the GUI tree) |
 | python3-gi-cairo, python3-cairo, python3-pil | bwrap | xpra's windows (podman: in the GUI tree) |
 | bindfs (recommended) | bwrap | live binds (`cwrap wrkbind`, `cwrap code DIR`) |
+| xpra (RHEL only, from EPEL) | bwrap | sandbox windows on your desktop (Ubuntu: `cwrap admin fetch xpra`) |
 | dbus | both | the sandbox's private session bus |
 | gnome-keyring, libsecret-tools | both | the sandbox keyring (Claude Desktop's sign-in) |
 | python3-gi, gir1.2-gtk-3.0 | both | cwrap's dialogs |
@@ -248,7 +249,8 @@ fallback:
 - at installation: `install.sh --runtime bwrap`.
 
 The bwrap runtime needs its own packages (see above), and xpra from the host or from
-`cwrap admin fetch xpra`. It shares the host's network.
+`cwrap admin fetch xpra` (RHEL: EPEL's package, see "Runtime bwrap: RHEL 9"). It shares the
+host's network.
 
 ### IT-managed computers
 
@@ -329,6 +331,25 @@ would not apply here anyway: bwrap's profile takes over when cwrap starts bwrap.
   Live binds work nevertheless.
 
 Tested on Ubuntu 26.04.1 (2026-11-28): all of `tests/verify-host.sh --gui`, Claude Desktop.
+
+### Runtime bwrap: RHEL 9 and its clones
+
+bwrap needs nothing special: unprivileged user namespaces are allowed, and SELinux does not
+confine bwrap started by a user. The RHEL-specific pieces:
+- **xpra comes from the host package.** `cwrap admin fetch xpra` fetches Debian/Ubuntu packages only,
+  so install EPEL's `xpra` (5.0 in EPEL 9; `install.sh --runtime bwrap` asks for it). It is
+  older than the 7.0 that cwrap uses elsewhere, with these limits:
+  - no mmap transfer: xpra 5 does not take a directory for `--mmap`, so windows are copied over the
+    socket (slower; `verify-host.sh` warns about it);
+  - no h264 decoding in EPEL's FFmpeg build, so xpra uses other picture encodings.
+  The podman runtime does not have these limits, as it brings its own xpra 7 (the GUI tree).
+- `/etc/nsswitch.conf` is a symlink to `/etc/authselect/nsswitch.conf`. cwrap binds its own
+  version over the link's target.
+- `gnome-keyring-daemon` has a file capability, so cwrap starts it through the dynamic loader
+  (as with podman).
+
+Tested on Rocky 9.9 (2026-11-29) as a user with and without subordinate ids: all of
+`tests/verify-host.sh --gui` (warnings: mmap, TIOCSTI), and a GTK window through xpra.
 
 ## Laptops
 

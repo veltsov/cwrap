@@ -466,7 +466,14 @@ if [ "${gui}" = yes ]; then
             *) bad "unexpected /run/cwrap in the instance: ${rl}" ;;
         esac
         clog="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/client.log"
-        if grep -qi "mmap" "${clog}" 2>/dev/null && grep -i "mmap" "${clog}" | grep -qi "error\|fail\|not in an allowed"; then
+        last_attach() {   # the latest client session in client.log (the file keeps earlier ones)
+            awk '/^=== /{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "${clog}" 2>/dev/null
+        }
+        for _ in $(seq 40); do     # the client sets up mmap a moment after it attaches
+            last_attach | tail -n +2 | grep -qi "mmap\|desktop size" && break
+            sleep 0.5
+        done
+        if last_attach | tail -n +2 | grep -i "mmap" | grep -qi "error\|fail\|not in an allowed"; then
             warn "xpra's mmap transfer failed (slower windows), see ${clog}"
         else
             ok "xpra client log has no mmap errors"
