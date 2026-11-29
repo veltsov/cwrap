@@ -14,18 +14,23 @@
 # base in a scratch directory .verify.XXXXXX next to your sandboxes (where cwrap keeps them: a local
 # disk when your home is on NFS). Both are removed at the end. The sandbox keyring password goes to
 # a file there, not to your keyring. Exit status: 0 when no check failed (warnings are allowed).
+#
+# Each run leaves one text file ~/cwrap-verify-HOST-DATE.log: the output, then the details needed
+# to look into a failure (versions, filesystems, podman's storage, configuration, the logs of the
+# sandbox and the GUI instance). It contains no secrets of yours; send it to the maintainer.
 
 set -u
 gui=no
 keep=no
 runtime=""
+orig_args=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
         --gui) gui=yes ;;
         --keep) keep=yes ;;
         --runtime) runtime="${2:-}"; shift
                    case "${runtime}" in podman|bwrap) ;; *) echo "--runtime: podman or bwrap" >&2; exit 2 ;; esac ;;
-        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -44,8 +49,14 @@ check() {  # check DESCRIPTION COMMAND...: OK if the command succeeds
 }
 section() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
-# --- scratch environment ------------------------------------------------------------------------------
+# --- log ----------------------------------------------------------------------------------------------------
 real_home="${HOME}"
+started="$(date '+%Y-%m-%d %H:%M:%S')"
+log="${real_home}/cwrap-verify-$(hostname -s)-$(date +%Y%m%d-%H%M%S).log"
+: > "${log}" || exit 2
+exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "${log}")) 2>&1
+
+# --- scratch environment ------------------------------------------------------------------------------
 # the scratch sandbox base goes where cwrap keeps your sandboxes (a local disk when your home is on
 # NFS), so the checks see the same filesystem as your own profiles
 user_base="$("${cwrap}" _base 2>/dev/null)"; user_base="${user_base#* }"
@@ -64,6 +75,17 @@ case "${T}" in
 esac
 T_made="${T}"
 T="$(readlink -f "${T}")"          # cwrap works with real paths (~/.cache may be a symlink)
+# podman keeps its storage in your data directory and reads ~/.config/containers: the fake home and
+# config directory must not change that (a new, empty storage, on NFS with an NFS home, makes the
+# first container starts slow enough for doctor's checks to time out)
+real_config="${XDG_CONFIG_HOME:-${real_home}/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-${real_home}/.local/share}"
+[ -z "${CONTAINERS_STORAGE_CONF:-}" ] && [ -f "${real_config}/containers/storage.conf" ] &&
+    export CONTAINERS_STORAGE_CONF="${real_config}/containers/storage.conf"
+[ -z "${CONTAINERS_CONF:-}" ] && [ -f "${real_config}/containers/containers.conf" ] &&
+    export CONTAINERS_CONF="${real_config}/containers/containers.conf"
+[ -z "${CONTAINERS_REGISTRIES_CONF:-}" ] && [ -f "${real_config}/containers/registries.conf" ] &&
+    export CONTAINERS_REGISTRIES_CONF="${real_config}/containers/registries.conf"
 export XDG_CONFIG_HOME="${T}/config"
 export HOME="${T}/home"
 export SSH_AUTH_SOCK="/cwrap-verify-leak"           # must not reach the sandbox
@@ -91,6 +113,43 @@ fi
 cw() { "${cwrap}" --profile verify "$@"; }
 inside() { (cd "${HOME}/proj" && cw run "$@" 2>/dev/null); }
 
+diagnostics() {   # appended to the log (not shown)
+    sec() { printf '\n===== %s\n' "$*"; }
+    show() {   # the last 200 lines (client.log and instance.log collect all runs since login)
+        local f; for f in "$@"; do sec "${f}"; if [ -f "${f}" ]; then tail -n 200 "${f}"; else echo "(missing)"; fi; done
+    }
+    sec "verify-host.sh $*: started ${started}, ended $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "cwrap: ${cwrap} ($(git -C "$(dirname "${cwrap}")/.." describe --always --dirty 2>/dev/null || echo "no git"))"
+    grep -E '^PRETTY_NAME' /etc/os-release; uname -srm
+    id; echo "subuid: $(grep "^$(id -un):" /etc/subuid 2>/dev/null || echo none)"
+    sec "filesystems"
+    for d in "${real_home}" "${T}" "${B}" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" "${XDG_DATA_HOME}"; do
+        printf '%-12s %s\n' "$(stat -f -c %T "${d}" 2>/dev/null)" "${d}"
+    done
+    sec "podman"
+    podman version 2>&1 | head -12
+    echo "CONTAINERS_STORAGE_CONF=${CONTAINERS_STORAGE_CONF:-} CONTAINERS_CONF=${CONTAINERS_CONF:-} XDG_DATA_HOME=${XDG_DATA_HOME}"
+    timeout 60 podman info --format 'graphroot {{.Store.GraphRoot}} ({{.Store.GraphDriverName}})
+runroot {{.Store.RunRoot}}
+oci runtime {{.Host.OCIRuntime.Name}} {{.Host.OCIRuntime.Version}}
+cgroup manager {{.Host.CgroupManager}}' 2>&1
+    echo "cgroup filesystem: $(stat -f -c %T /sys/fs/cgroup)"
+    echo "podman's uid map: $(podman unshare cat /proc/self/uid_map 2>&1 | tr -s ' ' | tr '\n' ';')"
+    g="$(timeout 60 podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
+    [ -n "${g}" ] && echo "graphroot filesystem: $(stat -f -c %T "${g}" 2>/dev/null)"
+    podman ps -a --format '{{.Names}} {{.Status}} {{.Labels}}' 2>&1 | grep -i cwrap | head -20
+    sec "cwrap _base, config"
+    cw _base 2>&1; cw config show 2>&1
+    sec "cwrap --dry-run run true"
+    (cd "${HOME}" && cw --dry-run run true 2>&1)
+    show "${T}/init.log" "${T}/doctor.log" "${T}/probe.log" "${T}/gui.log"
+    show "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/instance.log" \
+         "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/client.log" \
+         "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/xpra.log"
+    sec "journal of cwrap-verify.service"
+    journalctl --user -u cwrap-verify.service --since "${started}" --no-pager 2>&1 | tail -80
+}
+
 listeners=""
 cleanup() {
     if [ "$(systemctl --user is-active cwrap-verify.service 2>/dev/null)" = active ]; then
@@ -98,6 +157,8 @@ cleanup() {
     fi
     cw wrkunbind --all >/dev/null 2>&1
     [ -n "${listeners}" ] && kill ${listeners} 2>/dev/null
+    diagnostics "${orig_args[@]+"${orig_args[@]}"}" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >> "${log}"
+    echo "log: ${log}"
     if [ "${keep}" = yes ]; then
         echo "scratch directories kept: ${T} ${B}"
     elif [ "${rt:-}" = podman ]; then
@@ -126,6 +187,13 @@ if cw doctor >"${T}/doctor.log" 2>&1; then
 else
     bad "cwrap doctor reports failures:"
     grep FAIL "${T}/doctor.log" | sed 's/^/        /'
+    # once more by hand, timed and with cwrap's debug output (in the log)
+    t0=$(date +%s)
+    (cd "${HOME}" && CWRAP_DEBUG=1 timeout 180 "${cwrap}" --profile verify --no-cwd run getent hosts claude.ai) \
+        >"${T}/probe.log" 2>&1
+    rc=$?
+    echo "exit ${rc} after $(( $(date +%s) - t0 ))s" >> "${T}/probe.log"
+    echo "        retried by hand: exit ${rc} after $(( $(date +%s) - t0 ))s (details in the log)"
 fi
 grep WARN "${T}/doctor.log" | sed 's/^/        doctor: /'
 
