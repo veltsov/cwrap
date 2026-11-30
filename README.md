@@ -54,7 +54,9 @@ The installer
    gnome-keyring, ...) and offers to install missing ones. This works without root rights if you
    are the computer's primary user; otherwise ask IT to install the listed packages. Your
    computer needs no xpra: it comes with the installation.
-2. checks that the sandbox can run (rootless podman; the message says what is missing),
+2. checks that the sandbox can run (rootless podman; the message says what is missing). When your
+   home is on NFS and podman has no configuration of yours yet, it moves podman's storage to the
+   local disk (`~/.config/containers/storage.conf`),
 3. links the `cwrap` command into `~/.local/bin` (or `~/bin`),
 4. writes where your sandboxes are stored to your configuration file (`~/cwrap`, or a local disk
    such as `/l/$USER/cwrap` when your home is on NFS; `--cwrap-base` to choose), so they stay there,

@@ -194,7 +194,8 @@ there):
 - **Build the GUI tree:** `cwrap admin fetch gui` builds the image `localhost/cwrap-gui` from
   `image/gui/Containerfile` in the admin's podman storage, which takes about 2 minutes. It is tagged
   with its version and `latest`, and kept there. Its files, about 480 MB, are unpacked into
-  `apps/gui/VERSION`. Using the tree needs no podman image storage, so users' NFS homes are fine.
+  `apps/gui/VERSION`. Using the tree needs no podman images (but podman's storage must still be on a
+  local disk, see "Homes on NFS").
   - `cwrap admin fetch gui --no-build` unpacks the image already built on this computer, for
     example into another install.
   - Building needs podman, subordinate ids and a podman storage on local disk on the admin's
@@ -241,9 +242,22 @@ shows what the computer offers.
   or `passt`, and `catatonit`; `install.sh` lists what is missing.
 - **Directory-service accounts** (AD/SSSD) usually have no subordinate ids. cwrap then uses
   podman's single-id mode; nothing needs to be configured.
-- **Homes on NFS:** the whole sandbox base moves to the first usable local directory of
-  `[sandbox] local_candidates` (`/l/$USER /var/tmp/$USER` by default). Live binds mount nothing on
-  the host, so nothing gets stuck on NFS.
+- **Homes on NFS:**
+  - The whole sandbox base moves to the first usable local directory of `[sandbox]
+    local_candidates` (`/l/$USER /var/tmp/$USER` by default). Live binds mount nothing on the host,
+    so nothing gets stuck on NFS.
+  - **podman's own storage** must not be on NFS either: podman sets it up for every command, even
+    without images, and fails there. By default it is in `~/.local/share/containers`. When a user
+    has no `~/.config/containers/storage.conf` and that place is on a network filesystem,
+    `install.sh` writes one with `graphroot = <first usable local_candidates>/containers/storage`
+    (e.g. `/l/$USER/containers/storage`).
+  - Where the kernel does not let normal users make overlay mounts on that disk (tried with
+    `podman unshare`; without podman, kernels before 5.13), the file also sets
+    `mount_program = fuse-overlayfs`, and `install.sh` asks for the package `fuse-overlayfs`.
+  - An existing `storage.conf` is never changed. If it puts the storage on NFS, `install.sh` and
+    `cwrap doctor` say so; the user (or IT) sets `graphroot` to a local disk.
+  - The file is in the shared home, so it applies on every computer: each needs that local
+    directory (or one it can create). `cwrap doctor` shows where the storage is.
 - **No root, no AppArmor profile, no setuid helper** is needed beyond the packages.
 
 **Trying it next to the main installation:** a second checkout of the branch on the share, with

@@ -868,6 +868,81 @@ class LocalBaseTest(Base):
         self.assertIn("/nonexistent/x", sbx.reason)
 
 
+class PodmanStorageTest(Base):
+    """podman's own storage on an NFS home: install.sh moves it to a local disk."""
+
+    class NfsHomeHost(FakeHost):
+        def fs_type(self, path):
+            return "nfs4" if os.path.realpath(path).startswith(self.home) else "ext4"
+
+    def sctx(self, ini="", env=None, files=None):
+        host = self.NfsHomeHost(self.tmp, files=files)
+        host.env.update(env or {})
+        self.local = self.mkdir("l")
+        return self.ctx(argv=("shell",), ini="local_candidates = /nonexistent/x %s\n" % self.local + ini, host=host)
+
+    def conf(self, ctx, text):
+        p = cw.storage_conf_path(ctx.host)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(text)
+
+    def test_plans(self):
+        ctx = self.sctx()
+        plan = cw.podman_storage_plan(ctx)
+        self.assertEqual((plan["state"], plan["graphroot"]), ("create", os.path.join(self.local, "containers", "storage")))
+        self.assertIn("install.sh", cw.storage_problem(ctx))
+        # the storage is elsewhere already: on a local disk by XDG_DATA_HOME or the system's setting
+        self.assertEqual(cw.podman_storage_plan(self.sctx(env={"XDG_DATA_HOME": self.mkdir("data")}))["state"], "ok")
+        ctx = self.sctx(files={"/etc/containers/storage.conf": 'rootless_storage_path = "/var/tmp/$USER/st"\n'})
+        self.assertEqual(cw.podman_storage_plan(ctx)["graphroot"], "/var/tmp/alice/st")
+        self.assertIsNone(cw.storage_problem(ctx))
+        self.assertEqual(cw.podman_storage_plan(self.sctx(env={"CONTAINERS_STORAGE_CONF": "/x"}))["state"], "external")
+        nolocal = self.ctx(ini="local_candidates = /nonexistent/x\n", host=self.NfsHomeHost(self.tmp))
+        self.assertEqual(cw.podman_storage_plan(nolocal)["state"], "no-local")
+
+    def test_existing_conf_is_never_changed(self):
+        ctx = self.sctx()
+        self.conf(ctx, '[storage]\ndriver = "overlay"\ngraphroot = "%s/st"\n' % ctx.host.home)
+        self.assertEqual(cw.podman_storage_plan(ctx)["state"], "conf-nfs")
+        ctx.args.rest = ["write"]
+        self.assertEqual(cw.cmd_storage(ctx), 1)
+        self.conf(ctx, '[storage]\ngraphroot = "%s"\n' % self.local)
+        self.assertEqual(cw.podman_storage_plan(ctx)["state"], "ok")
+
+    def test_fuse_decision_and_content(self):
+        ctx = self.sctx()
+        g = os.path.join(self.local, "containers", "storage")
+        with unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: False):
+            self.assertTrue(cw.storage_needs_fuse(ctx, g))
+        with unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: True):
+            self.assertFalse(cw.storage_needs_fuse(ctx, g))
+        text = cw.storage_conf_content(g, "/usr/bin/fuse-overlayfs")
+        self.assertEqual((cw.toml_value(text, "graphroot"), cw.toml_value(text, "mount_program")),
+                         (g, "/usr/bin/fuse-overlayfs"))
+        self.assertIsNone(cw.toml_value(cw.storage_conf_content(g), "mount_program"))
+
+    def test_write(self):
+        ctx = self.sctx(ini="", env={})
+        ctx.args.rest = ["write"]
+        g = os.path.join(self.local, "containers", "storage")
+        ctx.host.run = lambda argv, timeout=60, input_text=None: (0, "%s overlay\n" % g, "")
+        with unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: True):
+            self.assertEqual(cw.cmd_storage(ctx), 0)
+        with open(cw.storage_conf_path(ctx.host)) as fh:
+            text = fh.read()
+        self.assertTrue(text.startswith(cw.STORAGE_CONF_HEADER))
+        self.assertTrue(os.path.isdir(g))
+        self.assertEqual(cw.podman_storage_plan(ctx)["state"], "ok")
+        ctx2 = self.sctx()
+        os.unlink(cw.storage_conf_path(ctx2.host))
+        ctx2.args.rest = ["write"]
+        ctx2.host.which = lambda name: None
+        with unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: False):
+            with self.assertRaisesRegex(cw.CwrapError, "fuse-overlayfs"):
+                cw.cmd_storage(ctx2)
+
+
 class ProfileTest(Base):
     """Profile selection and layering without --config (the normal case)."""
 

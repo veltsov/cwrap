@@ -127,6 +127,12 @@ check_packages() {
     fi
     have catatonit || [ -x /usr/libexec/podman/catatonit ] || [ -x /usr/libexec/catatonit/catatonit ] ||
         want catatonit "reaps exited processes in the sandboxes (podman --init)"
+    # podman's own storage: on an NFS home it must move to a local disk, maybe with fuse-overlayfs
+    storage_plan="$("${here}/bin/cwrap" _storage plan 2>/dev/null || true)"
+    case "${storage_plan}" in
+        *fuse=yes*) have fuse-overlayfs ||
+            need fuse-overlayfs "podman's storage (the kernel refuses overlay mounts of normal users on the local disk)" ;;
+    esac
     have dbus-daemon  || need dbus "the sandbox's own session bus"
     have gnome-keyring-daemon || need gnome-keyring "the sandbox keyring (Claude Desktop's sign-in)"
     have secret-tool  || need libsecret-tools "keeps the sandbox keyring password in your keyring"
@@ -239,6 +245,27 @@ if [ "${local_mode}" = yes ]; then
     echo
     exec "${dest}/install.sh" ${pass[@]+"${pass[@]}"}
 fi
+
+# --- podman's storage -----------------------------------------------------------------------------------
+
+# podman keeps its storage in the home by default. On a network filesystem that does not work: the
+# storage moves to a local disk ([sandbox] local_candidates) through ~/.config/containers/storage.conf.
+# An existing storage.conf of the user's is never changed.
+storage_value() { printf '%s\n' "${storage_plan}" | sed -n "s/^$1=//p"; }
+case "$(storage_value state)" in
+    create)
+        echo "$(storage_value message)."
+        if [ ${#required[@]} -eq 0 ] && "${here}/bin/cwrap" _storage write; then
+            :
+        else
+            echo "podman's storage could not be moved yet (see above); run this again when the packages are in place."
+            required+=("(podman storage):see above")
+        fi ;;
+    conf-nfs|no-local)
+        echo "$(storage_value message)."
+        echo "See docs/ADMIN.md, \"Homes on NFS\"."
+        required+=("(podman storage):see above") ;;
+esac
 
 # --- user namespaces ------------------------------------------------------------------------------------
 

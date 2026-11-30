@@ -80,7 +80,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "bind", "unbind", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates"]
+            "doctor", "bind", "unbind", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates", "_storage"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -1342,6 +1342,182 @@ def podman_userns_args(ctx, host_network=False):
             a += ["--sysctl", "net.ipv4.ping_group_range=%d %d" % (h.gid, h.gid)]
         return a
     return ["--userns=keep-id"]
+
+
+# ---------------------------------------------------------------------------------------------------
+# podman's own storage (graphroot). cwrap keeps no images there, but podman sets it up for every
+# command, and on a network filesystem (an NFS home) that fails. Then ~/.config/containers/
+# storage.conf must move it to a local disk: install.sh writes one (`cwrap _storage write`), with
+# fuse-overlayfs where the kernel does not let users make overlay mounts there.
+# ---------------------------------------------------------------------------------------------------
+
+STORAGE_CONF_HEADER = "# Written by cwrap"
+OVERLAY_PROBE = ('cd "$1" && mkdir l u w m && echo x > l/f && '
+                 'mount -t overlay overlay -o lowerdir=l,upperdir=u,workdir=w m && '
+                 'rm m/f && touch m/g && umount m && echo overlay-ok')
+
+
+def storage_conf_path(host):
+    return os.path.join(host.env.get("XDG_CONFIG_HOME") or os.path.join(host.home, ".config"),
+                        "containers", "storage.conf")
+
+
+def toml_value(text, key):
+    m = re.search(r'^\s*%s\s*=\s*["\']([^"\']*)["\']' % re.escape(key), text or "", re.M)
+    return m.group(1) if m else None
+
+
+def default_graphroot(host):
+    """Where rootless podman keeps its storage without a storage.conf of the user's."""
+    for sys_conf in ("/etc/containers/storage.conf", "/usr/share/containers/storage.conf"):
+        p = toml_value(host.read_file(sys_conf), "rootless_storage_path")
+        if p:
+            return (p.replace("$HOME", host.home).replace("$USER", host.user)
+                    .replace("$UID", str(host.uid)))
+    return os.path.join(host.env.get("XDG_DATA_HOME") or os.path.join(host.home, ".local", "share"),
+                        "containers", "storage")
+
+
+def nearest_existing(path):
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return path or "/"
+
+
+def podman_storage_plan(ctx):
+    """{"state", "graphroot", "message"}. state: ok | external (CONTAINERS_STORAGE_CONF) | create (no
+    storage.conf and the storage would be on a network filesystem: graphroot is the local place
+    for it) | conf-nfs (the user's storage.conf puts it on one) | no-local (no local disk found)."""
+    host = ctx.host
+    if host.env.get("CONTAINERS_STORAGE_CONF"):
+        return {"state": "external", "graphroot": "",
+                "message": "podman's storage is configured by CONTAINERS_STORAGE_CONF=%s"
+                           % host.env["CONTAINERS_STORAGE_CONF"]}
+    conf = storage_conf_path(host)
+    text = host.read_file(conf) if os.path.exists(conf) else None
+    graph = (toml_value(text, "graphroot") if text is not None else None) or default_graphroot(host)
+    where = nearest_existing(graph)
+    fstype = host.fs_type(where)
+    if not host.is_network_fs(where):
+        return {"state": "ok", "graphroot": graph, "message": "podman's storage %s (%s)" % (graph, fstype)}
+    if text is not None:
+        return {"state": "conf-nfs", "graphroot": graph,
+                "message": "%s puts podman's storage on the network filesystem %s (%s), where podman "
+                           "does not work: set graphroot there to a local disk" % (conf, graph, fstype)}
+    for cand in ctx.cfg.get("sandbox", "local_candidates", "").split():
+        c = expand_value(cand, host)
+        if c and host.can_create_dir(c) and not host.is_network_fs(nearest_existing(c)):
+            return {"state": "create", "graphroot": os.path.join(c, "containers", "storage"),
+                    "message": "podman's storage would be in %s on the network filesystem %s, where podman "
+                               "does not work" % (graph, fstype)}
+    return {"state": "no-local", "graphroot": graph,
+            "message": "podman's storage would be in %s on the network filesystem %s, and no local disk of "
+                       "[sandbox] local_candidates (%s) is usable"
+                       % (graph, fstype, ctx.cfg.get("sandbox", "local_candidates", ""))}
+
+
+def storage_problem(ctx):
+    """CwrapError text when podman cannot work because of where its storage is, else None."""
+    plan = podman_storage_plan(ctx)
+    if plan["state"] == "create":
+        return plan["message"] + ". Run cwrap's install.sh again: it moves the storage to %s" % plan["graphroot"]
+    if plan["state"] in ("conf-nfs", "no-local"):
+        return plan["message"]
+    return None
+
+
+def native_overlay_works(ctx, dirpath):
+    """Can podman (as a normal user) make overlay mounts in dirpath, whiteouts included? Tried with
+    `podman unshare` and a throwaway storage of its own there. None when podman cannot be asked."""
+    if not ctx.host.which("podman"):
+        return None
+    probe = os.path.join(dirpath, ".cwrap-overlay-probe.%d" % os.getpid())
+    conf = os.path.join(probe, "storage.conf")
+    env = dict(os.environ, CONTAINERS_STORAGE_CONF=conf)
+    os.makedirs(os.path.join(probe, "t"))
+    try:
+        with open(conf, "w") as fh:
+            fh.write('[storage]\ndriver = "vfs"\ngraphroot = "%s/g"\nrunroot = "%s/r"\n' % (probe, probe))
+        try:
+            r = subprocess.run(["podman", "unshare", "sh", "-c", OVERLAY_PROBE, "sh", os.path.join(probe, "t")],
+                               env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if "overlay-ok" in r.stdout:
+            return True
+        debug("overlay probe in %s: exit %d: %s" % (dirpath, r.returncode, r.stderr.strip()))
+        return None if r.returncode == 125 else False      # 125: podman itself failed
+    finally:
+        subprocess.run(["podman", "unshare", "rm", "-rf", probe], env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def storage_needs_fuse(ctx, graphroot):
+    """True if podman's storage in graphroot needs fuse-overlayfs: the kernel refuses overlay
+    mounts of normal users there (probed), or, without a working podman to ask, kernel < 5.13."""
+    parent = nearest_existing(graphroot)
+    if not os.access(parent, os.W_OK):
+        parent = None
+    works = native_overlay_works(ctx, parent) if parent else None
+    if works is None:
+        return version_tuple(os.uname().release.split("-")[0]) < (5, 13)
+    return not works
+
+
+def storage_conf_content(graphroot, mount_program=None):
+    text = ('%s (install.sh): the home is on a network filesystem, where podman\'s storage does not\n'
+            '# work, so it is on this computer\'s local disk. Other computers with the same home need\n'
+            '# the same directory (or edit graphroot).\n'
+            '[storage]\ndriver = "overlay"\ngraphroot = "%s"\n' % (STORAGE_CONF_HEADER, graphroot))
+    if mount_program:
+        text += ('\n[storage.options.overlay]\n'
+                 '# the kernel does not let normal users make overlay mounts there: FUSE instead\n'
+                 'mount_program = "%s"\n' % mount_program)
+    return text
+
+
+def cmd_storage(ctx):
+    """Hidden command `_storage [plan|write]` for install.sh: plan prints state=, graphroot=, fuse=,
+    message= lines; write creates the storage.conf the plan asks for."""
+    action = (ctx.args.rest[0] if ctx.args.rest else "plan")
+    plan = podman_storage_plan(ctx)
+    fuse = plan["state"] == "create" and storage_needs_fuse(ctx, plan["graphroot"])
+    if action == "plan":
+        print("state=%s\ngraphroot=%s\nfuse=%s\nmessage=%s"
+              % (plan["state"], plan["graphroot"], "yes" if fuse else "no", plan["message"]))
+        return 0
+    if action != "write":
+        raise CwrapError("usage: cwrap _storage [plan|write]")
+    if plan["state"] != "create":
+        print(plan["message"])
+        return 0 if plan["state"] in ("ok", "external") else 1
+    mp = None
+    if fuse:
+        mp = ctx.host.which("fuse-overlayfs")
+        if not mp:
+            raise CwrapError("podman's storage needs fuse-overlayfs here (the kernel refuses overlay mounts of "
+                             "normal users in %s); install the package fuse-overlayfs" % plan["graphroot"])
+    conf = storage_conf_path(ctx.host)
+    if ctx.dry_run:
+        print("would write %s:\n%s" % (conf, storage_conf_content(plan["graphroot"], mp)))
+        return 0
+    os.makedirs(plan["graphroot"], mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(conf), exist_ok=True)
+    with open(conf + ".cwrap-new", "w") as fh:
+        fh.write(storage_conf_content(plan["graphroot"], mp))
+    os.replace(conf + ".cwrap-new", conf)
+    rc, out, err = ctx.host.run(["podman", "info", "--format", "{{.Store.GraphRoot}} {{.Store.GraphDriverName}}"],
+                                timeout=120)
+    if rc != 0 or out.split()[:1] != [plan["graphroot"]]:
+        raise CwrapError("wrote %s, but podman does not use it: %s" % (conf, (err or out).strip() or "exit %d" % rc))
+    info("wrote %s: podman's storage is now in %s (%s%s)" % (conf, plan["graphroot"], out.split()[1],
+                                                              ", with fuse-overlayfs" if mp else ""))
+    return 0
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2847,6 +3023,9 @@ def cmd_sync_config(ctx):
 
 def prepare_session(ctx):
     podman_caps(ctx)                           # fails early without podman
+    why = storage_problem(ctx)
+    if why:
+        raise CwrapError(why)
     if not ctx.dry_run:
         ctx.sbx.ensure()
         copy_from_host(ctx)
@@ -3037,6 +3216,11 @@ def cmd_config(ctx):
 def doctor_podman(ctx, res):
     """podman checks of `cwrap doctor`. False: nothing else can work."""
     host = ctx.host
+    plan = podman_storage_plan(ctx)
+    if plan["state"] in ("ok", "external"):
+        res("OK", plan["message"])
+    else:
+        res("FAIL", storage_problem(ctx))
     try:
         caps = podman_caps(ctx)
     except CwrapError as exc:
@@ -4333,6 +4517,9 @@ def ensure_instance(ctx, quiet=False):
         if not host.which(tool):
             raise CwrapError("%s is not installed; see `cwrap doctor`" % tool)
     podman_caps(ctx)
+    why = storage_problem(ctx)
+    if why:
+        raise CwrapError(why)
     if not gui_tree(ctx):
         raise CwrapError("the GUI tree is missing in %s (admin: cwrap admin fetch gui)"
                          % os.path.join(ctx.apps, "gui"))
@@ -5286,6 +5473,8 @@ def parse_args(argv):
     if cmd == "config":
         p.add_argument("action", nargs="?")
         p.add_argument("rest", nargs="*")
+    if cmd == "_storage":
+        p.add_argument("rest", nargs="*")
     if cmd == "bind":
         p.add_argument("src", nargs="?")
         p.add_argument("name", nargs="?")
@@ -5358,6 +5547,8 @@ def main(argv=None):
             auto = cfg.get("sandbox", "base", "auto").strip() in ("", "auto")
             print("%s %s" % ("auto" if auto else "configured", ctx.sbx.base))
             return 0
+        if c == "_storage":
+            return cmd_storage(ctx)                # for install.sh
         if c == "_userns":
             # for install.sh: can podman create a user namespace?
             argv = ["podman", "unshare", "true"]
