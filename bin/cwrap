@@ -169,6 +169,13 @@ password_store = auto
 # which Firefox the sandbox uses, first usable wins: host (a real /usr/bin/firefox) | bundled
 order = host bundled
 
+[apps]
+# which form of the installation's apps to use when it has both (cwrap admin fetch --format both):
+# auto (the squashfs image when squashfuse is installed, else the unpacked directory) |
+# squashfs (the image; fast on a network share) | dir (the unpacked directory; maybe faster on a
+# local disk, as in a laptop copy). A warning when the preferred form is missing and the other is used
+prefer = auto
+
 [shell]
 # login shell inside the sandbox: auto = the user's shell from passwd (if present), else bash
 program = auto
@@ -206,7 +213,8 @@ overwrite = no
 # versions of each app kept by cwrap admin prune, the current one included
 keep = 3
 # new app versions: squashfs (one image file each, mounted with squashfuse: fast on a network share;
-# needs mksquashfs here and squashfuse where cwrap runs) | dir (unpacked directories)
+# needs mksquashfs here and squashfuse where cwrap runs) | dir (unpacked directories) | both
+# (each user takes the one of [apps] prefer); cwrap admin fetch --format overrides it
 format = squashfs
 # compression of the images: lz4 (fastest to read) | zstd | gzip | xz
 compression = lz4
@@ -3164,6 +3172,10 @@ def check_config_value(ctx, section, key, value):
     host = ctx.host
     if (section, key) == ("gui", "clipboard") and value not in ("both", "to-sandbox", "from-sandbox", "off"):
         raise CwrapError("[gui] clipboard must be both, to-sandbox, from-sandbox or off")
+    if (section, key) == ("apps", "prefer") and value not in ("auto", "squashfs", "dir"):
+        raise CwrapError("[apps] prefer must be auto, squashfs or dir")
+    if (section, key) == ("admin", "format") and value not in ("squashfs", "dir", "both"):
+        raise CwrapError("[admin] format must be squashfs, dir or both")
     if (section, key) == ("sandbox", "runtime") and value != "podman":
         raise CwrapError("[sandbox] runtime must be podman (the bwrap runtime ended with cwrap 0.2)")
     if section == "sandbox" and key in ("base", "home") and value not in ("", "auto"):
@@ -3360,14 +3372,18 @@ def cmd_doctor(ctx):
     else:
         res("WARN", "no browser for the sandbox (the host Firefox is missing or a snap/flatpak; admin: "
                     "cwrap admin fetch firefox): signing in to Claude needs one")
-    images = [a for a in FETCH_APPS if (app_current(ctx, a) or AppVersion(a, "", "", False)).image]
+    try:
+        choices = {a: app_choice(ctx, a) for a in FETCH_APPS}
+    except CwrapError as exc:
+        res("FAIL", str(exc))
+        choices = {}
+    for a, (_, note) in sorted(choices.items()):
+        if note:
+            res("WARN", note)
+    images = [a for a, (av, _) in sorted(choices.items()) if av and av.image]
     if images and not squashfuse_prog(host):
-        unpacked = all(os.path.isdir(app_current(ctx, a).path[:-len(APP_IMAGE)]) for a in images)
-        res("WARN" if unpacked else "FAIL",
-            "squashfuse is missing (package %s): the apps %s are squashfs images%s"
-            % (pkg_names(host, "squashfuse"), ", ".join(images),
-               "; cwrap uses their unpacked directories until the admin removes them" if unpacked
-               else " and cannot be mounted"))
+        res("FAIL", "squashfuse is missing (package %s): the apps %s are squashfs images only and cannot "
+                    "be mounted" % (pkg_names(host, "squashfuse"), ", ".join(images)))
     elif images:
         try:
             app_roots(ctx, FETCH_APPS)
@@ -3480,18 +3496,42 @@ class AppVersion:
         return " (image)" if self.image else ""
 
 
-def app_current(ctx, app):
-    """The current version of an app (AppVersion), or None. An image wins over a directory of the
-    same version (one converted with `cwrap admin squash`)."""
+def apps_prefer(ctx):
+    """[apps] prefer: auto | squashfs | dir."""
+    pref = (ctx.cfg.get("apps", "prefer", "auto") or "auto").strip()
+    if pref not in ("auto", "squashfs", "dir"):
+        raise CwrapError("[apps] prefer must be auto, squashfs or dir (got '%s')" % pref)
+    return pref
+
+
+def app_choice(ctx, app):
+    """(AppVersion or None, warning or None): the current version of an app in the form [apps]
+    prefer asks for, or the other form (with a warning when the preference was not met)."""
     base = os.path.join(ctx.apps, app)
     ver = read_current(base)
     if not ver or not SAFE_VERSION.match(ver):
-        return None
-    img = os.path.join(base, ver + APP_IMAGE)
-    if os.path.isfile(img):
-        return AppVersion(app, ver, img, True)
-    d = os.path.join(base, ver)
-    return AppVersion(app, ver, d, False) if os.path.isdir(d) else None
+        return None, None
+    img, d = os.path.join(base, ver + APP_IMAGE), os.path.join(base, ver)
+    image = AppVersion(app, ver, img, True) if os.path.isfile(img) else None
+    unpacked = AppVersion(app, ver, d, False) if os.path.isdir(d) else None
+    pref = apps_prefer(ctx)
+    if pref == "dir":
+        if unpacked or not image:
+            return unpacked, None
+        return image, "%s %s has no unpacked directory ([apps] prefer = dir): using its image" % (app, ver)
+    if image and (squashfuse_prog(ctx.host) or not unpacked):
+        return image, None             # (without squashfuse and without a directory: mounting fails)
+    if image:
+        return unpacked, ("squashfuse is not installed (package %s): using the unpacked directory of %s %s"
+                          % (pkg_names(ctx.host, "squashfuse"), app, ver))
+    if unpacked and pref == "squashfs":
+        return unpacked, "%s %s has no image ([apps] prefer = squashfs): using its unpacked directory" % (app, ver)
+    return unpacked, None
+
+
+def app_current(ctx, app):
+    """The current version of an app (AppVersion) in the form it is used in, or None."""
+    return app_choice(ctx, app)[0]
 
 
 def squashfuse_prog(host):
@@ -3521,13 +3561,9 @@ def app_roots(ctx, apps):
     todo = [a for a in apps if a not in cache]
     images = []
     for a in todo:
-        av = app_current(ctx, a)
-        if av is not None and av.image and not squashfuse_prog(ctx.host) and \
-                os.path.isdir(av.path[:-len(APP_IMAGE)]):
-            # no squashfuse here yet: the directory the image was made from (until admin prune)
-            once(warn, "squashfuse is not installed (package %s): using the unpacked app versions; "
-                       "install it, they will be removed" % pkg_names(ctx.host, "squashfuse"))
-            av = AppVersion(a, av.ver, av.path[:-len(APP_IMAGE)], False)
+        av, note = app_choice(ctx, a)
+        if note:
+            once(warn, note)
         if av is None:
             cache[a] = None
         elif av.image:
@@ -3585,10 +3621,20 @@ def mount_app_images(ctx, images):
 
 def cmd_apps(ctx):
     """_apps release: detach this install's image mounts (lazily: running sandboxes keep theirs).
-    For tests/verify-host.sh, which uses the user's podman namespace."""
-    if (ctx.args.rest or [""])[0] != "release":
-        raise CwrapError("usage: cwrap _apps release")
-    dirs = [app_mount_dir(ctx, av) for av in (app_current(ctx, a) for a in FETCH_APPS) if av and av.image]
+    For tests/verify-host.sh, which uses the user's podman namespace.
+    _apps prefer: print [apps] prefer (for install.sh)."""
+    action = (ctx.args.rest or [""])[0]
+    if action == "prefer":
+        print(apps_prefer(ctx))
+        return 0
+    if action != "release":
+        raise CwrapError("usage: cwrap _apps release|prefer")
+    dirs = []
+    for a in FETCH_APPS:
+        ver = read_current(os.path.join(ctx.apps, a))
+        img = os.path.join(ctx.apps, a, ver + APP_IMAGE)
+        if ver and os.path.isfile(img):
+            dirs.append(app_mount_dir(ctx, AppVersion(a, ver, img, True)))
     if dirs and ctx.host.which("podman"):
         script = os.path.join(ctx.repo, "lib", "host", "appmount.py")
         ctx.host.run(["podman", "unshare", "/usr/bin/python3", "-I", script], timeout=60,
@@ -3953,15 +3999,34 @@ def build_gui_tree(ctx, dest, version, xpra_version, build=True):
 
 
 def app_format(ctx):
-    """[admin] format: squashfs (one image file per version, the default) | dir (unpacked)."""
-    fmt = (ctx.cfg.get("admin", "format", "squashfs") or "squashfs").strip()
-    if fmt not in ("squashfs", "dir"):
-        raise CwrapError("[admin] format must be squashfs or dir (got '%s')" % fmt)
+    """New versions: squashfs (one image file each, the default) | dir (unpacked) | both. From
+    `admin fetch --format`, else [admin] format."""
+    fmt = (getattr(ctx.args, "format", None) or ctx.cfg.get("admin", "format", "squashfs") or "squashfs").strip()
+    if fmt not in ("squashfs", "dir", "both"):
+        raise CwrapError("the app format must be squashfs, dir or both (got '%s')" % fmt)
     return fmt
 
 
-def version_present(base, ver):
-    return os.path.isfile(os.path.join(base, ver + APP_IMAGE)) or os.path.isdir(os.path.join(base, ver))
+def version_present(base, ver, fmt="squashfs"):
+    """Whether the version is there; with fmt both, in both forms."""
+    img, d = os.path.isfile(os.path.join(base, ver + APP_IMAGE)), os.path.isdir(os.path.join(base, ver))
+    return (img and d) if fmt == "both" else (img or d)
+
+
+def unsquash_image(ctx, img, dest):
+    """Unpack an image into the directory dest (via dest.partial)."""
+    prog = ctx.host.which("unsquashfs")
+    if not prog:
+        raise CwrapError("unsquashfs is not installed (package squashfs-tools)")
+    part = dest + ".partial"
+    if os.path.lexists(part):
+        remove_tree(ctx, part)
+    info("unpacking %s into %s" % (img, dest))
+    rc, out, err = ctx.host.run([prog, "-no-xattrs", "-no-progress", "-d", part, img], timeout=3600)
+    if rc != 0:
+        remove_tree(ctx, part)
+        raise CwrapError("unsquashfs failed (exit %d): %s" % (rc, ((err or out).strip().splitlines() or ["?"])[-1]))
+    os.rename(part, dest)
 
 
 def check_app_tree(app, tree):
@@ -4037,7 +4102,8 @@ def fetch_app(ctx, app, check=False):
         raise CwrapError("refusing the odd version name %r of %s" % (ver, label))
     base = app_base(ctx, app)
     cur = read_current(base)
-    if cur == ver and version_present(base, ver):
+    fmt = app_format(ctx)
+    if cur == ver and version_present(base, ver, fmt):
         info("%s %s is current" % (label, ver))
         return False
     if check or ctx.dry_run:
@@ -4046,18 +4112,25 @@ def fetch_app(ctx, app, check=False):
                                                  ", ".join(f[0] for f in files))))
         return True
     os.makedirs(base, exist_ok=True)
-    if not version_present(base, ver):
-        image = app_format(ctx) == "squashfs"
-        if image and not ctx.host.which("mksquashfs"):
-            raise CwrapError("mksquashfs is not installed (package squashfs-tools); or keep the apps "
-                             "unpacked: cwrap config set admin.format dir")
+    img, dest = os.path.join(base, ver + APP_IMAGE), os.path.join(base, ver)
+    want_img, want_dir = fmt in ("squashfs", "both"), fmt in ("dir", "both")
+    if want_img and not os.path.isfile(img) and not ctx.host.which("mksquashfs"):
+        raise CwrapError("mksquashfs is not installed (package squashfs-tools); or keep the apps "
+                         "unpacked: cwrap admin fetch --format dir")
+    if version_present(base, ver, fmt):
+        pass
+    elif fmt == "both" and os.path.isdir(dest):            # the other form from the one there
+        squash_tree(ctx, app, dest, img)
+    elif fmt == "both" and os.path.isfile(img):
+        unsquash_image(ctx, img, dest)
+    else:
         work = None
-        if image:
+        if want_img:
             os.makedirs(ctx.sbx.state, exist_ok=True)
             work = tempfile.mkdtemp(prefix="fetch-%s." % app, dir=ctx.sbx.state)   # local disk
             part = os.path.join(work, "tree")
         else:
-            part = os.path.join(base, ver + ".partial")
+            part = dest + ".partial"
             if os.path.lexists(part):
                 remove_tree(ctx, part)
         try:
@@ -4066,10 +4139,16 @@ def fetch_app(ctx, app, check=False):
             else:
                 download_app(ctx, app, files, part)
             check_app_tree(app, part)
-            if image:
-                squash_tree(ctx, app, part, os.path.join(base, ver + APP_IMAGE))
-            else:
-                os.rename(part, os.path.join(base, ver))
+            if want_img:
+                squash_tree(ctx, app, part, img)
+            if want_dir and work:
+                info("copying the unpacked %s %s into %s" % (app, ver, dest))
+                if os.path.lexists(dest + ".partial"):
+                    remove_tree(ctx, dest + ".partial")
+                shutil.copytree(part, dest + ".partial", symlinks=True)
+                os.rename(dest + ".partial", dest)
+            elif want_dir:
+                os.rename(part, dest)
         finally:
             if work:
                 remove_tree(ctx, work)
@@ -4155,11 +4234,13 @@ def remove_version(ctx, base, ver):
         shutil.rmtree(os.path.join(base, ver), ignore_errors=True)
 
 
-def prune_apps(ctx, keep):
+def prune_apps(ctx, keep, twins=True):
     """Remove all but the `keep` newest versions of each app (the current one always stays), and
-    versions used by this user's running sandboxes; and the directory of a version that is also an
-    image (made by `cwrap admin squash`). Returns the number of versions and leftovers removed."""
+    versions used by this user's running sandboxes; with twins and format squashfs, also the
+    directory of a version that is an image too (made by `cwrap admin squash`). Returns the number
+    of versions and leftovers removed."""
     used = versions_in_use(ctx)
+    twins = twins and app_format(ctx) == "squashfs"
     removed = 0
     for label, base in app_bases(ctx):
         cur = read_current(base)
@@ -4167,7 +4248,7 @@ def prune_apps(ctx, keep):
         order = ([cur] if cur in vers else []) + [v for v in vers if v != cur]
         mine = used.get(label, set())
         gone = [(v, "version") for v in order[max(keep, 1):] if v not in mine]
-        gone += [(v, "dir") for v in order[:max(keep, 1)] if v not in mine
+        gone += [(v, "dir") for v in order[:max(keep, 1)] if twins and v not in mine
                  and os.path.isfile(os.path.join(base, v + APP_IMAGE)) and os.path.isdir(os.path.join(base, v))]
         try:
             gone += [(n, "partial") for n in os.listdir(base) if n.endswith(".partial")
@@ -4208,8 +4289,8 @@ def cmd_admin(ctx):
         print("install: %s" % ctx.repo)
         return 0
     if action not in ("fetch", "prune", "squash"):
-        raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] [--no-build] | "
-                         "squash [APP...|all] | prune [--keep N]]")
+        raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] [--no-build] "
+                         "[--format squashfs|dir|both] | squash [APP...|all] | prune [--keep N]]")
     lock = None if (ctx.dry_run or a.check) else fetch_lock(ctx)
     old_umask = os.umask(0o022)               # the share: everyone reads what the admin fetched
     try:
@@ -4286,6 +4367,17 @@ def run_rsync(args):
         raise CwrapError("rsync failed (exit %d)" % rc)
 
 
+def rsync_dirs(src):
+    """Names of the directories in the rsync source directory src (ssh may ask on the terminal)."""
+    try:
+        out = subprocess.run(["rsync", "--list-only", src.rstrip("/") + "/"], stdout=subprocess.PIPE,
+                             universal_newlines=True).stdout
+    except OSError:
+        return set()
+    return {line.split(None, 4)[4] for line in out.splitlines()
+            if line.startswith("d") and len(line.split(None, 4)) == 5}
+
+
 def self_update_apps(ctx, src):
     """Copy the source's current app versions and make them current; then remove local versions no
     longer needed."""
@@ -4307,7 +4399,12 @@ def self_update_apps(ctx, src):
         dest = os.path.join(base, ver)
         os.makedirs(base, exist_ok=True)
         meta = os.path.join(incoming, rel, ver + APP_IMAGE + ".json")
-        if os.path.isfile(meta):
+        # the form [apps] prefer asks for, when the source has it (an install fetched with --format both)
+        use_dir = not os.path.isfile(meta) or (apps_prefer(ctx) == "dir" and
+                                               ver in rsync_dirs(src_join(src, "apps", rel)))
+        if not use_dir:
+            if apps_prefer(ctx) == "dir":
+                info("%s has no unpacked %s %s ([apps] prefer = dir): copying its image" % (src, rel, ver))
             # rsync writes a new file and renames it: mounts of an older copy keep theirs
             img = os.path.join(base, ver + APP_IMAGE)
             run_rsync(["-a", src_join(src, "apps", rel, ver + APP_IMAGE), img])
@@ -4328,7 +4425,7 @@ def self_update_apps(ctx, src):
             write_current(base, ver)
             info("%s %s is now current" % (rel, ver))
     shutil.rmtree(incoming, ignore_errors=True)
-    prune_apps(ctx, 2)
+    prune_apps(ctx, 2, twins=False)
 
 
 def cmd_self_update(ctx):
@@ -5705,9 +5802,11 @@ commands:
                           update a local copy (laptop) with rsync from the share or a server that has
                           it mounted (SRC like server:/path/claude-wrap; remembered after the first time)
   admin [status]          the app versions in the install (Claude Desktop, VS Code, Firefox ESR, GUI tree)
-  admin fetch [APP...|all] [--check]
+  admin fetch [APP...|all] [--check] [--format squashfs|dir|both]
                           download the latest versions into the install (checksums verified);
-                          --check: only show what is newer. Running sandboxes keep their version
+                          --check: only show what is newer. Running sandboxes keep their version.
+                          --format: as squashfs images (the default; [admin] format), unpacked
+                          directories, or both (each user takes the one of [apps] prefer)
   admin squash [APP...|all]
                           turn current versions that are directories into squashfs images
   admin prune [--keep N]  remove old app versions (default: keep 3, [admin] keep), and the
@@ -5834,6 +5933,7 @@ def parse_args(argv):
         p.add_argument("names", nargs="*")
         p.add_argument("--check", action="store_true")
         p.add_argument("--keep", type=int)
+        p.add_argument("--format", choices=("squashfs", "dir", "both"))
         p.add_argument("--no-build", action="store_true",
                        help="gui: unpack the GUI image built earlier on this computer instead of building")
     if cmd == "browser":

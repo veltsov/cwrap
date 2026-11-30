@@ -133,8 +133,15 @@ check_packages() {
         *fuse=yes*) have fuse-overlayfs ||
             need fuse-overlayfs "podman's storage (the kernel refuses overlay mounts of normal users on the local disk)" ;;
     esac
-    have squashfuse_ll || have squashfuse ||
-        need squashfuse "mounts the apps (squashfs images on the share: Claude Desktop, VS Code, Firefox, GUI)"
+    # the apps come as squashfs images; with [apps] prefer = dir only where the install has no
+    # unpacked versions (cwrap admin fetch --format both)
+    if ! have squashfuse_ll && ! have squashfuse; then
+        if [ "$("${here}/bin/cwrap" _apps prefer 2>/dev/null)" = dir ]; then
+            want squashfuse "mounts the apps when the install has them only as squashfs images"
+        else
+            need squashfuse "mounts the apps (squashfs images on the share: Claude Desktop, VS Code, Firefox, GUI)"
+        fi
+    fi
     have dbus-daemon  || need dbus "the sandbox's own session bus"
     have gnome-keyring-daemon || need gnome-keyring "the sandbox keyring (Claude Desktop's sign-in)"
     have secret-tool  || need libsecret-tools "keeps the sandbox keyring password in your keyring"

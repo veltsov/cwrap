@@ -1674,9 +1674,12 @@ class AppImageTest(Base):
         setattr(cw, name, value)
         self.addCleanup(setattr, cw, name, orig)
 
-    def actx(self, argv=("admin",), ini=""):
+    def actx(self, argv=("admin",), ini="", squashfuse=True):
         ctx = self.ctx(argv=argv, ini=ini)
         ctx.apps = os.path.join(self.tmp, "apps")
+        real = shutil.which
+        ctx.host.which = lambda name: (("/usr/bin/" + name if squashfuse else None)
+                                       if name.startswith("squashfuse") else real(name))
         return ctx
 
     def tree(self, path, app="vscode"):
@@ -1750,9 +1753,13 @@ class AppImageTest(Base):
         self.assertEqual(cw.prune_apps(ctx, 2), 2)          # 1.0, and the directory of 3.0
         self.assertEqual(sorted(os.listdir(base)), ["2.0.sqfs", "2.0.sqfs.json", "3.0.sqfs", "3.0.sqfs.json",
                                                     "current"])
+        # [admin] format = both: the directories stay
+        os.makedirs(os.path.join(base, "3.0"))
+        self.assertEqual(cw.prune_apps(self.actx(ini="[admin]\nformat = both\n"), 2), 0)
+        self.assertTrue(os.path.isdir(os.path.join(base, "3.0")))
 
-    def image_ctx(self, argv):
-        ctx = self.actx(argv=argv)
+    def image_ctx(self, argv, ini="", squashfuse=True):
+        ctx = self.actx(argv=argv, ini=ini, squashfuse=squashfuse)
         base = os.path.join(ctx.apps, "vscode")
         cw.squash_tree(ctx, "vscode", self.tree(os.path.join(tempfile.mkdtemp(dir=self.tmp), "t")),
                        os.path.join(base, "1.0.sqfs"))
@@ -1793,12 +1800,64 @@ class AppImageTest(Base):
             cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)
 
     def test_directory_while_squashfuse_is_missing(self):
-        ctx = self.image_ctx(("shell",))
-        ctx.host.which = lambda name: None
+        ctx = self.image_ctx(("shell",), squashfuse=False)
         os.makedirs(os.path.join(ctx.apps, "vscode", "1.0"))      # what the image was made from
         roots = cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)
         self.assertEqual(roots["vscode"][1], os.path.join(ctx.apps, "vscode", "1.0"))
         self.assertFalse(roots["vscode"][0].image)
+
+    def test_preference(self):
+        """[apps] prefer picks the form; a warning only when the preferred one is missing."""
+        def choice(ini, image=True, unpacked=True, squashfuse=True):
+            shutil.rmtree(os.path.join(self.tmp, "apps"), ignore_errors=True)
+            ctx = self.actx(ini=ini, squashfuse=squashfuse)
+            base = os.path.join(ctx.apps, "vscode")
+            os.makedirs(base)
+            cw.write_current(base, "1.0")
+            if image:
+                open(os.path.join(base, "1.0.sqfs"), "w").close()
+            if unpacked:
+                os.makedirs(os.path.join(base, "1.0"))
+            av, note = cw.app_choice(ctx, "vscode")
+            return ("image" if av.image else "dir"), bool(note)
+        for ini in ("", "[apps]\nprefer = auto\n", "[apps]\nprefer = squashfs\n"):
+            self.assertEqual(choice(ini), ("image", False))
+            self.assertEqual(choice(ini, unpacked=False), ("image", False))
+            self.assertEqual(choice(ini, squashfuse=False), ("dir", True))
+        self.assertEqual(choice("", image=False), ("dir", False))                      # auto: no fuss
+        self.assertEqual(choice("[apps]\nprefer = squashfs\n", image=False), ("dir", True))
+        dir_ini = "[apps]\nprefer = dir\n"
+        self.assertEqual(choice(dir_ini), ("dir", False))
+        self.assertEqual(choice(dir_ini, squashfuse=False), ("dir", False))
+        self.assertEqual(choice(dir_ini, image=False), ("dir", False))
+        self.assertEqual(choice(dir_ini, unpacked=False), ("image", True))
+        with self.assertRaisesRegex(cw.CwrapError, "prefer must be"):
+            choice("[apps]\nprefer = zip\n")
+        with self.assertRaises(cw.CwrapError):
+            cw.check_config_value(self.actx(), "apps", "prefer", "zip")
+
+    def test_fetch_both(self):
+        ctx = self.actx(argv=("admin", "fetch", "--format", "both"))
+        self.assertEqual(cw.app_format(ctx), "both")
+        self.patched("latest_app", lambda app: ("2.0", [("https://x/y.tar.gz", "00", 0, "tar")]))
+        self.patched("download_app", lambda c, app, files, part: self.tree(part))
+        self.assertTrue(cw.fetch_app(ctx, "vscode"))
+        base = os.path.join(ctx.apps, "vscode")
+        self.assertEqual(sorted(os.listdir(base)), ["2.0", "2.0.sqfs", "2.0.sqfs.json", "current"])
+        self.assertTrue(os.path.isfile(os.path.join(base, "2.0", "VSCode-linux-x64", "code")))
+        self.assertTrue(os.path.islink(os.path.join(base, "2.0", "bin")))
+        self.assertFalse(cw.fetch_app(ctx, "vscode"))
+        # one form there: the other is made from it, nothing is downloaded
+        self.patched("download_app", lambda *a: self.fail("downloaded again"))
+        shutil.rmtree(os.path.join(base, "2.0"))
+        self.assertTrue(cw.fetch_app(ctx, "vscode"))
+        self.assertTrue(os.path.isfile(os.path.join(base, "2.0", "VSCode-linux-x64", "code")))
+        for f in ("2.0.sqfs", "2.0.sqfs.json"):
+            os.unlink(os.path.join(base, f))
+        self.assertTrue(cw.fetch_app(ctx, "vscode"))
+        self.assertTrue(os.path.isfile(os.path.join(base, "2.0.sqfs")))
+        # without --format: the configured squashfs; either form counts as there
+        self.assertFalse(cw.fetch_app(self.actx(), "vscode"))
 
     def test_menu_icon_from_image(self):
         ctx = self.image_ctx(("--profile", "default", "menu"))
@@ -1817,6 +1876,14 @@ class AppImageTest(Base):
         self.assertEqual(sorted(os.listdir(os.path.join(ctx.apps, "vscode"))),
                          ["1.0.sqfs", "1.0.sqfs.json", "current"])
         self.assertTrue(cw.app_current(ctx, "vscode").image)
+        # a laptop that prefers directories, from an install that has both
+        os.makedirs(os.path.join(src.apps, "vscode", "1.0", "VSCode-linux-x64"))
+        open(os.path.join(src.apps, "vscode", "1.0", "VSCode-linux-x64", "code"), "w").close()
+        ctx = self.actx(argv=("self-update",), ini="[apps]\nprefer = dir\n")
+        ctx.apps = os.path.join(self.tmp, "laptop-apps")
+        cw.self_update_apps(ctx, os.path.dirname(src.apps))
+        self.assertEqual(sorted(os.listdir(os.path.join(ctx.apps, "vscode"))), ["1.0", "current"])
+        self.assertFalse(cw.app_current(ctx, "vscode").image)
 
 
 class InstallTest(Base):

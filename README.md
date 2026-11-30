@@ -82,8 +82,19 @@ rsync SERVER:/m/phys/rota/software/cwrap/install.sh /tmp/
 bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
 ```
 
-This copies cwrap and the current app versions (about 2 GB) to `~/.local/opt/claude-wrap` and
+This copies cwrap and the current app versions (about 1.3 GB) to `~/.local/opt/claude-wrap` and
 installs from there. Update it later with `cwrap self-update`.
+
+The apps come as squashfs images, mounted with squashfuse: much faster on a network share. On a
+laptop's local disk the unpacked directories may start a little faster. If the share has them too
+(the admin fetched with `--format both`), choose them before the copy:
+
+```bash
+mkdir -p ~/.config/cwrap && printf '[apps]\nprefer = dir\n' >> ~/.config/cwrap/cwrap.ini
+```
+
+`[apps] prefer` is `auto` (the image when squashfuse is installed, else the directory), `squashfs`
+or `dir`. cwrap warns when the form you prefer is missing and it uses the other one.
 
 Afterwards check that everything is in place:
 

@@ -32,7 +32,10 @@ downloaded applications:
   directories and 9 s from images. Every computer needs the package `squashfuse` (`install.sh`
   asks for it).
 - Versions unpacked into a directory `VERSION/` (installations from before cwrap 0.3, or
-  `[admin] format = dir`) still work; an image wins over a directory of the same version.
+  `[admin] format = dir`) still work. With both forms of a version (`[admin] format = both`, or
+  `cwrap admin fetch --format both`), each user takes the one of their `[apps] prefer`: `auto` (the
+  image when squashfuse is installed, else the directory), `squashfs` or `dir`. cwrap warns only
+  when the preferred form is missing and it uses the other one.
 - Each user's sandboxes, configuration and runtime files live in the user's own home or on the
   local disk; nothing per-user is written to the installation.
 - A running GUI instance keeps the app versions it started with; new versions are used from the
@@ -87,6 +90,9 @@ fetch unpacks on the local disk, checks the tree, writes `VERSION.sqfs.partial`,
 complete and only then switches `current`, so an interrupted fetch never breaks the installation.
 Only one fetch, squash or prune runs at a time; a second one stops with a message.
 
+`--format squashfs|dir|both` overrides `[admin] format` for one fetch. With `both`, a version
+that is there in one form gets the other one made from it (nothing is downloaded again).
+
 An installation with unpacked versions is converted in place:
 
 ```bash
@@ -105,7 +111,8 @@ Old versions stay until you remove them:
 ```
 
 Prune never removes the current version or the versions used by *your own* running sandboxes;
-it also removes the directories of versions that are images too. It cannot see other users'
+with `[admin] format = squashfs` it also removes the directories of versions that are images too
+(with `both` it keeps them). It cannot see other users'
 sandboxes: someone who has not restarted Claude Desktop since two updates ago still uses an older
 version, and once its file is gone from the share, that computer can no longer read from it (an
 NFS client keeps only its own open files alive). Keep at least 2 and prune some days after an
@@ -142,7 +149,7 @@ TasksMax = 4000
 
 [admin]
 keep = 3                                     ; versions of each app kept by cwrap admin prune
-format = squashfs                            ; new versions as images (or: dir, unpacked)
+format = squashfs                            ; new versions as images (or: dir, unpacked; both)
 compression = lz4                            ; of the images: lz4 (fastest to read), zstd, gzip, xz
 ```
 
@@ -305,7 +312,10 @@ bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
 ```
 
 - The copy goes to `~/.local/opt/claude-wrap` (`--local DIR` for another place). Only the
-  current app versions are copied (about 1.3 GB as images).
+  current app versions are copied (about 1.3 GB as images). A user with `[apps] prefer = dir`
+  gets the unpacked directories (about 2.5 GB) when the share has them: fetch with
+  `--format both` (or `[admin] format = both`) to offer that. Unpacked apps on a laptop's local
+  disk may start faster than through squashfuse.
 - `cwrap self-update` later fetches the new code and the new current versions from the same
   source (it is recorded in `.cwrap-install.json`). Unchanged files are hard-linked, not copied
   again; the switch to new versions happens only after everything has arrived. Two versions of
