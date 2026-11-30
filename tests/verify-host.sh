@@ -202,6 +202,8 @@ cleanup() {
         cw stop --force >/dev/null 2>&1
     fi
     systemctl --user stop cwrap-verify-forward.service >/dev/null 2>&1
+    # the mounts of this install's app images: they are in the user's own podman namespace
+    "${cwrap}" _apps release >/dev/null 2>&1
     [ -n "${listeners}" ] && kill ${listeners} 2>/dev/null
     diagnostics "${orig_args[@]+"${orig_args[@]}"}" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >> "${log}"
     echo "log: ${log}"
@@ -281,6 +283,23 @@ n="$(inside sh -c 'ls -d /proc/[0-9]* | wc -l')"
 check "[links] symlink exists inside" inside test -L /cwrap-verify-link
 check "cwrap's host-side run directory is not visible (/run/cwrap holds only lib, apps)" \
     inside sh -c '[ -z "$(ls -A /run/cwrap | grep -vx "lib\|apps")" ] && ! ls -A "/run/user/$(id -u)" | grep -qx cwrap'
+
+# --- app images (APP/VERSION.sqfs, mounted with squashfuse in podman's namespace) -----------------------
+inst="$(dirname "$(dirname "${cwrap}")")"
+images=()
+for a in claude-desktop vscode firefox gui; do
+    v="$(cat "${inst}/apps/${a}/current" 2>/dev/null)"
+    [ -n "${v}" ] && [ -f "${inst}/apps/${a}/${v}.sqfs" ] && images+=("${a}")
+done
+if [ ${#images[@]} -gt 0 ]; then
+    section "app images (${images[*]})"
+    for a in "${images[@]}"; do
+        [ "${a}" = gui ] && continue           # the GUI helper's (checked with --gui)
+        check "${a}: its image is in the sandbox (/run/cwrap/apps/${a})" inside sh -c "[ -n \"\$(ls -A /run/cwrap/apps/${a})\" ]"
+        check "${a}: read-only" inside sh -c "! touch /run/cwrap/apps/${a}/cwrap-verify 2>/dev/null"
+    done
+    check "the images are not mounted on the host" sh -c "! grep -q ' ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/.apps/' /proc/self/mountinfo"
+fi
 
 # --- what is shared on purpose ----------------------------------------------------------------------------
 section "sharing"

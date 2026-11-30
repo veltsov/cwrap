@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import shutil
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -424,7 +425,7 @@ class PodmanGuiTest(PodmanTest):
             os.makedirs(os.path.join(t, d), exist_ok=True)
         os.symlink("usr/bin", os.path.join(t, "bin"))
         os.symlink("usr/lib", os.path.join(t, "lib"))
-        return t
+        return cw.AppVersion("gui", "7.0+abc", t, False), t
 
     def test_host_x_display(self):
         self.assertEqual(cw.host_x_display({"DISPLAY": ":0.0"}),
@@ -461,7 +462,7 @@ class PodmanGuiTest(PodmanTest):
         self.assertEqual(self.opt_values(argv, "--ipc"), ["shareable"])
         self.assertNotIn("--cap-add", argv)
         mounts = " ".join(self.opt_values(argv, "--mount"))
-        self.assertIn("source=%s/usr,destination=/usr,ro=true" % tree, mounts)
+        self.assertIn("source=%s/usr,destination=/usr,ro=true" % tree[1], mounts)
         self.assertNotIn("/tmp/.X11-unix/X0", mounts)           # the host display is the client's
         dirs = cw.gui_host_dirs(ctx)
         self.assertIn("source=%s,destination=/run/cwrap-default" % dirs["priv"], mounts)
@@ -1286,8 +1287,8 @@ class GuiTest(Base):
         self.assertIsNone(cw.desktop_bin(ctx))
         self.put_app(apps, "claude-desktop", "6.1", ["usr/lib/claude-desktop/claude-desktop"])
         self.put_app(apps, "vscode", "1.2", ["VSCode-linux-x64/bin/code"])
-        self.assertEqual(cw.desktop_bin(ctx), "/run/cwrap/apps/claude-desktop/6.1/usr/lib/claude-desktop/claude-desktop")
-        self.assertEqual(cw.code_dir(ctx), "/run/cwrap/apps/vscode/1.2/VSCode-linux-x64")
+        self.assertEqual(cw.desktop_bin(ctx), "/run/cwrap/apps/claude-desktop/usr/lib/claude-desktop/claude-desktop")
+        self.assertEqual(cw.code_dir(ctx), "/run/cwrap/apps/vscode/VSCode-linux-x64")
 
     def test_firefox_detection(self):
         snapwrap = os.path.join(self.tmp, "ff-snap")
@@ -1303,7 +1304,7 @@ class GuiTest(Base):
         apps = self.apps(ctx)
         self.assertIsNone(cw.firefox_path(ctx))
         self.put_app(apps, "firefox", "161.0", ["firefox/firefox"])
-        self.assertEqual(cw.firefox_path(ctx), "/run/cwrap/apps/firefox/161.0/firefox/firefox")
+        self.assertEqual(cw.firefox_path(ctx), "/run/cwrap/apps/firefox/firefox/firefox")
 
     def test_gui_env(self):
         ctx = self.ctx(ini="[gui]\ndisplay = :120\nclipboard = to-sandbox\n")
@@ -1647,7 +1648,7 @@ SHA256: cc
         for v in ("1.0", "2.0", "3.0", "4.0"):
             self._version(ctx, "vscode", v, current=(v == "2.0"))
         os.makedirs(os.path.join(ctx.apps, "vscode", "5.0.partial"))
-        self.patched("versions_in_use", lambda c: "")
+        self.patched("versions_in_use", lambda c: {})
         self.assertEqual(cw.prune_apps(ctx, 2), 2)
         left = sorted(os.listdir(os.path.join(ctx.apps, "vscode")))
         # current (2.0) and the newest other (4.0) stay; a fresh .partial is left alone
@@ -1657,9 +1658,165 @@ SHA256: cc
         ctx = self._ctx_with_apps()
         for v in ("1.0", "2.0", "3.0"):
             self._version(ctx, "vscode", v, current=(v == "3.0"))
-        self.patched("versions_in_use", lambda c: '{"code": "/run/cwrap/apps/vscode/1.0/VSCode-linux-x64"}')
+        self.patched("versions_in_use", lambda c: {"vscode": {"1.0"}})
         cw.prune_apps(ctx, 1)
         self.assertEqual(sorted(os.listdir(os.path.join(ctx.apps, "vscode"))), ["1.0", "3.0", "current"])
+
+
+@unittest.skipUnless(shutil.which("mksquashfs"), "needs mksquashfs")
+class AppImageTest(Base):
+    """App versions as squashfs images (APP/VERSION.sqfs), mounted in podman's namespace."""
+
+    ICON = "VSCode-linux-x64/resources/app/resources/linux/code.png"
+
+    def patched(self, name, value):
+        orig = getattr(cw, name)
+        setattr(cw, name, value)
+        self.addCleanup(setattr, cw, name, orig)
+
+    def actx(self, argv=("admin",), ini=""):
+        ctx = self.ctx(argv=argv, ini=ini)
+        ctx.apps = os.path.join(self.tmp, "apps")
+        return ctx
+
+    def tree(self, path, app="vscode"):
+        for rel in (cw.APP_MAIN[app], self.ICON):
+            p = os.path.join(path, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as fh:
+                fh.write(b"icon" if rel == self.ICON else b"#!/bin/sh\n")
+        os.makedirs(os.path.join(path, "usr", "bin"), exist_ok=True)
+        os.symlink("usr/bin", os.path.join(path, "bin"))
+        return path
+
+    def test_squash_makes_an_image_that_wins(self):
+        ctx = self.actx(argv=("admin", "squash", "vscode"))
+        base = os.path.join(ctx.apps, "vscode")
+        self.tree(os.path.join(base, "1.0"))
+        cw.write_current(base, "1.0")
+        self.assertFalse(cw.app_current(ctx, "vscode").image)
+        self.assertEqual(cw.cmd_admin(ctx), 0)
+        cur = cw.app_current(ctx, "vscode")
+        self.assertTrue(cur.image)
+        self.assertEqual(cur.path, os.path.join(base, "1.0.sqfs"))
+        self.assertEqual(cur.links(), {"/bin": "usr/bin"})
+        self.assertEqual(cur.icon(self.ICON), b"icon")
+        self.assertEqual(cur.form(), " (image)")
+        self.assertEqual(cw.code_dir(ctx), "/run/cwrap/apps/vscode/VSCode-linux-x64")
+        listing = subprocess.run(["unsquashfs", "-l", cur.path], stdout=subprocess.PIPE,
+                                 universal_newlines=True).stdout
+        self.assertIn("VSCode-linux-x64/code", listing)
+        self.assertFalse(any(n.endswith(".partial") for n in os.listdir(base)))
+        # again: nothing to do
+        self.assertFalse(cw.squash_app(ctx, "vscode"))
+
+    def test_squash_refuses_a_tree_without_its_program(self):
+        ctx = self.actx()
+        base = os.path.join(ctx.apps, "vscode")
+        os.makedirs(os.path.join(base, "1.0", "VSCode-linux-x64"))
+        cw.write_current(base, "1.0")
+        with self.assertRaisesRegex(cw.CwrapError, "has no VSCode-linux-x64/code"):
+            cw.squash_app(ctx, "vscode")
+        self.assertEqual(sorted(os.listdir(base)), ["1.0", "current"])
+
+    def test_fetch_makes_an_image(self):
+        ctx = self.actx()
+        self.patched("latest_app", lambda app: ("2.0", [("https://x/y.tar.gz", "00", 0, "tar")]))
+        self.patched("download_app", lambda c, app, files, part: self.tree(part))
+        self.assertTrue(cw.fetch_app(ctx, "vscode"))
+        base = os.path.join(ctx.apps, "vscode")
+        self.assertEqual(sorted(os.listdir(base)), ["2.0.sqfs", "2.0.sqfs.json", "current"])
+        self.assertTrue(cw.app_current(ctx, "vscode").image)
+        self.assertEqual(os.listdir(ctx.sbx.state), [])           # the work dir is gone
+        self.assertFalse(cw.fetch_app(ctx, "vscode"))             # current already
+        # [admin] format = dir: unpacked as before
+        ctx = self.actx(ini="[admin]\nformat = dir\n")
+        self.patched("latest_app", lambda app: ("3.0", [("https://x/y.tar.gz", "00", 0, "tar")]))
+        cw.fetch_app(ctx, "vscode")
+        self.assertTrue(os.path.isdir(os.path.join(base, "3.0")))
+        self.assertFalse(cw.app_current(ctx, "vscode").image)
+        with self.assertRaisesRegex(cw.CwrapError, "format must be"):
+            cw.app_format(self.actx(ini="[admin]\nformat = zip\n"))
+
+    def test_prune_images(self):
+        ctx = self.actx()
+        base = os.path.join(ctx.apps, "vscode")
+        for v in ("1.0", "2.0", "3.0"):
+            cw.squash_tree(ctx, "vscode", self.tree(os.path.join(self.tmp, "t" + v)), os.path.join(base, v + ".sqfs"))
+        os.makedirs(os.path.join(base, "3.0"))             # the directory it was made from
+        cw.write_current(base, "3.0")
+        self.assertEqual(cw.app_versions(base), ["3.0", "2.0", "1.0"])
+        self.patched("versions_in_use", lambda c: {})
+        self.assertEqual(cw.prune_apps(ctx, 2), 2)          # 1.0, and the directory of 3.0
+        self.assertEqual(sorted(os.listdir(base)), ["2.0.sqfs", "2.0.sqfs.json", "3.0.sqfs", "3.0.sqfs.json",
+                                                    "current"])
+
+    def image_ctx(self, argv):
+        ctx = self.actx(argv=argv)
+        base = os.path.join(ctx.apps, "vscode")
+        cw.squash_tree(ctx, "vscode", self.tree(os.path.join(tempfile.mkdtemp(dir=self.tmp), "t")),
+                       os.path.join(base, "1.0.sqfs"))
+        cw.write_current(base, "1.0")
+        return ctx
+
+    def test_sandbox_binds_the_mounted_image(self):
+        ctx = self.image_ctx(("--dry-run", "shell"))
+        argv, info = cw.build_podman_argv(ctx, "shell", [], interactive=False)
+        mnt = cw.app_mount_dir(ctx, cw.app_current(ctx, "vscode"))
+        self.assertTrue(mnt.startswith(os.path.join(ctx.sbx.run_base, ".apps", "vscode-")))
+        mounts = [m for m in argv if "destination=/run/cwrap/apps" in m]
+        self.assertEqual(mounts, ["type=bind,source=%s,destination=/run/cwrap/apps/vscode,ro=true" % mnt])
+        # a directory, though the host sees nothing in it
+        self.assertNotIn("/run/cwrap/apps/vscode", info["skeleton"]["files"])
+
+    def test_mount_request(self):
+        ctx = self.image_ctx(("shell",))
+        ctx.host.which = lambda name: "/usr/bin/" + name
+        ctx.host.systemd = {"appmount.py": (0, '[{"ok": true}]\n', "")}
+        roots = cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)
+        self.assertEqual(list(roots), ["vscode"])
+        call = [c for c in ctx.host.calls if "appmount.py" in " ".join(c)][0]
+        self.assertEqual(call[:5], ["systemd-run", "--user", "--scope", "--quiet", "--collect"])
+        self.assertEqual(call[-5:-1], ["podman", "unshare", "/usr/bin/python3", "-I"])
+        cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)             # once per command
+        self.assertEqual(len([c for c in ctx.host.calls if "appmount.py" in " ".join(c)]), 1)
+        # a failed mount
+        ctx = self.image_ctx(("shell",))
+        ctx.host.which = lambda name: "/usr/bin/" + name
+        ctx.host.systemd = {"appmount.py": (0, '[{"ok": false, "error": "squashfuse: boom"}]\n', "")}
+        with self.assertRaisesRegex(cw.CwrapError, "cannot mount the app image: vscode: squashfuse: boom"):
+            cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)
+        # no squashfuse
+        ctx = self.image_ctx(("shell",))
+        ctx.host.which = lambda name: None
+        with self.assertRaisesRegex(cw.CwrapError, "squashfuse is not installed"):
+            cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)
+
+    def test_directory_while_squashfuse_is_missing(self):
+        ctx = self.image_ctx(("shell",))
+        ctx.host.which = lambda name: None
+        os.makedirs(os.path.join(ctx.apps, "vscode", "1.0"))      # what the image was made from
+        roots = cw.app_roots(ctx, cw.SANDBOX_APP_NAMES)
+        self.assertEqual(roots["vscode"][1], os.path.join(ctx.apps, "vscode", "1.0"))
+        self.assertFalse(roots["vscode"][0].image)
+
+    def test_menu_icon_from_image(self):
+        ctx = self.image_ctx(("--profile", "default", "menu"))
+        ctx.host.env["XDG_DATA_HOME"] = os.path.join(self.tmp, "data")
+        cw.cmd_menu(ctx)
+        with open(os.path.join(self.tmp, "data", "icons", "cwrap", "code.png"), "rb") as fh:
+            self.assertEqual(fh.read(), b"icon")
+
+    @unittest.skipUnless(shutil.which("rsync"), "needs rsync")
+    def test_self_update_copies_images(self):
+        src = self.image_ctx(("admin",))
+        ctx = self.actx(argv=("self-update",))
+        ctx.apps = os.path.join(self.tmp, "local-apps")
+        self.patched("run_rsync", lambda args: subprocess.check_call(["rsync", "-q"] + args))
+        cw.self_update_apps(ctx, os.path.dirname(src.apps))
+        self.assertEqual(sorted(os.listdir(os.path.join(ctx.apps, "vscode"))),
+                         ["1.0.sqfs", "1.0.sqfs.json", "current"])
+        self.assertTrue(cw.app_current(ctx, "vscode").image)
 
 
 class InstallTest(Base):

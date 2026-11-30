@@ -16,13 +16,23 @@ downloaded applications:
   install.sh                        per-user installer
   group.ini                         the group's settings (not in git)
   apps/                             downloaded applications (not in git)
-    claude-desktop/VERSION/  current
-    vscode/VERSION/          current
-    firefox/VERSION/         current
-    gui/VERSION/             current       (the GUI tree: Debian with Xvfb and xpra)
+    claude-desktop/VERSION.sqfs  current
+    vscode/VERSION.sqfs          current
+    firefox/VERSION.sqfs         current
+    gui/VERSION.sqfs             current   (the GUI tree: Debian with Xvfb and xpra)
 ```
 
 - `current` is a small text file naming the version in use (the share has no symlinks).
+- Each version is one squashfs image `VERSION.sqfs` (with `VERSION.sqfs.json`: the tree's
+  top-level links and the menu icons). On the computers, cwrap mounts the current images with
+  squashfuse, once per user and computer for all profiles, inside podman's own mount namespace:
+  nothing is mounted on the host, and the mount points are in the user's runtime directory, not
+  on NFS. Reading one big file from a network share is much faster than thousands of small ones:
+  on an NFS client a cold `cwrap code` (GUI instance and VS Code) took 13-16 s from unpacked
+  directories and 9 s from images. Every computer needs the package `squashfuse` (`install.sh`
+  asks for it).
+- Versions unpacked into a directory `VERSION/` (installations from before cwrap 0.3, or
+  `[admin] format = dir`) still work; an image wins over a directory of the same version.
 - Each user's sandboxes, configuration and runtime files live in the user's own home or on the
   local disk; nothing per-user is written to the installation.
 - A running GUI instance keeps the app versions it started with; new versions are used from the
@@ -47,8 +57,9 @@ Edit `group.ini` (see [group.ini](#groupini) below), then download the applicati
 /m/phys/rota/software/cwrap/bin/cwrap doctor
 ```
 
-`admin fetch` downloads about 450 MB (2 GB unpacked), and builds the GUI tree (480 MB, see
-[the podman runtime](#the-podman-runtime)). Every download is checked against the publisher's
+`admin fetch` downloads about 450 MB and builds the GUI tree (see
+[the podman runtime](#the-podman-runtime)); the four images take about 1.3 GB (lz4). Making the
+images needs `mksquashfs` (package `squashfs-tools`) on the computer that fetches. Every download is checked against the publisher's
 SHA-256 checksum:
 
 | app | source |
@@ -71,10 +82,20 @@ cd /m/phys/rota/software/cwrap && git pull                   # cwrap itself
 /m/phys/rota/software/cwrap/bin/cwrap admin fetch all        # get it
 ```
 
-`admin fetch APP...` updates single apps (`claude-desktop`, `vscode`, `firefox`, `gui`, `xpra`). A
-fetch unpacks into `VERSION.partial`, renames it when complete and only then switches `current`,
-so an interrupted fetch never breaks the installation. Only one fetch or prune runs at a time; a
-second one stops with a message.
+`admin fetch APP...` updates single apps (`claude-desktop`, `vscode`, `firefox`, `gui`). A
+fetch unpacks on the local disk, checks the tree, writes `VERSION.sqfs.partial`, renames it when
+complete and only then switches `current`, so an interrupted fetch never breaks the installation.
+Only one fetch, squash or prune runs at a time; a second one stops with a message.
+
+An installation with unpacked versions is converted in place:
+
+```bash
+/m/phys/rota/software/cwrap/bin/cwrap admin squash all      # images of the current versions
+```
+
+The directories stay until `cwrap admin prune` removes them: running instances may use them, and
+computers without squashfuse use them meanwhile (with a warning). So: squash, let the users run
+`install.sh` again (it asks for squashfuse) or ask IT for the package, and prune only then.
 
 Old versions stay until you remove them:
 
@@ -83,9 +104,12 @@ Old versions stay until you remove them:
 /m/phys/rota/software/cwrap/bin/cwrap admin prune --keep 2
 ```
 
-Prune never removes the current version or the versions used by *your own* running instances.
-It cannot see other users' instances: someone who has not restarted Claude Desktop since two
-updates ago still uses an older version. Keep at least 2 and prune some days after an update.
+Prune never removes the current version or the versions used by *your own* running sandboxes;
+it also removes the directories of versions that are images too. It cannot see other users'
+sandboxes: someone who has not restarted Claude Desktop since two updates ago still uses an older
+version, and once its file is gone from the share, that computer can no longer read from it (an
+NFS client keeps only its own open files alive). Keep at least 2 and prune some days after an
+update.
 
 After `git pull`, users' running GUI instances keep the old code until they stop
 (`cwrap stop`, logout or the idle stop). Mention it when an update changes something visible.
@@ -118,6 +142,8 @@ TasksMax = 4000
 
 [admin]
 keep = 3                                     ; versions of each app kept by cwrap admin prune
+format = squashfs                            ; new versions as images (or: dir, unpacked)
+compression = lz4                            ; of the images: lz4 (fastest to read), zstd, gzip, xz
 ```
 
 - **`[mounts]`**: `DST = [SRC] ro|rw`. Do not mount whole homes or directories with
@@ -140,6 +166,7 @@ its clones it uses their package names and suggests `dnf`.
 | podman | the sandbox |
 | passt, or slirp4netns (podman before 4.4) | the isolated network |
 | catatonit (recommended) | an init process in each container (reaps orphans) |
+| squashfuse | mounts the app images (Claude Desktop, VS Code, Firefox, GUI tree); RHEL: from EPEL |
 | dbus | the sandbox's private session bus |
 | gnome-keyring, libsecret-tools | the sandbox keyring (Claude Desktop's sign-in) |
 | python3-gi, gir1.2-gtk-3.0 | cwrap's dialogs |
@@ -147,7 +174,9 @@ its clones it uses their package names and suggests `dnf`.
 | xclip (recommended) | `cwrap browser --clipboard` |
 | curl (recommended) | Claude Code installs itself into each sandbox home with it |
 
-Xvfb and xpra are not needed on the computer: they come with the GUI tree.
+Xvfb and xpra are not needed on the computer: they come with the GUI tree. The computer that
+fetches the apps also needs `squashfs-tools` (`mksquashfs`). Ubuntu 22.04 has squashfuse 0.1.103
+(no `squashfuse_ll`, the faster variant of newer versions); it works.
 
 The computer must run systemd with a user session (every Ubuntu and RHEL desktop does): each GUI
 instance is a user service `cwrap-PROFILE.service`.
@@ -179,7 +208,7 @@ there):
 - **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, Xvfb or xauth on the host.
   Each GUI instance is three containers, all from the same profile:
   - **The GUI helper** runs Xvfb and the xpra server. It has no network, no sandbox home and no
-    way to the host display. Its root is the **GUI tree** `apps/gui/VERSION`: Debian with
+    way to the host display. Its root is the **GUI tree** `apps/gui/VERSION.sqfs`: Debian with
     xpra.org's xpra, the same on every host distribution.
   - **The xpra client** runs from the same tree in a container of its own, restarted after the
     tray's Disconnect. It sees only the host display's socket, a copy of its cookie and the
@@ -193,11 +222,11 @@ there):
     from it.
 - **Build the GUI tree:** `cwrap admin fetch gui` builds the image `localhost/cwrap-gui` from
   `image/gui/Containerfile` in the admin's podman storage, which takes about 2 minutes. It is tagged
-  with its version and `latest`, and kept there. Its files, about 480 MB, are unpacked into
-  `apps/gui/VERSION`. Using the tree needs no podman images (but podman's storage must still be on a
-  local disk, see "Homes on NFS").
-  - `cwrap admin fetch gui --no-build` unpacks the image already built on this computer, for
-    example into another install.
+  with its version and `latest`, and kept there. Its files, about 480 MB, become the image
+  `apps/gui/VERSION.sqfs` (230 MB). Using the tree needs no podman images (but podman's storage
+  must still be on a local disk, see "Homes on NFS").
+  - `cwrap admin fetch gui --no-build` uses the image already built on this computer, for
+    example for another install.
   - Building needs podman, subordinate ids and a podman storage on local disk on the admin's
     computer.
   - `cwrap admin fetch all` skips the GUI tree where podman is missing.
@@ -276,7 +305,7 @@ bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
 ```
 
 - The copy goes to `~/.local/opt/claude-wrap` (`--local DIR` for another place). Only the
-  current app versions are copied (about 2.5 GB with the GUI tree).
+  current app versions are copied (about 1.3 GB as images).
 - `cwrap self-update` later fetches the new code and the new current versions from the same
   source (it is recorded in `.cwrap-install.json`). Unchanged files are hard-linked, not copied
   again; the switch to new versions happens only after everything has arrived. Two versions of

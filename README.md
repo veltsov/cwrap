@@ -50,8 +50,8 @@ either on the group's network share or as a copy on your laptop.
 
 The installer
 
-1. checks the system packages cwrap needs (podman, passt or slirp4netns, catatonit, dbus,
-   gnome-keyring, ...) and offers to install missing ones. This works without root rights if you
+1. checks the system packages cwrap needs (podman, passt or slirp4netns, catatonit, squashfuse,
+   dbus, gnome-keyring, ...) and offers to install missing ones. This works without root rights if you
    are the computer's primary user; otherwise ask IT to install the listed packages. Your
    computer needs no xpra: it comes with the installation.
 2. checks that the sandbox can run (rootless podman; the message says what is missing). When your
@@ -336,7 +336,7 @@ sandbox needs access (GitHub, GitLab), and only there.
 Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap status`.
 
 - **podman does not start** (`cwrap doctor`): podman, passt or slirp4netns, and catatonit must be
-  installed. Without subordinate ids (`/etc/subuid`, often missing for directory-service accounts)
+  installed. The apps come as squashfs images and need `squashfuse`. Without subordinate ids (`/etc/subuid`, often missing for directory-service accounts)
   cwrap uses podman's single-id mode, which works too.
 - **`podman ps` shows containers named `cwrap-PROFILE-...`**: they belong to cwrap. After a crash,
   `cwrap stop --force` removes them; the next start does as well.

@@ -26,3 +26,7 @@ items = .config/mc .vimrc .tmux.conf .inputrc
 [admin]
 # cwrap admin prune (run by whoever maintains the share): versions of each app to keep
 # keep = 3
+# new app versions: squashfs images (fast on a network share; needs squashfuse on every computer)
+# or dir (unpacked); and the images' compression: lz4 (fastest to read) | zstd | gzip | xz
+# format = squashfs
+# compression = lz4

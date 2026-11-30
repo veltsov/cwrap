@@ -133,6 +133,8 @@ check_packages() {
         *fuse=yes*) have fuse-overlayfs ||
             need fuse-overlayfs "podman's storage (the kernel refuses overlay mounts of normal users on the local disk)" ;;
     esac
+    have squashfuse_ll || have squashfuse ||
+        need squashfuse "mounts the apps (squashfs images on the share: Claude Desktop, VS Code, Firefox, GUI)"
     have dbus-daemon  || need dbus "the sandbox's own session bus"
     have gnome-keyring-daemon || need gnome-keyring "the sandbox keyring (Claude Desktop's sign-in)"
     have secret-tool  || need libsecret-tools "keeps the sandbox keyring password in your keyring"

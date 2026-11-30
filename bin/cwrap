@@ -18,6 +18,7 @@ Design notes (see docs/ADMIN.md and docs/SECURITY.md; ideas for later in docs/FU
 """
 
 import argparse
+import base64
 import configparser
 import errno
 import fcntl
@@ -80,7 +81,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "bind", "unbind", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates", "_storage"]
+            "doctor", "bind", "unbind", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates", "_storage", "_apps"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -204,6 +205,11 @@ overwrite = no
 # cwrap admin fetch|prune (for whoever maintains the install: the share, or a laptop copy)
 # versions of each app kept by cwrap admin prune, the current one included
 keep = 3
+# new app versions: squashfs (one image file each, mounted with squashfuse: fast on a network share;
+# needs mksquashfs here and squashfuse where cwrap runs) | dir (unpacked directories)
+format = squashfs
+# compression of the images: lz4 (fastest to read) | zstd | gzip | xz
+compression = lz4
 
 [systemd]
 # systemd settings for the profile, e.g.  MemoryMax = 8G   TasksMax = 2000   RuntimeMaxSec = 12h
@@ -1085,8 +1091,11 @@ class Op:
     """One filesystem operation of the sandbox (ro-bind, bind, dev-bind, symlink, tmpfs, dir). `dst`
     is the path inside the sandbox."""
 
-    def __init__(self, kind, dst, src=None, perms=None, origin=""):
+    def __init__(self, kind, dst, src=None, perms=None, origin="", is_dir=None):
         self.kind, self.dst, self.src, self.perms, self.origin = kind, dst, src, perms, origin
+        # a bind's source is a directory (None: look on the host; a source inside a mounted app
+        # image exists only in podman's mount namespace)
+        self.is_dir = is_dir
 
     def __repr__(self):
         return "Op(%s %s%s)" % (self.kind, (self.src + " -> ") if self.src else "", self.dst)
@@ -1192,8 +1201,8 @@ def sandbox_ops(ctx, mounts, links, etc_dir, extra_ops=()):
     # empty here; the GUI instance binds its shared run dir over it (podman_instance_ops)
     ops.append(Op("dir", SANDBOX_RUN, perms=0o700))
     ops.append(Op("ro-bind", SANDBOX_LIB, ctx.lib, origin="cwrap lib"))
-    if os.path.isdir(ctx.apps):
-        ops.append(Op("ro-bind", SANDBOX_APPS, ctx.apps, origin="cwrap apps"))
+    for app, (_, root) in sorted(app_roots(ctx, SANDBOX_APP_NAMES).items()):
+        ops.append(Op("ro-bind", SANDBOX_APPS + "/" + app, root, origin="cwrap apps", is_dir=True))
     ops.append(Op("bind", "/tmp", sbx.tmp, origin="tmp") if sbx.tmp else Op("tmpfs", "/tmp", perms=0o1777))
     ops.append(Op("bind", "/var", sbx.var, origin="var") if sbx.var else Op("tmpfs", "/var"))
     if not sbx.var:
@@ -1751,7 +1760,7 @@ def podman_mount_plan(ctx, ops, links):
                 skel["dirs"][dst] = op.perms if op.perms is not None else 0o755
             continue
         # mount point
-        is_dir = op.kind in ("tmpfs", "dir") or os.path.isdir(op.src)
+        is_dir = op.kind in ("tmpfs", "dir") or (op.is_dir if op.is_dir is not None else os.path.isdir(op.src))
         if enc is None:
             if is_dir:
                 skel["dirs"].setdefault(dst, 0o755)
@@ -1968,7 +1977,9 @@ def write_session_record(ctx, name, kind, info):
         "kind": kind,
         "dirs": [[m.src, resolve_through_links(m.dst, info["links"]), m.mode, m.origin]
                  for m in info["own_mounts"]],
-        "binds": []}))
+        "binds": [],
+        # app versions it uses (cwrap admin prune spares them)
+        "apps": {a: v[0].ver for a, v in ctx.__dict__.get("_app_roots", {}).items() if v}}))
 
 
 def running_sessions(sessions_dir):
@@ -2377,11 +2388,18 @@ def gui_priv(ctx):
 
 
 def gui_tree(ctx):
-    """(version, host dir) of the current GUI tree, or None."""
+    """The current GUI tree (an AppVersion), or None."""
     cur = app_current(ctx, "gui")
-    if cur and os.path.isdir(os.path.join(cur[1], "usr", "bin")):
-        return cur
-    return None
+    return cur if cur and cur.has("usr/bin") else None
+
+
+def gui_root(ctx):
+    """(AppVersion, host dir) of the GUI tree, its image mounted."""
+    tree = gui_tree(ctx)
+    if not tree:
+        raise CwrapError("the GUI tree is missing in %s (admin: cwrap admin fetch gui)"
+                         % os.path.join(ctx.apps, "gui"))
+    return app_roots(ctx, ("gui",))["gui"]
 
 
 def host_x_display(env):
@@ -2464,17 +2482,19 @@ def tree_links(tree):
     return res
 
 
-def gui_tree_ops(ctx, tree):
+def gui_tree_ops(ctx, gui):
     """Mounts of the containers that run from the GUI tree (helper and client): the tree's system,
-    the generated passwd/group and the helper's own dir."""
+    the generated passwd/group and the helper's own dir. gui: (AppVersion, host dir)."""
+    tree, root = gui
     dirs = gui_host_dirs(ctx)
     etc_dir = ensure_identity(ctx)
-    ops = [Op("ro-bind", "/usr", os.path.join(tree, "usr")), Op("ro-bind", "/etc", os.path.join(tree, "etc")),
+    ops = [Op("ro-bind", "/usr", os.path.join(root, "usr"), is_dir=True),
+           Op("ro-bind", "/etc", os.path.join(root, "etc"), is_dir=True),
            Op("ro-bind", "/etc/passwd", os.path.join(etc_dir, "passwd")),
            Op("ro-bind", "/etc/group", os.path.join(etc_dir, "group")),
            Op("tmpfs", "/run", perms=0o755), Op("tmpfs", "/tmp", perms=0o1777),
            Op("bind", gui_priv(ctx), dirs["priv"])]
-    ops += [Op("symlink", dst, target) for dst, target in tree_links(tree).items()]
+    ops += [Op("symlink", dst, target) for dst, target in tree.links().items()]
     return ops
 
 
@@ -2587,10 +2607,7 @@ class PodmanInstance:
         self.client_root = None
         self.clients = 0
         self.locks = []
-        self.tree = gui_tree(ctx)
-        if not self.tree:
-            raise CwrapError("the GUI tree is missing in %s (admin: cwrap admin fetch gui)"
-                             % os.path.join(ctx.apps, "gui"))
+        self.tree = gui_root(ctx)               # (AppVersion, host dir): its image is mounted
 
     def start_helper(self):
         ctx = self.ctx
@@ -2618,7 +2635,7 @@ class PodmanInstance:
             pass
         name, root, lock = new_podman_session(ctx, "xpra")
         self.locks.append(lock)
-        argv, skel = build_helper_argv(ctx, self.tree[1], name, root, gui_display_number(ctx))
+        argv, skel = build_helper_argv(ctx, self.tree, name, root, gui_display_number(ctx))
         podman_make_skeleton(ctx, skel, root)
         debug(shjoin(argv))
         rc, out, err = ctx.host.run(argv, timeout=120)
@@ -2636,7 +2653,7 @@ class PodmanInstance:
         name, self.client_root, lock = new_podman_session(ctx, "xclient")
         self.locks.append(lock)
         self.client_base = name
-        _, skel = build_client_argv(ctx, self.tree[1], name, self.client_root, hx)
+        _, skel = build_client_argv(ctx, self.tree, name, self.client_root, hx)
         podman_make_skeleton(ctx, skel, self.client_root)
 
     def start_worker(self, kind_args, envs, pass_fds):
@@ -2660,7 +2677,7 @@ class PodmanInstance:
             remove_containers(self.ctx, [self.client])
         self.clients += 1
         self.client = "%s-%d" % (self.client_base, self.clients)
-        return build_client_argv(self.ctx, self.tree[1], self.client, self.client_root, self.host_display)[0]
+        return build_client_argv(self.ctx, self.tree, self.client, self.client_root, self.host_display)[0]
 
     def helper_alive(self):
         return os.path.exists(os.path.join(gui_host_dirs(self.ctx)["priv"], "ready"))
@@ -3316,7 +3333,7 @@ def cmd_doctor(ctx):
                 prog, pkg_names(host, pkg), "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
     tree = gui_tree(ctx)
     if tree:
-        res("OK", "GUI tree %s (Xvfb and xpra for the GUI helper container)" % tree[0])
+        res("OK", "GUI tree %s%s (Xvfb and xpra for the GUI helper container)" % (tree.ver, tree.form()))
     else:
         res("FAIL", "the GUI tree is missing in %s: GUI apps cannot start (admin: cwrap admin fetch gui)"
             % os.path.join(ctx.apps, "gui"))
@@ -3331,17 +3348,32 @@ def cmd_doctor(ctx):
     for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
         cur = app_current(ctx, app)
         if found:
-            res("OK", "%s %s" % (app, cur[0]))
+            res("OK", "%s %s%s" % (app, cur.ver, cur.form()))
         else:
             res("WARN", "%s is not installed in %s (admin: cwrap admin fetch %s)" % (app, ctx.apps, app))
     ff = firefox_path(ctx)
     if ff == "/usr/bin/firefox":
         res("OK", "browser: the host's Firefox")
     elif ff:
-        res("OK", "browser: Firefox %s from the install" % app_current(ctx, "firefox")[0])
+        cur = app_current(ctx, "firefox")
+        res("OK", "browser: Firefox %s%s from the install" % (cur.ver, cur.form()))
     else:
         res("WARN", "no browser for the sandbox (the host Firefox is missing or a snap/flatpak; admin: "
                     "cwrap admin fetch firefox): signing in to Claude needs one")
+    images = [a for a in FETCH_APPS if (app_current(ctx, a) or AppVersion(a, "", "", False)).image]
+    if images and not squashfuse_prog(host):
+        unpacked = all(os.path.isdir(app_current(ctx, a).path[:-len(APP_IMAGE)]) for a in images)
+        res("WARN" if unpacked else "FAIL",
+            "squashfuse is missing (package %s): the apps %s are squashfs images%s"
+            % (pkg_names(host, "squashfuse"), ", ".join(images),
+               "; cwrap uses their unpacked directories until the admin removes them" if unpacked
+               else " and cannot be mounted"))
+    elif images:
+        try:
+            app_roots(ctx, FETCH_APPS)
+            res("OK", "app images mounted (squashfuse, in podman's namespace): %s" % ", ".join(images))
+        except CwrapError as exc:
+            res("FAIL", str(exc))
     if (ctx.cfg.get("claude", "install", "native") or "native") != "none" and not host.which("curl"):
         res("WARN", "curl is missing: Claude Code cannot install itself into the sandbox home "
                     "(install curl, or set [claude] install = none)")
@@ -3382,40 +3414,200 @@ def cmd_doctor(ctx):
 
 
 # ---------------------------------------------------------------------------------------------------
-# apps in <install>/apps (run from there, read-only, inside the sandbox at /run/cwrap/apps)
+# apps in <install>/apps. Each version is a squashfs image APP/VERSION.sqfs (with VERSION.sqfs.json:
+# the tree's top-level links and the menu icons), or an unpacked directory APP/VERSION/ (installs
+# from before cwrap 0.3, or [admin] format = dir). An image is mounted with squashfuse in podman's
+# mount namespace (lib/host/appmount.py), once per user and computer for all profiles: on a network
+# share one big file is read much faster than thousands of small ones. A sandbox sees the current
+# version of each app at /run/cwrap/apps/APP, read-only; a running sandbox keeps the version it
+# started with.
 # ---------------------------------------------------------------------------------------------------
 
-def app_current(ctx, *parts):
-    """(version, host dir) of apps/<parts...>/<current>, or None."""
-    base = os.path.join(ctx.apps, *parts)
-    try:
-        with open(os.path.join(base, "current")) as fh:
-            ver = fh.read().strip()
-    except OSError:
+APP_IMAGE = ".sqfs"
+SANDBOX_APP_NAMES = ("claude-desktop", "vscode", "firefox")      # the GUI tree is for the helper only
+# what each app's tree must have (checked before it becomes an image)
+APP_MAIN = {"claude-desktop": "usr/lib/claude-desktop/claude-desktop", "vscode": "VSCode-linux-x64/code",
+            "firefox": "firefox/firefox", "gui": "usr/bin/xpra"}
+
+
+class AppVersion:
+    """One version of an app: an image (path: the .sqfs file) or a directory (path: the directory)."""
+
+    def __init__(self, app, ver, path, image):
+        self.app, self.ver, self.path, self.image = app, ver, path, image
+        self._meta = None
+
+    def meta(self):
+        if self._meta is None:
+            try:
+                with open(self.path + ".json") as fh:
+                    self._meta = json.load(fh)
+            except (OSError, ValueError):
+                self._meta = {}
+            if not isinstance(self._meta, dict):
+                self._meta = {}
+        return self._meta
+
+    def has(self, rel):
+        """Whether the tree has rel (an image: checked when it was made)."""
+        if self.image:
+            return True
+        return os.path.lexists(os.path.join(self.path, rel))
+
+    def links(self):
+        """Top-level symbolic links of the tree (merged /usr: /bin -> usr/bin, ...)."""
+        if self.image:
+            links = self.meta().get("links", {})
+            return {k: v for k, v in links.items() if isinstance(k, str) and isinstance(v, str)
+                    and re.match(r"^/[^/]+$", k)}
+        return tree_links(self.path)
+
+    def icon(self, rel):
+        """Contents of a file of the tree that the menu shows (an image keeps them beside it), or None."""
+        if self.image:
+            data = self.meta().get("icons", {}).get(rel)
+            try:
+                return base64.b64decode(data) if data else None
+            except (TypeError, ValueError):
+                return None
+        try:
+            with open(os.path.join(self.path, rel), "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def form(self):
+        return " (image)" if self.image else ""
+
+
+def app_current(ctx, app):
+    """The current version of an app (AppVersion), or None. An image wins over a directory of the
+    same version (one converted with `cwrap admin squash`)."""
+    base = os.path.join(ctx.apps, app)
+    ver = read_current(base)
+    if not ver or not SAFE_VERSION.match(ver):
         return None
+    img = os.path.join(base, ver + APP_IMAGE)
+    if os.path.isfile(img):
+        return AppVersion(app, ver, img, True)
     d = os.path.join(base, ver)
-    return (ver, d) if ver and os.path.isdir(d) else None
+    return AppVersion(app, ver, d, False) if os.path.isdir(d) else None
 
 
-def inside_apps(ctx, host_path):
-    """The sandbox path of something below <install>/apps."""
-    return SANDBOX_APPS + host_path[len(ctx.apps.rstrip("/")):]
+def squashfuse_prog(host):
+    return host.which("squashfuse_ll") or host.which("squashfuse")
+
+
+def app_mounts_dir(ctx):
+    """Mount points of the images (in the runtime dir: a local tmpfs; empty when seen from the host)."""
+    return os.path.join(ctx.sbx.run_base, ".apps")
+
+
+def app_mount_dir(ctx, av):
+    """Mount point of an image: named after the file (path, size, time), so a replaced file gets a
+    new mount."""
+    try:
+        st = os.stat(av.path)
+        key = "%s\0%d\0%d" % (os.path.realpath(av.path), st.st_size, int(st.st_mtime))
+    except OSError:
+        key = av.path
+    return os.path.join(app_mounts_dir(ctx), "%s-%s" % (av.app, hashlib.sha256(key.encode()).hexdigest()[:12]))
+
+
+def app_roots(ctx, apps):
+    """{app: (AppVersion, host dir to bind)} of the apps' current versions that are installed. Images
+    are mounted on first use (not with --dry-run)."""
+    cache = ctx.__dict__.setdefault("_app_roots", {})
+    todo = [a for a in apps if a not in cache]
+    images = []
+    for a in todo:
+        av = app_current(ctx, a)
+        if av is not None and av.image and not squashfuse_prog(ctx.host) and \
+                os.path.isdir(av.path[:-len(APP_IMAGE)]):
+            # no squashfuse here yet: the directory the image was made from (until admin prune)
+            once(warn, "squashfuse is not installed (package %s): using the unpacked app versions; "
+                       "install it, they will be removed" % pkg_names(ctx.host, "squashfuse"))
+            av = AppVersion(a, av.ver, av.path[:-len(APP_IMAGE)], False)
+        if av is None:
+            cache[a] = None
+        elif av.image:
+            images.append(av)
+        else:
+            cache[a] = (av, av.path)
+    if images:
+        dirs = mount_app_images(ctx, images)
+        for av in images:
+            cache[av.app] = (av, dirs[av.app])
+    return {a: cache[a] for a in apps if cache.get(a)}
+
+
+def mount_app_images(ctx, images):
+    """Mount the images (AppVersion list) in podman's mount namespace unless they are; detach the
+    mounts of images that are no longer current. Returns {app: mount point}."""
+    dirs = {av.app: app_mount_dir(ctx, av) for av in images}
+    if ctx.dry_run:
+        return dirs
+    prog = squashfuse_prog(ctx.host)
+    if not prog:
+        raise CwrapError("squashfuse is not installed (package %s): the apps of %s are squashfs images "
+                         "(%s)" % (pkg_names(ctx.host, "squashfuse"), ctx.repo,
+                                   ", ".join(av.app for av in images)))
+    keep = [app_mount_dir(ctx, av) for av in (app_current(ctx, a) for a in FETCH_APPS) if av and av.image]
+    req = {"root": app_mounts_dir(ctx), "squashfuse": prog, "keep": keep,
+           "mounts": [{"image": av.path, "dir": dirs[av.app]} for av in images]}
+    script = os.path.join(ctx.repo, "lib", "host", "appmount.py")
+    argv = ["podman", "unshare", "/usr/bin/python3", "-I", script]
+    if ctx.host.which("systemd-run"):
+        # the squashfuse daemons in a scope of their own: they serve every sandbox of the user, also
+        # after the command (or GUI instance service) that mounted them has ended
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                "--unit=cwrap-apps-%s.scope" % os.urandom(4).hex(), "--"] + argv
+    os.makedirs(ctx.sbx.run_base, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(ctx.sbx.run_base, ".apps.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW |
+                 os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rc, out, err = ctx.host.run(argv, timeout=180, input_text=json.dumps(req))
+    finally:
+        os.close(fd)
+    try:
+        res = json.loads(out.strip().splitlines()[-1])
+        if not (isinstance(res, list) and len(res) == len(images)):
+            raise ValueError
+    except (ValueError, IndexError):
+        msg = (err.strip() or out.strip() or "exit %d" % rc).splitlines()[-1:]
+        raise CwrapError("cannot mount the app images: %s" % (msg[0] if msg else "no answer"))
+    bad = ["%s: %s" % (av.app, r.get("error")) for av, r in zip(images, res) if not r.get("ok")]
+    if bad:
+        raise CwrapError("cannot mount the app image%s: %s" % ("s" if len(bad) > 1 else "", "; ".join(bad)))
+    return dirs
+
+
+def cmd_apps(ctx):
+    """_apps release: detach this install's image mounts (lazily: running sandboxes keep theirs).
+    For tests/verify-host.sh, which uses the user's podman namespace."""
+    if (ctx.args.rest or [""])[0] != "release":
+        raise CwrapError("usage: cwrap _apps release")
+    dirs = [app_mount_dir(ctx, av) for av in (app_current(ctx, a) for a in FETCH_APPS) if av and av.image]
+    if dirs and ctx.host.which("podman"):
+        script = os.path.join(ctx.repo, "lib", "host", "appmount.py")
+        ctx.host.run(["podman", "unshare", "/usr/bin/python3", "-I", script], timeout=60,
+                     input_text=json.dumps({"root": app_mounts_dir(ctx), "detach": dirs}))
+    return 0
+
+
+def app_inside(ctx, app, rel):
+    """The sandbox path of rel in the app's current version, or None."""
+    cur = app_current(ctx, app)
+    return "%s/%s/%s" % (SANDBOX_APPS, app, rel) if cur and cur.has(rel) else None
 
 
 def desktop_bin(ctx):
-    cur = app_current(ctx, "claude-desktop")
-    if not cur:
-        return None
-    exe = os.path.join(cur[1], "usr", "lib", "claude-desktop", "claude-desktop")
-    return inside_apps(ctx, exe) if os.path.exists(exe) else None
+    return app_inside(ctx, "claude-desktop", APP_MAIN["claude-desktop"])
 
 
 def code_dir(ctx):
-    cur = app_current(ctx, "vscode")
-    if not cur:
-        return None
-    d = os.path.join(cur[1], "VSCode-linux-x64")
-    return inside_apps(ctx, d) if os.path.isdir(d) else None
+    return app_inside(ctx, "vscode", "VSCode-linux-x64")
 
 
 def host_firefox_usable(path="/usr/bin/firefox"):
@@ -3442,9 +3634,9 @@ def firefox_path(ctx):
         if kind == "host" and host_firefox_usable():
             return "/usr/bin/firefox"
         if kind == "bundled":
-            cur = app_current(ctx, "firefox")
-            if cur and os.path.exists(os.path.join(cur[1], "firefox", "firefox")):
-                return inside_apps(ctx, os.path.join(cur[1], "firefox", "firefox"))
+            path = app_inside(ctx, "firefox", APP_MAIN["firefox"])
+            if path:
+                return path
     return None
 
 
@@ -3720,7 +3912,7 @@ def build_gui_tree(ctx, dest, version, xpra_version, build=True):
     if not host.which("podman"):
         raise CwrapError("building the GUI tree needs podman")
     ref = "%s:%s" % (GUI_IMAGE, version.replace("+", "_"))      # "+" is not allowed in tags
-    log = os.path.join(os.path.dirname(dest), "build.log")
+    log = os.path.join(app_base(ctx, "gui"), "build.log")
     cf = gui_containerfile()
     if build:
         info("building the GUI image %s (Debian %s with xpra %s); log: %s"
@@ -3760,8 +3952,84 @@ def build_gui_tree(ctx, dest, version, xpra_version, build=True):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def app_format(ctx):
+    """[admin] format: squashfs (one image file per version, the default) | dir (unpacked)."""
+    fmt = (ctx.cfg.get("admin", "format", "squashfs") or "squashfs").strip()
+    if fmt not in ("squashfs", "dir"):
+        raise CwrapError("[admin] format must be squashfs or dir (got '%s')" % fmt)
+    return fmt
+
+
+def version_present(base, ver):
+    return os.path.isfile(os.path.join(base, ver + APP_IMAGE)) or os.path.isdir(os.path.join(base, ver))
+
+
+def check_app_tree(app, tree):
+    need = APP_MAIN.get(app)
+    if need and not os.path.lexists(os.path.join(tree, need)):
+        raise CwrapError("the new %s has no %s" % (app, need))
+
+
+def squash_tree(ctx, app, tree, img):
+    """Make the image img (APP/VERSION.sqfs) of a tree, and beside it img.json: the tree's top-level
+    links and the menu icons (the host cannot look into an image)."""
+    prog = ctx.host.which("mksquashfs")
+    if not prog:
+        raise CwrapError("mksquashfs is not installed (package squashfs-tools); or keep the apps "
+                         "unpacked: cwrap config set admin.format dir")
+    check_app_tree(app, tree)
+    comp = (ctx.cfg.get("admin", "compression", "lz4") or "lz4").strip()
+    meta = {"app": app, "links": tree_links(tree), "icons": {}}
+    for _, _, _, (a, rel), _ in MENU_APPS:
+        p = os.path.join(tree, rel)
+        if a == app and os.path.isfile(p):
+            with open(p, "rb") as fh:
+                meta["icons"][rel] = base64.b64encode(fh.read()).decode()
+    part = img + ".partial"
+    os.makedirs(os.path.dirname(img), exist_ok=True)
+    if os.path.lexists(part):
+        os.unlink(part)
+    info("making the image %s (%s)" % (img, comp))
+    rc, out, err = ctx.host.run([prog, tree, part, "-noappend", "-comp", comp, "-all-root", "-no-xattrs",
+                                 "-no-progress"], timeout=3600)
+    if rc != 0:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise CwrapError("mksquashfs failed (exit %d): %s" % (rc, ((err or out).strip().splitlines() or ["?"])[-1]))
+    with open(img + ".json.new", "w") as fh:
+        json.dump(meta, fh)
+    os.replace(img + ".json.new", img + ".json")
+    os.chmod(part, 0o644)
+    os.replace(part, img)
+
+
+def download_app(ctx, app, files, part):
+    """Download and unpack an app version into part (new)."""
+    dl = os.path.join(part, ".download")
+    os.makedirs(dl)
+    for url, sha, size, kind in files:
+        fn = os.path.join(dl, os.path.basename(urllib.parse.urlparse(url).path) or "download")
+        info("downloading %s" % url)
+        http_download(url, fn, sha, size)
+        argv = (["dpkg-deb", "-x", fn, part] if kind == "deb"
+                else ["tar", "-xf", fn, "-C", part, "--no-same-owner", "--no-same-permissions"])
+        rc, out, err = ctx.host.run(argv, timeout=1800)
+        if rc != 0:
+            raise CwrapError("extracting %s failed: %s" % (fn, (err or out).strip() or "exit %d" % rc))
+    shutil.rmtree(dl)
+    if app == "firefox":
+        dist = os.path.join(part, "firefox", "distribution")
+        os.makedirs(dist, exist_ok=True)
+        with open(os.path.join(dist, "policies.json"), "w") as fh:
+            json.dump(FIREFOX_POLICIES, fh)
+
+
 def fetch_app(ctx, app, check=False):
-    """Make the latest version of app current. True if something changed (or would, with check)."""
+    """Make the latest version of app current. True if something changed (or would, with check).
+    The new version is prepared on local disk and becomes an image (or, with [admin] format = dir, is
+    unpacked into VERSION.partial on the install, then renamed); `current` switches last."""
     label = app
     no_build = app == "gui" and getattr(ctx.args, "no_build", False)
     ver, files = latest_gui_local(ctx) if no_build else latest_app(app)
@@ -3769,8 +4037,7 @@ def fetch_app(ctx, app, check=False):
         raise CwrapError("refusing the odd version name %r of %s" % (ver, label))
     base = app_base(ctx, app)
     cur = read_current(base)
-    dest = os.path.join(base, ver)
-    if cur == ver and os.path.isdir(dest):
+    if cur == ver and version_present(base, ver):
         info("%s %s is current" % (label, ver))
         return False
     if check or ctx.dry_run:
@@ -3779,35 +4046,54 @@ def fetch_app(ctx, app, check=False):
                                                  ", ".join(f[0] for f in files))))
         return True
     os.makedirs(base, exist_ok=True)
-    if not os.path.isdir(dest) and app == "gui":
-        part = dest + ".partial"
-        if os.path.lexists(part):
-            remove_tree(ctx, part)
-        build_gui_tree(ctx, part, ver, files[0][3].split(":", 1)[1], build=not no_build)
-        os.rename(part, dest)
-    if not os.path.isdir(dest):
-        part = dest + ".partial"
-        shutil.rmtree(part, ignore_errors=True)
-        dl = os.path.join(part, ".download")
-        os.makedirs(dl)
-        for url, sha, size, kind in files:
-            fn = os.path.join(dl, os.path.basename(urllib.parse.urlparse(url).path) or "download")
-            info("downloading %s" % url)
-            http_download(url, fn, sha, size)
-            argv = (["dpkg-deb", "-x", fn, part] if kind == "deb"
-                    else ["tar", "-xf", fn, "-C", part, "--no-same-owner", "--no-same-permissions"])
-            rc, out, err = ctx.host.run(argv, timeout=1800)
-            if rc != 0:
-                raise CwrapError("extracting %s failed: %s" % (fn, (err or out).strip() or "exit %d" % rc))
-        shutil.rmtree(dl)
-        if app == "firefox":
-            dist = os.path.join(part, "firefox", "distribution")
-            os.makedirs(dist, exist_ok=True)
-            with open(os.path.join(dist, "policies.json"), "w") as fh:
-                json.dump(FIREFOX_POLICIES, fh)
-        os.rename(part, dest)
+    if not version_present(base, ver):
+        image = app_format(ctx) == "squashfs"
+        if image and not ctx.host.which("mksquashfs"):
+            raise CwrapError("mksquashfs is not installed (package squashfs-tools); or keep the apps "
+                             "unpacked: cwrap config set admin.format dir")
+        work = None
+        if image:
+            os.makedirs(ctx.sbx.state, exist_ok=True)
+            work = tempfile.mkdtemp(prefix="fetch-%s." % app, dir=ctx.sbx.state)   # local disk
+            part = os.path.join(work, "tree")
+        else:
+            part = os.path.join(base, ver + ".partial")
+            if os.path.lexists(part):
+                remove_tree(ctx, part)
+        try:
+            if app == "gui":
+                build_gui_tree(ctx, part, ver, files[0][3].split(":", 1)[1], build=not no_build)
+            else:
+                download_app(ctx, app, files, part)
+            check_app_tree(app, part)
+            if image:
+                squash_tree(ctx, app, part, os.path.join(base, ver + APP_IMAGE))
+            else:
+                os.rename(part, os.path.join(base, ver))
+        finally:
+            if work:
+                remove_tree(ctx, work)
     write_current(base, ver)
     info("%s %s is now current (was: %s)" % (label, ver, cur or "none"))
+    return True
+
+
+def squash_app(ctx, app):
+    """Turn the current version of app, a directory, into an image (the directory stays until
+    `cwrap admin prune`). True if it did (or would)."""
+    cur = app_current(ctx, app)
+    if cur is None:
+        info("%s: not installed" % app)
+        return False
+    if cur.image:
+        info("%s %s is an image already" % (app, cur.ver))
+        return False
+    img = os.path.join(app_base(ctx, app), cur.ver + APP_IMAGE)
+    if ctx.dry_run:
+        print("would make %s from %s" % (img, cur.path))
+        return True
+    squash_tree(ctx, app, cur.path, img)
+    info("%s %s is now an image: %s" % (app, cur.ver, img))
     return True
 
 
@@ -3819,7 +4105,7 @@ def fetch_lock(ctx):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        raise CwrapError("another `cwrap admin fetch|prune` is running on %s" % ctx.apps)
+        raise CwrapError("another `cwrap admin fetch|squash|prune` is running on %s" % ctx.apps)
     return fd
 
 
@@ -3829,51 +4115,81 @@ def app_bases(ctx):
 
 
 def app_versions(base):
+    """The versions in an app's dir (images and directories), newest first."""
     try:
         names = os.listdir(base)
     except OSError:
         return []
-    return sorted((n for n in names if SAFE_VERSION.match(n) and not n.endswith(".partial")
-                   and os.path.isdir(os.path.join(base, n))), key=version_key, reverse=True)
+    vers = set()
+    for n in names:
+        if n.endswith(APP_IMAGE) and os.path.isfile(os.path.join(base, n)):
+            n = n[:-len(APP_IMAGE)]
+        elif not os.path.isdir(os.path.join(base, n)):
+            continue
+        if SAFE_VERSION.match(n) and not n.endswith(".partial"):
+            vers.add(n)
+    return sorted(vers, key=version_key, reverse=True)
 
 
 def versions_in_use(ctx):
-    """Text of this user's running instances' records (their app paths and GUI tree)."""
-    texts = []
+    """{app: {version}} of this user's running sandboxes (their session records)."""
+    used = {}
     try:
         profs = os.listdir(ctx.sbx.run_base)
     except OSError:
-        return ""
+        return used
     for prof in profs:
-        t = ctx.host.read_file(os.path.join(ctx.sbx.run_base, prof, "instance.json"))
-        if t and unit_state(ctx, prof)[0] in ("active", "activating", "deactivating", "reloading"):
-            texts.append(t)
-    return "\n".join(texts)
+        for _, rec in running_sessions(os.path.join(ctx.sbx.run_base, prof, "sessions")):
+            apps = rec.get("apps")
+            if isinstance(apps, dict):
+                for app, ver in apps.items():
+                    used.setdefault(app, set()).add(ver)
+    return used
+
+
+def remove_version(ctx, base, ver):
+    for p in (os.path.join(base, ver + APP_IMAGE), os.path.join(base, ver + APP_IMAGE + ".json")):
+        if os.path.lexists(p):
+            os.unlink(p)
+    if os.path.isdir(os.path.join(base, ver)):
+        shutil.rmtree(os.path.join(base, ver), ignore_errors=True)
 
 
 def prune_apps(ctx, keep):
     """Remove all but the `keep` newest versions of each app (the current one always stays), and
-    versions used by this user's running instances. Returns the number of directories removed."""
+    versions used by this user's running sandboxes; and the directory of a version that is also an
+    image (made by `cwrap admin squash`). Returns the number of versions and leftovers removed."""
     used = versions_in_use(ctx)
     removed = 0
     for label, base in app_bases(ctx):
         cur = read_current(base)
         vers = app_versions(base)
         order = ([cur] if cur in vers else []) + [v for v in vers if v != cur]
-        gone = [v for v in order[max(keep, 1):]
-                if ("/%s/" % v) not in used and (" %s\"" % v) not in used]
+        mine = used.get(label, set())
+        gone = [(v, "version") for v in order[max(keep, 1):] if v not in mine]
+        gone += [(v, "dir") for v in order[:max(keep, 1)] if v not in mine
+                 and os.path.isfile(os.path.join(base, v + APP_IMAGE)) and os.path.isdir(os.path.join(base, v))]
         try:
-            gone += [n for n in os.listdir(base) if n.endswith(".partial")
+            gone += [(n, "partial") for n in os.listdir(base) if n.endswith(".partial")
                      and time.time() - os.path.getmtime(os.path.join(base, n)) > 3600]
         except OSError:
             pass
-        for v in gone:
+        for v, what in gone:
             path = os.path.join(base, v)
             if ctx.dry_run:
-                print("would remove %s" % path)
+                print("would remove %s%s" % (path, " (the image stays)" if what == "dir" else
+                                             "" if what == "partial" else " (all of it)"))
                 continue
-            info("removing %s %s" % (label, v))
-            shutil.rmtree(path, ignore_errors=True)
+            if what == "version":
+                info("removing %s %s" % (label, v))
+                remove_version(ctx, base, v)
+            elif what == "dir":
+                info("removing the directory of %s %s (its image stays)" % (label, v))
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
             removed += 1
     return removed
 
@@ -3883,15 +4199,17 @@ def cmd_admin(ctx):
     action = a.action or "status"
     if action == "status":
         for label, base in app_bases(ctx):
-            cur = read_current(base)
+            cur = app_current(ctx, label)
             vers = app_versions(base)
-            print("%-22s current %-14s %s" % (label, cur or "-", ("also: " + " ".join(v for v in vers if v != cur))
-                                              if len(vers) > 1 else ""))
+            others = [v + (" (image)" if os.path.isfile(os.path.join(base, v + APP_IMAGE)) else "")
+                      for v in vers if not cur or v != cur.ver]
+            print("%-16s current %-26s %s" % (label, (cur.ver + cur.form()) if cur else "-",
+                                               ("also: " + " ".join(others)) if others else ""))
         print("install: %s" % ctx.repo)
         return 0
-    if action not in ("fetch", "prune"):
+    if action not in ("fetch", "prune", "squash"):
         raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] [--no-build] | "
-                         "prune [--keep N]]")
+                         "squash [APP...|all] | prune [--keep N]]")
     lock = None if (ctx.dry_run or a.check) else fetch_lock(ctx)
     old_umask = os.umask(0o022)               # the share: everyone reads what the admin fetched
     try:
@@ -3903,12 +4221,16 @@ def cmd_admin(ctx):
             return 0
         names = a.names or ["all"]
         apps = list(FETCH_APPS) if "all" in names else names
-        if "all" in names and not ctx.host.which("podman"):
-            apps.remove("gui")
-            info("gui: skipped (the GUI tree is built with podman, not installed here)")
         bad = [n for n in apps if n not in FETCH_APPS]
         if bad:
             raise CwrapError("unknown app %s (known: %s, all)" % (", ".join(bad), ", ".join(FETCH_APPS)))
+        if action == "squash":
+            for app in apps:
+                squash_app(ctx, app)
+            return 0
+        if "all" in names and not ctx.host.which("podman"):
+            apps.remove("gui")
+            info("gui: skipped (the GUI tree is built with podman, not installed here)")
         rc = 0
         for app in apps:
             try:
@@ -3921,7 +4243,6 @@ def cmd_admin(ctx):
         os.umask(old_umask)
         if lock is not None:
             os.close(lock)
-
 
 # ---------------------------------------------------------------------------------------------------
 # self-update: a local copy (laptop) is synchronised with rsync from the share, or from a server where
@@ -3971,8 +4292,9 @@ def self_update_apps(ctx, src):
     incoming = os.path.join(ctx.apps, ".incoming")
     shutil.rmtree(incoming, ignore_errors=True)
     os.makedirs(incoming)
-    run_rsync(["-a", "--prune-empty-dirs", "--include=*/", "--include=current", "--exclude=*",
-               src_join(src, "apps") + "/", incoming + "/"])
+    # `current` and the images' small .json files (they show which versions are images)
+    run_rsync(["-a", "--prune-empty-dirs", "--include=*/", "--include=current", "--include=*%s.json" % APP_IMAGE,
+               "--exclude=*", src_join(src, "apps") + "/", incoming + "/"])
     switch = []
     for rel in FETCH_APPS:
         ver = read_current(os.path.join(incoming, rel))
@@ -3984,7 +4306,14 @@ def self_update_apps(ctx, src):
         base = os.path.join(ctx.apps, rel)
         dest = os.path.join(base, ver)
         os.makedirs(base, exist_ok=True)
-        if os.path.isdir(dest):
+        meta = os.path.join(incoming, rel, ver + APP_IMAGE + ".json")
+        if os.path.isfile(meta):
+            # rsync writes a new file and renames it: mounts of an older copy keep theirs
+            img = os.path.join(base, ver + APP_IMAGE)
+            run_rsync(["-a", src_join(src, "apps", rel, ver + APP_IMAGE), img])
+            shutil.copyfile(meta, img + ".json.new")
+            os.replace(img + ".json.new", img + ".json")
+        elif os.path.isdir(dest):
             run_rsync(["-a", "--delete", src_join(src, "apps", rel, ver) + "/", dest + "/"])
         else:
             part = dest + ".partial"
@@ -4072,9 +4401,12 @@ def cmd_menu(ctx):
         cur = app_current(ctx, app)
         if not (firefox_path(ctx) if key == "browser" else cur):
             continue                          # not installed: no entry that can only fail
-        if cur and os.path.exists(os.path.join(cur[1], icon_rel)) and not ctx.dry_run:
+        data = cur.icon(icon_rel) if cur else None
+        if data is not None and not ctx.dry_run:
             os.makedirs(os.path.dirname(icon), exist_ok=True)
-            shutil.copyfile(os.path.join(cur[1], icon_rel), icon)
+            with open(icon + ".new", "wb") as fh:
+                fh.write(data)
+            os.replace(icon + ".new", icon)
         text = "\n".join([
             "[Desktop Entry]",
             "Type=Application",
@@ -4520,9 +4852,8 @@ def ensure_instance(ctx, quiet=False):
     why = storage_problem(ctx)
     if why:
         raise CwrapError(why)
-    if not gui_tree(ctx):
-        raise CwrapError("the GUI tree is missing in %s (admin: cwrap admin fetch gui)"
-                         % os.path.join(ctx.apps, "gui"))
+    gui_root(ctx)
+    app_roots(ctx, SANDBOX_APP_NAMES)          # mount problems show here, not in the instance's log
     host_x_display(host.env)
     _, svc_props = systemd_properties(ctx)
     ctx.sbx.ensure()
@@ -4746,7 +5077,7 @@ def cmd_instance_supervisor(ctx):
         pod.stop()
         return 1
     exclude = container_ids(ctx, [pod.worker, pod.helper])
-    xpra_label = "gui " + pod.tree[0]
+    xpra_label = "gui " + pod.tree[0].ver
     inst = {"pid": child, "supervisor": os.getpid(), "profile": ctx.profile, "gpu": ctx.gpu(),
             "network": ctx.network(), "started": time.time(), "home": ctx.sbx.home,
             "mounts": [[m.src, m.dst] for m in binfo["mounts"]], "xpra": xpra_label,
@@ -5377,7 +5708,10 @@ commands:
   admin fetch [APP...|all] [--check]
                           download the latest versions into the install (checksums verified);
                           --check: only show what is newer. Running sandboxes keep their version
-  admin prune [--keep N]  remove old app versions (default: keep 3, [admin] keep)
+  admin squash [APP...|all]
+                          turn current versions that are directories into squashfs images
+  admin prune [--keep N]  remove old app versions (default: keep 3, [admin] keep), and the
+                          directories of versions that are images too
   version, help
 
 options (before the command; for run/claude put them before the command or end them with --):
@@ -5473,7 +5807,7 @@ def parse_args(argv):
     if cmd == "config":
         p.add_argument("action", nargs="?")
         p.add_argument("rest", nargs="*")
-    if cmd == "_storage":
+    if cmd in ("_storage", "_apps"):
         p.add_argument("rest", nargs="*")
     if cmd == "bind":
         p.add_argument("src", nargs="?")
@@ -5549,6 +5883,8 @@ def main(argv=None):
             return 0
         if c == "_storage":
             return cmd_storage(ctx)                # for install.sh
+        if c == "_apps":
+            return cmd_apps(ctx)                   # for verify-host.sh
         if c == "_userns":
             # for install.sh: can podman create a user namespace?
             argv = ["podman", "unshare", "true"]

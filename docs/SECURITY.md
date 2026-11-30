@@ -131,7 +131,7 @@ a keyring. It is three containers. Only the xpra client can reach your display.
 | container | runs | sees |
 |---|---|---|
 | desktop sandbox | the apps, the session bus, the keyring | an ordinary sandbox of the profile, plus the X socket and cookie of the private display (read-only). It shares an IPC namespace with the helper (for MIT-SHM with the private display), not the host's |
-| GUI helper | Xvfb and the xpra server, from the GUI tree `apps/gui` | the tree, the private display's directory, its own socket directory. No network, no sandbox home, not your display |
+| GUI helper | Xvfb and the xpra server, from the GUI tree `apps/gui` (an image) | the tree, the private display's directory, its own socket directory. No network, no sandbox home, not your display |
 | xpra client | the xpra client, from the same tree | your display's socket and a copy of its cookie, and the helper's socket directory. No network (with a TCP display such as `ssh -X`: the host's) |
 
 - **The client container uses the host's IPC namespace.** GTK hands images to your X server in
@@ -232,6 +232,21 @@ Nothing is mounted on the host.
   `--cover-ro`; it is never made silently.
 - The binds are listed in the container's record in the host-only run directory. `cwrap unbind`
   detaches them inside the container, and they end with the container.
+
+## The app images
+
+Claude Desktop, VS Code, Firefox and the GUI tree come from the installation as squashfs images
+(`apps/APP/VERSION.sqfs`), written by whoever maintains it, like the unpacked trees before them.
+
+- cwrap mounts them with squashfuse through `podman unshare` (`lib/host/appmount.py`), in podman's
+  mount namespace. Nothing is mounted on the host, and the mount points are in the user's runtime
+  directory, which no sandbox sees.
+- squashfuse runs as the user, in podman's user namespace, with `allow_other`. In a user namespace
+  the kernel then lets in only processes of that namespace and of the ones below it: the user's
+  own containers (with keep-id the container's root is a subordinate id, which needs it).
+- Sandboxes get the current version of each app read-only at `/run/cwrap/apps/APP`; the GUI tree
+  only the helper and the client. squashfs is read-only in itself.
+- The images are parsed by squashfuse, a program in userspace, not by the kernel.
 
 ## Reporting
 

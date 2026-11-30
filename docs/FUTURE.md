@@ -35,8 +35,8 @@ namespace's rights cover it. In single-id mode the container's root is the user,
   Today it needs `[podman] userns = single`.
 - `doctor` hints for this setup. Also fix the wording: in forced single-id mode `doctor` says "no
   subordinate ids" even when the user has them.
-- Note: unpacking the GUI tree over NFS took 70 s once; the tree could stay on the share
-  (read-only use from NFS works).
+- The app images (squashfs on the share, mounted with squashfuse in podman's namespace) work
+  unchanged there: nothing of them is on the local disk.
 
 ### Option B: bwrap with the GUI tree (xpra 7 from podman's GUI tree)
 
