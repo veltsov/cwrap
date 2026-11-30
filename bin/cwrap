@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""cwrap - run Claude Code, Claude Desktop, VS Code and other tools in a bubblewrap sandbox.
+"""cwrap - run Claude Code, Claude Desktop, VS Code and other tools in a sandbox (rootless podman).
 
 Run `cwrap help` for usage. Python 3.8+ standard library only.
 
 Design notes (see docs/ADMIN.md and docs/SECURITY.md; ideas for later in docs/FUTURE.md):
-  * The sandbox is the host system itself: /usr and /etc are bound read-only, there is no OS image.
+  * The sandbox is the host system itself: /usr and /etc are bound read-only, there is no OS image
+    (podman runs it with an empty skeleton as its root). GUI apps get Xvfb and xpra from the GUI tree,
+    a separate Debian tree in <install>/apps/gui.
   * It has its own persistent home (mounted at the same path as the real $HOME), its own /tmp
     (persistent on disk by default), and a private /run.
   * Host directories are only visible when listed in the config ([mounts]) or on the command line,
     plus the current directory (unless that is the home, a system or a credentials directory).
   * /etc/passwd, /etc/group and /etc/nsswitch.conf are replaced by generated files (AD/SSSD hosts:
     the sss socket is not passed in).
-  * bwrap mount operations are emitted parent-before-child, so no mount is hidden by a later one.
+  * mount operations are emitted parent-before-child, so no mount is hidden by a later one.
   * Host-specific probing lives in LinuxHost so tests can replace it.
 """
 
@@ -41,7 +43,7 @@ import time
 import urllib.parse
 import urllib.request
 
-LAUNCHER_VERSION = "0.2.0"
+LAUNCHER_VERSION = "0.3.0-dev"
 PROG = "cwrap"
 SANDBOX_LIB = "/run/cwrap/lib"         # lib/sandbox inside the sandbox
 SANDBOX_APPS = "/run/cwrap/apps"       # apps/ inside the sandbox
@@ -58,7 +60,7 @@ FORBIDDEN_TARGETS = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/l
                      "/root", "/run", "/sbin", "/sys", "/tmp", "/usr", "/usr/bin", "/usr/lib",
                      "/usr/local", "/usr/sbin", "/var", "/home", "/run/user", WRK_DIR}
 # Mount targets below these must already exist on the host: they are read-only binds of the host,
-# so bwrap cannot create a mount point there.
+# so no mount point can be created there.
 READONLY_HOST_TREES = ("/usr", "/etc", "/sys", "/proc", "/dev")
 # The current directory is never mounted from these (or below them); the session starts in the
 # sandbox's own directory of the same name instead. CWD_HOST_DIRS are exceptions (removable media).
@@ -78,7 +80,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_runtime", "_base", "_local_candidates"]
+            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -112,18 +114,17 @@ tmp_clean = stale
 hostname =
 umask = inherit
 # what builds the sandbox: podman (rootless podman, the host system as the container's root; GUI
-# apps need the GUI tree: cwrap admin fetch gui) | bwrap (bubblewrap; the earlier runtime, kept as
-# a fallback)
+# apps need the GUI tree: cwrap admin fetch gui). The bwrap runtime ended with cwrap 0.2.
 runtime = podman
 
 [network]
-# auto (bwrap: host, podman: isolated) | host | none | isolated (podman only: own network stack
-# through pasta or slirp4netns; the host's 127.0.0.1 and abstract sockets are not reachable)
+# auto (= isolated) | host | none | isolated (own network stack through pasta or slirp4netns; the
+# host's 127.0.0.1 and abstract sockets are not reachable)
 mode = auto
 
 [forward]
 # ports of the sandbox's 127.0.0.1 that reach a TCP service outside, e.g. an MCP server on the host
-# (runtime podman; with network host the sandbox reaches the host's localhost anyway):
+# (with network host the sandbox reaches the host's localhost anyway):
 #   PORT = [HOST:]PORT     8765 = 8765  |  3000 = 127.0.0.1:3001  |  9000 = server.example.org:443
 
 [podman]
@@ -142,9 +143,6 @@ mode = off
 mounts =
 
 [gui]
-# xpra: auto (host xpra if at least xpra_min, else the copy in <install>/apps/xpra) | host | bundled
-xpra = auto
-xpra_min = 5
 # display number of the sandbox X server (inside the sandbox only)
 display = 100
 # clipboard between the sandbox and your desktop: both | to-sandbox | from-sandbox | off
@@ -203,8 +201,6 @@ overwrite = no
 
 [admin]
 # cwrap admin fetch|prune (for whoever maintains the install: the share, or a laptop copy)
-# distro codenames to fetch xpra for, e.g. "jammy noble"; empty: this computer's
-xpra_codenames =
 # versions of each app kept by cwrap admin prune, the current one included
 keep = 3
 
@@ -216,6 +212,8 @@ keep = 3
 """
 
 FREEFORM = ("links", "mounts", "wrkbind", "env", "systemd", "forward")
+# settings of the bwrap runtime (cwrap 0.2): ignored, with a note
+RETIRED_KEYS = {("gui", "xpra"), ("gui", "xpra_min"), ("admin", "xpra_codenames")}
 KNOWN_KEYS = {}
 _cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
 _cp.read_string(DEFAULT_CONFIG)
@@ -294,6 +292,10 @@ class Config:
             dst = self.data.setdefault(s, {})
             for key, value in cp.items(sec, raw=True):
                 k = key.strip() if s in FREEFORM else key.strip().lower()
+                if (s, k) in RETIRED_KEYS:
+                    self.problems.append("%s: [%s] %s is no longer used (it was for the bwrap runtime)"
+                                         % (source, sec, key))
+                    continue
                 if s not in FREEFORM and s not in KNOWN_KEYS:
                     self.problems.append("%s: unknown section [%s]" % (source, sec))
                 elif s in KNOWN_KEYS and k not in KNOWN_KEYS[s]:
@@ -490,14 +492,6 @@ class LinuxHost:
         _, email, _ = self.run(["git", "config", "--global", "user.email"], timeout=10)
         return name.strip(), email.strip()
 
-    def apparmor_userns_restricted(self):
-        v = self.read_file("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        return None if v is None else v.strip() == "1"
-
-    def legacy_tiocsti(self):
-        v = self.read_file("/proc/sys/dev/tty/legacy_tiocsti")
-        return None if v is None else v.strip() == "1"
-
 
 def get_host():
     if sys.platform.startswith("linux"):
@@ -525,11 +519,6 @@ def is_under(path, parent):
     return path == parent or path.startswith(parent + "/") or parent == "/"
 
 
-def wrk_host_dir(run_base, profile):
-    """Host directory shown as /wrk in the profile's sandboxes."""
-    return os.path.join(run_base, ".wrk", profile)
-
-
 class SandboxPaths:
     """Host-side locations of one profile's sandbox."""
 
@@ -553,9 +542,6 @@ class SandboxPaths:
         # Writable inside: the host creates nothing in it by a fixed name except with O_EXCL|O_NOFOLLOW
         # into a freshly emptied directory, so a link planted there cannot redirect the host's writes.
         self.shared = os.path.join(self.run, "shared")
-        # -> /wrk, read-only inside (live binds of this profile). Not in the run dir: that is writable
-        # inside the sandbox, and a symlink planted there would redirect cwrap's mounts on the host.
-        self.wrkbind = wrk_host_dir(self.run_base, profile)
 
     def dirs(self):
         """The directories that belong to this profile alone."""
@@ -572,15 +558,14 @@ class SandboxPaths:
 
     def ensure(self):
         for d in (self.base, self.pdir, self.home, self.state, self.etc, self.run_base, self.run,
-                  self.shared, self.wrkbind):
+                  self.shared):
             if d:
                 os.makedirs(d, exist_ok=True)
         if self.tmp:
             os.makedirs(self.tmp, exist_ok=True)
         if self.var:
             os.makedirs(self.var, exist_ok=True)
-        for d in (self.home, self.state, self.run_base, self.run, self.shared, os.path.dirname(self.wrkbind),
-                  self.wrkbind):
+        for d in (self.home, self.state, self.run_base, self.run, self.shared):
             try:
                 os.chmod(d, 0o700)
             except OSError:
@@ -606,19 +591,9 @@ def resolve_sandbox_base(cfg, host, profile):
     return SandboxPaths(os.path.join(host.home, PROG), profile, "home is on local disk", cfg, host)
 
 
-def apparmor_label():
-    """This process's AppArmor label ("cwrap" under cwrap's profile; "" without AppArmor)."""
-    try:
-        with open("/proc/self/attr/current") as fh:
-            label = fh.read().strip()
-    except OSError:
-        return ""
-    return label.split(" (")[0]
-
-
 def self_command(path=None):
-    """argv prefix that runs cwrap: the script directly when it is executable (so that an AppArmor
-    profile attached to its path applies), else through the current Python."""
+    """argv prefix that runs cwrap: the script directly when it is executable, else through the
+    current Python."""
     path = os.path.realpath(path or __file__)
     return [path] if os.access(path, os.X_OK) else [sys.executable, path]
 
@@ -752,20 +727,22 @@ class Context:
             raise CwrapError("[gpu] mode must be on or off (got '%s')" % mode)
         return mode == "on"
 
-    def runtime(self):
+    def check_runtime(self):
         rt = (self.cfg.get("sandbox", "runtime", "podman") or "podman").strip().lower()
-        if rt not in ("bwrap", "podman"):
-            raise CwrapError("[sandbox] runtime must be bwrap or podman (got '%s')" % rt)
-        return rt
+        if rt == "bwrap":
+            raise CwrapError("[sandbox] runtime = bwrap (%s): cwrap %s has only the podman runtime; the "
+                             "bwrap runtime ended with cwrap 0.2 (git tag v0.2). Remove the setting, or: "
+                             "cwrap config set sandbox.runtime podman"
+                             % (self.cfg.origin.get(("sandbox", "runtime"), "config"), LAUNCHER_VERSION))
+        if rt != "podman":
+            raise CwrapError("[sandbox] runtime must be podman (got '%s')" % rt)
 
     def network(self):
         mode = (self.cfg.get("network", "mode", "auto") or "auto").lower()
         if mode == "auto":
-            return "isolated" if self.runtime() == "podman" else "host"
+            return "isolated"
         if mode not in ("host", "none", "isolated"):
             raise CwrapError("[network] mode must be auto, host, none or isolated (got '%s')" % mode)
-        if mode == "isolated" and self.runtime() != "podman":
-            raise CwrapError("[network] mode isolated needs [sandbox] runtime = podman")
         return mode
 
     def ask_keyring_password(self):
@@ -873,21 +850,6 @@ def is_system_dir(path):
     return any(is_under(path, d) for d in SYSTEM_DIRS)
 
 
-def wrkbind_mounts(ctx):
-    """Active live binds of the profile: {path below /wrk: source} from the host mount table.
-    A bind made without a name has its source's full path below /wrk (/wrk/m/phys/x <- /m/phys/x)."""
-    return wrkbind_mounts_in(ctx.host, ctx.sbx.wrkbind)
-
-
-def wrkbind_mounts_in(host, wrkbind_dir):
-    res = {}
-    base = wrkbind_dir.rstrip("/") + "/"
-    for mp, fstype, source in host.mounts():
-        if mp.startswith(base) and fstype.startswith("fuse"):
-            res[mp[len(base):]] = source
-    return res
-
-
 def is_full_path_bind(rel, source):
     return "/" + rel == source.rstrip("/")
 
@@ -913,9 +875,6 @@ def cwd_plan(ctx, mounts):
             once(info, "starting in the sandbox home %s (your real home is not mounted)" % cwd)
             return None, host.home, None
         return None, host.home, cwd
-    # inside the host directory of the live binds (/wrk)
-    if is_under(cwd, sbx.wrkbind):
-        return None, host.home, WRK_DIR + cwd[len(sbx.wrkbind.rstrip("/")):]
     for rel in SENSITIVE_HOME_PATHS:
         if is_under(cwd, os.path.join(host.home, rel)):
             once(info, "using sandbox directory %s (the real one holds credentials of your account "
@@ -1103,27 +1062,15 @@ def ensure_identity(ctx, force=False):
 
 
 # ---------------------------------------------------------------------------------------------------
-# bwrap argument assembly
+# the sandbox's filesystem: a list of mount operations, turned into podman arguments below
 # ---------------------------------------------------------------------------------------------------
 
 class Op:
-    """One bwrap filesystem operation. `dst` is the path inside the sandbox."""
-
-    ARGC = {"ro-bind": 2, "bind": 2, "dev-bind": 2, "ro-bind-try": 2, "bind-try": 2,
-            "dev-bind-try": 2, "symlink": 2, "tmpfs": 1, "dir": 1, "proc": 1, "dev": 1}
+    """One filesystem operation of the sandbox (ro-bind, bind, dev-bind, symlink, tmpfs, dir). `dst`
+    is the path inside the sandbox."""
 
     def __init__(self, kind, dst, src=None, perms=None, origin=""):
         self.kind, self.dst, self.src, self.perms, self.origin = kind, dst, src, perms, origin
-
-    def args(self):
-        a = []
-        if self.perms is not None and self.kind in ("tmpfs", "dir"):
-            a += ["--perms", "%04o" % self.perms]
-        if self.ARGC[self.kind] == 2:
-            a += ["--" + self.kind, self.src, self.dst]
-        else:
-            a += ["--" + self.kind, self.dst]
-        return a
 
     def __repr__(self):
         return "Op(%s %s%s)" % (self.kind, (self.src + " -> ") if self.src else "", self.dst)
@@ -1170,8 +1117,8 @@ def hidden_ops(ops, links=()):
 
 def etc_file_target(path):
     """Where to bind over an /etc file: the file itself, or, when it is a symlink to a file inside /etc
-    (RHEL: /etc/nsswitch.conf -> /etc/authselect/nsswitch.conf), its target (bwrap cannot mount on a
-    symlink)."""
+    (RHEL: /etc/nsswitch.conf -> /etc/authselect/nsswitch.conf), its target (a mount on a symlink
+    fails)."""
     if os.path.islink(path):
         target = os.path.realpath(path)
         if is_under(target, "/etc") and os.path.isfile(target):
@@ -1226,12 +1173,11 @@ def sandbox_ops(ctx, mounts, links, etc_dir, extra_ops=()):
     ops = system_ops(ctx, etc_dir)
     ops.append(Op("tmpfs", "/run"))
     ops.append(Op("dir", "/run/user/%d" % host.uid, perms=0o700))
-    # empty here; the GUI instance binds its shared run dir over it (instance_run_ops)
+    # empty here; the GUI instance binds its shared run dir over it (podman_instance_ops)
     ops.append(Op("dir", SANDBOX_RUN, perms=0o700))
     ops.append(Op("ro-bind", SANDBOX_LIB, ctx.lib, origin="cwrap lib"))
     if os.path.isdir(ctx.apps):
         ops.append(Op("ro-bind", SANDBOX_APPS, ctx.apps, origin="cwrap apps"))
-    ops.append(Op("ro-bind", WRK_DIR, sbx.wrkbind, origin="wrkbind"))
     ops.append(Op("bind", "/tmp", sbx.tmp, origin="tmp") if sbx.tmp else Op("tmpfs", "/tmp", perms=0o1777))
     ops.append(Op("bind", "/var", sbx.var, origin="var") if sbx.var else Op("tmpfs", "/var"))
     if not sbx.var:
@@ -1295,45 +1241,6 @@ def session_env(ctx, kind):
     return env
 
 
-def namespace_args(ctx, interactive):
-    a = ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
-         "--die-with-parent"]
-    if ctx.network() == "none":
-        a.append("--unshare-net")
-    if ctx.hostname():
-        a += ["--hostname", ctx.hostname()]
-    if not interactive:
-        # without a terminal there is nothing to keep; a new session blocks TIOCSTI injection
-        a.append("--new-session")
-    return a
-
-
-def build_bwrap_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extra_env=None,
-                     info_fd=None, extra_ops=()):
-    """Complete bwrap command line for a session or the GUI instance. Returns (argv, info dict)."""
-    if interactive is None:
-        interactive = sys.stdin.isatty()
-    mounts, chdir, start_dir = collect_mounts(ctx, use_cwd)
-    links = parse_links(ctx)
-    etc_dir = ensure_identity(ctx)
-    ops = sandbox_ops(ctx, mounts, links, etc_dir, extra_ops)
-    argv = ["bwrap"] + namespace_args(ctx, interactive)
-    if info_fd is not None:
-        argv += ["--info-fd", str(info_fd)]
-    for op in ops:
-        argv += op.args()
-    env = session_env(ctx, kind)
-    if start_dir:
-        env["CWRAP_START_DIR"] = start_dir
-    env.update(extra_env or {})
-    argv.append("--clearenv")
-    for k in sorted(env):
-        argv += ["--setenv", k, env[k]]
-    argv += ["--chdir", chdir]
-    argv += ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog_args)
-    return argv, {"ops": ops, "mounts": mounts, "links": links, "chdir": chdir, "start_dir": start_dir}
-
-
 # ---------------------------------------------------------------------------------------------------
 # podman runtime: the same op list, run as a rootless podman container. Its root is an empty skeleton
 # made for each session on the runtime tmpfs (mount points, the /usr links, [links] and the /run
@@ -1359,7 +1266,7 @@ def podman_caps(ctx):
     host = ctx.host
     podman = host.which("podman")
     if not podman:
-        raise CwrapError("podman is not installed ([sandbox] runtime = podman); see `cwrap doctor`")
+        raise CwrapError("podman is not installed; see `cwrap doctor`")
     st = os.stat(podman)
     key = "%s:%d:%d:3" % (podman, int(st.st_mtime), st.st_size)
     cache = os.path.join(ctx.sbx.run_base, "podman-caps.json")
@@ -1475,7 +1382,7 @@ def forward_plan(ctx, caps=None):
     if cached is not None:
         return cached
     plan = ([], [])
-    if ctx.runtime() == "podman" and ctx.network() != "host":
+    if ctx.network() != "host":
         fwds = parse_forwards(ctx)
         pasta = bool(fwds) and ctx.network() == "isolated" and \
             podman_network_backend(ctx, caps or podman_caps(ctx)) == "pasta"
@@ -1599,14 +1506,14 @@ def csv_field(text):
 
 
 def podman_mount_plan(ctx, ops, links):
-    """Translate bwrap ops into podman arguments and a skeleton for the root.
+    """Translate the sandbox's ops into podman arguments and a skeleton for the root.
 
     Returns (args, skeleton). skeleton: {"dirs": {path: perms}, "files": [path], "links": {path: target},
     "host": [(directory, relative path, is_dir)]}: paths inside the root, plus mount points made in
     host directories bound read-write (made by cwrap as the user, so that podman does not make them
     owned by a subordinate id). Rules:
     - /proc, /dev and /sys come from podman, DNS (resolv.conf) too
-    - a later op on the same (link-resolved) target replaces an earlier one, as in bwrap
+    - a later op on the same (link-resolved) target replaces an earlier one
     - tmpfs /run and dirs outside any mount are skeleton directories; other tmpfs and dirs inside a
       tmpfs become podman tmpfs mounts
     - symlinks can only be made in the skeleton
@@ -1731,9 +1638,8 @@ def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extr
     mounts = live_bind_mounts(ctx) + mounts
     caps = podman_caps(ctx)
     fwd_ops, fwd_env = forward_session(ctx, forward_plan(ctx, caps)[1])
-    ops = [op for op in sandbox_ops(ctx, mounts, links, etc_dir, list(extra_ops) + fwd_ops)
-           if op.origin != "wrkbind"]
-    # live binds are mounted below it (not bindfs); read-only for the user like the bwrap runtime's
+    ops = sandbox_ops(ctx, mounts, links, etc_dir, list(extra_ops) + fwd_ops)
+    # live binds are mounted below it; read-only for the user
     ops.append(Op("dir", WRK_DIR, perms=0o555))
     margs, skel = podman_mount_plan(ctx, ops, links)
     argv = ["podman", "run", "--rm", "-i"]
@@ -1916,6 +1822,7 @@ def podman_session(ctx, kind, prog):
         print(shjoin(argv))
         return 0
     clean_podman_sessions(ctx)
+    apply_slice_properties(ctx)                # [systemd] limits, also without a GUI instance
     take_profile_lock(ctx)
     # after the profile's lock: the relay ends only while no sandbox holds it
     ensure_forwarder(ctx, forward_plan(ctx)[1])
@@ -1944,10 +1851,10 @@ def podman_run_once(ctx, prog, timeout=60, extra_env=None):
 
 
 # ---------------------------------------------------------------------------------------------------
-# live binds with runtime podman: no bindfs. The binds of a profile are a list in its host-only run
-# dir; sessions get them as mounts at start, and running containers get them injected into their
-# mount namespace (lib/host/nsmount.py). Nothing is mounted on the host. They last until
-# `cwrap wrkunbind` or logout (the runtime dir is a tmpfs).
+# live binds: the binds of a profile are a list in its host-only run dir; sessions get them as
+# mounts at start, and running containers get them injected into their mount namespace
+# (lib/host/nsmount.py). Nothing is mounted on the host. They last until `cwrap wrkunbind` or
+# logout (the runtime dir is a tmpfs).
 # ---------------------------------------------------------------------------------------------------
 
 def live_binds_path(ctx, prof=None):
@@ -1955,7 +1862,7 @@ def live_binds_path(ctx, prof=None):
 
 
 def read_live_binds(ctx, prof=None):
-    """[{"rel": path below /wrk, "source": host dir, "ro": bool}] of the profile (runtime podman)."""
+    """[{"rel": path below /wrk, "source": host dir, "ro": bool}] of the profile."""
     try:
         with open_state(live_binds_path(ctx, prof)) as fh:
             data = json.load(fh)
@@ -1967,13 +1874,6 @@ def read_live_binds(ctx, prof=None):
 def write_live_binds(ctx, binds):
     os.makedirs(ctx.sbx.run, mode=0o700, exist_ok=True)
     write_state(live_binds_path(ctx), json.dumps(binds, indent=1))
-
-
-def live_bind_map(ctx, prof=None):
-    """{path below /wrk: source} of a profile's live binds, whichever runtime made them."""
-    res = wrkbind_mounts_in(ctx.host, wrk_host_dir(ctx.sbx.run_base, prof or ctx.profile))
-    res.update({b["rel"]: b["source"] for b in read_live_binds(ctx, prof)})
-    return res
 
 
 def live_bind_inplace(ctx, b):
@@ -2049,7 +1949,7 @@ def live_bind_targets(ctx, b):
 
 
 def podman_wrkbind(ctx, src, name, ro, quiet=False):
-    """Add a live bind (runtime podman) and inject it into the profile's running containers.
+    """Add a live bind and inject it into the profile's running containers.
     Returns (path below /wrk, [(container, problem)], number of containers)."""
     src = os.path.realpath(src)
     try:
@@ -2097,7 +1997,7 @@ def podman_wrkbind(ctx, src, name, ro, quiet=False):
 
 
 def podman_wrkunbind(ctx, rel):
-    """Remove a live bind (runtime podman) from the list and from the running containers."""
+    """Remove a live bind from the list and from the running containers."""
     binds = read_live_binds(ctx)
     b = next((x for x in binds if x["rel"] == rel), None)
     if b is None:
@@ -2121,7 +2021,20 @@ def podman_wrkunbind(ctx, rel):
     return ok
 
 
-def cmd_wrkbind_podman(ctx):
+def find_bind(ctx, arg, active):
+    """The path below /wrk of a bind given as NAME, /wrk/PATH or the host directory."""
+    if arg in active:
+        return arg
+    if arg.startswith(WRK_DIR + "/") and arg[len(WRK_DIR) + 1:].rstrip("/") in active:
+        return arg[len(WRK_DIR) + 1:].rstrip("/")
+    rp = os.path.realpath(expand_value(arg, ctx.host))
+    found = [rel for rel, source in active.items() if os.path.realpath(source) == rp]
+    # a directory bound both by name and at its full path: the host path means the full-path bind
+    found.sort(key=lambda rel: not is_full_path_bind(rel, rp))
+    return found[0] if found else None
+
+
+def cmd_wrkbind(ctx):
     a = ctx.args
     if not a.src:
         binds = read_live_binds(ctx)
@@ -2155,7 +2068,7 @@ def cmd_wrkbind_podman(ctx):
     return 1 if problems else 0
 
 
-def cmd_wrkunbind_podman(ctx):
+def cmd_wrkunbind(ctx):
     a = ctx.args
     active = {b["rel"]: b["source"] for b in read_live_binds(ctx)}
     if a.all:
@@ -2178,7 +2091,7 @@ def cmd_wrkunbind_podman(ctx):
 
 
 # ---------------------------------------------------------------------------------------------------
-# GUI with runtime podman. Three containers per profile, started by the instance supervisor:
+# GUI: three containers per profile, started by the instance supervisor:
 #  - the GUI helper: Xvfb and the xpra server from the GUI tree <install>/apps/gui (Debian + xpra,
 #    built by `cwrap admin fetch gui`); no network, no sandbox home, no host display
 #  - the xpra client, from the same tree, in the host's IPC namespace (MIT-SHM with the host X
@@ -2362,8 +2275,8 @@ def gui_display_number(ctx):
 
 
 def podman_gui_env(ctx):
-    """gui_env changes for runtime podman: the cookie comes from the helper."""
-    return {"XAUTHORITY": GUI_X11AUTH + "/Xauthority", "CWRAP_RUNTIME": "podman"}
+    """gui_env changes for the containers: the cookie comes from the helper."""
+    return {"XAUTHORITY": GUI_X11AUTH + "/Xauthority"}
 
 
 def podman_instance_ops(ctx):
@@ -2403,7 +2316,7 @@ def container_pid(ctx, name):
 
 
 class PodmanInstance:
-    """The containers of a GUI instance with runtime podman (used by cmd_instance_supervisor)."""
+    """The containers of a GUI instance (used by cmd_instance_supervisor)."""
 
     def __init__(self, ctx, env):
         self.ctx, self.env = ctx, env
@@ -2500,7 +2413,7 @@ class PodmanInstance:
         clean_podman_sessions(self.ctx)
 
 
-def podman_join_argv(ctx, inst, prog, env, start_dir=None, tty=False, reap=False):
+def join_argv(ctx, inst, prog, env, start_dir=None, tty=False, reap=False):
     """`podman exec` of prog in the desktop sandbox of the running instance. reap: through reap.py,
     which waits for everything the program starts (its `podman exec`, in a scope of the profile's
     slice, then shows that an app still runs)."""
@@ -2516,7 +2429,7 @@ def podman_join_argv(ctx, inst, prog, env, start_dir=None, tty=False, reap=False
     return argv + ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog)
 
 
-def podman_visible_path(ctx, inst, path):
+def visible_path(ctx, inst, path):
     """Where a host path appears inside the desktop sandbox, or None."""
     rp = os.path.realpath(os.path.abspath(path))
     sbx = ctx.sbx
@@ -2541,12 +2454,12 @@ def podman_visible_path(ctx, inst, path):
     return None
 
 
-def podman_make_visible(ctx, inst, path):
+def make_visible(ctx, inst, path):
     """Inside path for a host path; a directory the sandbox cannot see becomes a live bind (of all
     sandboxes of the profile, at its own path when allowed)."""
     rp = os.path.realpath(os.path.abspath(path))
     d = rp if os.path.isdir(rp) else os.path.dirname(rp)
-    vp = podman_visible_path(ctx, inst, rp)
+    vp = visible_path(ctx, inst, rp)
     if vp:
         if vp != rp:
             info("%s is %s in the sandbox" % (rp, vp))
@@ -2698,7 +2611,7 @@ def check_running(ctx):
 
 
 def take_profile_lock(ctx):
-    """Shared lock held by every running sandbox of the profile (inherited by bwrap), after checking
+    """Shared lock held by every running sandbox of the profile (inherited by podman), after checking
     for collisions with other running profiles. If nothing else holds it, this is the first sandbox:
     clean the persistent /tmp first. Records the profile's directories for the checks of others.
     Returns the fd."""
@@ -2721,8 +2634,7 @@ def ensure_wrkbinds(ctx):
     entries = ctx.cfg.items("wrkbind")
     if not entries:
         return
-    podman = ctx.runtime() == "podman"
-    active = {b["rel"]: b["source"] for b in read_live_binds(ctx)} if podman else wrkbind_mounts(ctx)
+    active = {b["rel"]: b["source"] for b in read_live_binds(ctx)}
     for name, value in entries:
         if name in active:
             continue
@@ -2731,10 +2643,7 @@ def ensure_wrkbinds(ctx):
             continue
         ro = len(words) > 1 and words[-1].lower() == "ro"
         try:
-            if podman:
-                podman_wrkbind(ctx, expand_value(words[0], ctx.host), name, ro, quiet=True)
-            else:
-                do_wrkbind(ctx, expand_value(words[0], ctx.host), name, ro, quiet=True)
+            podman_wrkbind(ctx, expand_value(words[0], ctx.host), name, ro, quiet=True)
         except CwrapError as exc:
             warn("[wrkbind] %s: %s" % (name, exc))
 
@@ -2875,11 +2784,7 @@ def cmd_sync_config(ctx):
 
 
 def prepare_session(ctx):
-    tool = ctx.runtime()
-    if tool == "podman":
-        podman_caps(ctx)                       # fails early without podman
-    elif not shutil.which("bwrap"):
-        raise CwrapError("bwrap (bubblewrap) is not installed; see `cwrap doctor`")
+    podman_caps(ctx)                           # fails early without podman
     if not ctx.dry_run:
         ctx.sbx.ensure()
         copy_from_host(ctx)
@@ -2899,125 +2804,21 @@ def cmd_session(ctx, kind, prog_args):
     else:
         raise CwrapError("unknown session kind %s" % kind)
     prepare_session(ctx)
-    if ctx.runtime() == "podman":
-        return podman_session(ctx, kind, prog)
-    argv, _ = build_bwrap_argv(ctx, kind, prog)
-    if ctx.dry_run:
-        print(shjoin(argv))
-        return 0
-    apply_slice_properties(ctx)
-    take_profile_lock(ctx)
-    argv = scope_argv(ctx, kind) + argv
-    debug(shjoin(argv))
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.execvp(argv[0], argv)
+    return podman_session(ctx, kind, prog)
 
 
 def run_in_sandbox(ctx, prog, timeout=60):
     """Run a short non-interactive command in a fresh sandbox (doctor, init). Returns (rc, out, err)."""
     prepare_session(ctx)
-    if ctx.runtime() == "podman":
-        if getattr(ctx, "_lockfd", None) is None:
-            ctx._lockfd = take_profile_lock(ctx)
-        ensure_forwarder(ctx, forward_plan(ctx)[1])
-        return podman_run_once(ctx, prog, timeout, extra_env={"CWRAP_SKIP_INIT": "1"})
-    argv, _ = build_bwrap_argv(ctx, "run", prog, interactive=False, use_cwd=False,
-                               extra_env={"CWRAP_SKIP_INIT": "1"})
     if getattr(ctx, "_lockfd", None) is None:
         ctx._lockfd = take_profile_lock(ctx)    # held by this process until it exits
-    return ctx.host.run(argv, timeout=timeout)
-
-
-# ---------------------------------------------------------------------------------------------------
-# wrkbind
-# ---------------------------------------------------------------------------------------------------
-
-def wrk_chain_ok(base, rel):
-    """True if base/rel can be created as a mount point: no component is a symlink, a file or a
-    mount (a bind made by name, /wrk/NAME, must not get mount points inside its source)."""
-    cur = base
-    for comp in rel.split("/"):
-        cur = os.path.join(cur, comp)
-        if os.path.islink(cur) or (os.path.lexists(cur) and not os.path.isdir(cur)):
-            return False
-        if os.path.isdir(cur) and os.path.ismount(cur):
-            return False
-    return True
-
-
-def remove_empty_chain(base, rel):
-    """rmdir base/rel and its parents up to base, as long as they are empty (never mounts)."""
-    parts = rel.split("/")
-    while parts:
-        d = os.path.join(base, *parts)
-        if os.path.ismount(d):
-            return
-        try:
-            os.rmdir(d)
-        except OSError:
-            return
-        parts.pop()
-
-
-def do_wrkbind(ctx, src, name, ro, quiet=False):
-    """bindfs SRC to /wrk/NAME, or without NAME to /wrk/<full path of SRC>. Returns the path below /wrk."""
-    host = ctx.host
-    bindfs = host.which("bindfs")
-    if not bindfs:
-        raise CwrapError("bindfs is not installed (needed for live binds)")
-    src = os.path.realpath(src)
-    if not os.path.isdir(src):
-        raise CwrapError("%s is not a directory" % src)
-    if name:
-        if not re.match(r"^[A-Za-z0-9_.+-]+$", name) or name in (".", ".."):
-            raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % name)
-        rel = name
-    else:
-        if src == "/":
-            raise CwrapError("refusing to bind /")
-        rel = src.lstrip("/")
-    check_mount(Mount(src, os.path.join(WRK_DIR, rel), "ro" if ro else "rw", "wrkbind"), ctx, check_dst=False)
-    active = wrkbind_mounts(ctx)
-    if rel in active:
-        if is_full_path_bind(rel, active[rel]) and not name:
-            return rel                                  # already there
-        raise CwrapError("%s/%s is already bound (to %s); `cwrap wrkunbind %s` first"
-                         % (WRK_DIR, rel, active[rel], rel))
-    mp = os.path.join(ctx.sbx.wrkbind, rel)
-    if name and os.path.isdir(mp) and os.listdir(mp):
-        raise CwrapError("%s/%s is in use (by binds of directories under /%s); choose another name"
-                         % (WRK_DIR, name, name))
-    argv = [bindfs, "--no-allow-other"] + (["-r"] if ro else []) + [src, mp]
-    if ctx.dry_run:
-        print("would run: %s" % shjoin(argv))
-        return rel
-    ctx.sbx.ensure()
-    if not wrk_chain_ok(ctx.sbx.wrkbind, rel):
-        raise CwrapError("cannot bind %s at %s/%s: a bind made by name is in the way (see: cwrap wrkbind)"
-                         % (src, WRK_DIR, rel))
-    os.makedirs(mp, exist_ok=True)
-    rc, out, err = host.run(argv, timeout=30)
-    if rc != 0:
-        remove_empty_chain(ctx.sbx.wrkbind, rel)
-        raise CwrapError("bindfs failed: %s" % (err.strip() or out.strip() or "exit %d" % rc))
-    host._mounts = None
-    if not quiet:
-        info("%s is now %s/%s in all sandboxes of profile %s (%s)"
-             % (src, WRK_DIR, rel, ctx.profile, "read-only" if ro else "read-write"))
-    return rel
-
-
-BIND_LEGEND = ("[own+wrk]: at its own path in the GUI instance, and under /wrk in all sandboxes of the profile\n"
-               "[wrk]:     only under /wrk")
-NO_INSTANCE_NOTE = ("no GUI instance of profile %s is running: binds are only under /wrk for now and get their own "
-                    "path when it starts. They stay until `cwrap wrkunbind`, the end of the next GUI instance "
-                    "of the profile, or logout.")
+    ensure_forwarder(ctx, forward_plan(ctx)[1])
+    return podman_run_once(ctx, prog, timeout, extra_env={"CWRAP_SKIP_INIT": "1"})
 
 
 def format_binds(binds, inplace_sources, indent=""):
     """Lines for live binds ({path below /wrk: source}); inplace_sources: the sources that are also at
-    their own path in the GUI instance."""
+    their own path."""
     lines = []
     for rel, source in sorted(binds.items(), key=lambda kv: kv[1]):
         wrk = WRK_DIR + "/" + rel
@@ -3027,131 +2828,6 @@ def format_binds(binds, inplace_sources, indent=""):
             lines.append("%s[wrk]     %s%s" % (indent, wrk, "" if is_full_path_bind(rel, source)
                                                 else "   <- %s" % source))
     return lines
-
-
-def cmd_wrkbind(ctx):
-    a = ctx.args
-    inst = read_instance(ctx)
-    if not a.src:
-        active = wrkbind_mounts(ctx)
-        if not active:
-            print("no live binds (add one with: cwrap wrkbind HOSTDIR [NAME] [--ro])")
-            return 0
-        inplace = set(inplace_mounts(ctx, inst).values()) if inst else set()
-        print("live binds of profile %s (removed when its GUI instance stops):" % ctx.profile)
-        print("\n".join(format_binds(active, inplace, "  ")))
-        print(BIND_LEGEND)
-        if not inst:
-            print(NO_INSTANCE_NOTE % ctx.profile)
-        return 0
-    src = os.path.realpath(expand_value(a.src, ctx.host))
-    rel = do_wrkbind(ctx, src, a.name, a.wrk_ro, quiet=True)
-    mode = "read-only" if a.wrk_ro else "read-write"
-    wrk = "%s/%s in all sandboxes of profile %s" % (WRK_DIR, rel, ctx.profile)
-    if ctx.dry_run:
-        return 0
-    if not inst:
-        info("%s is %s (%s)" % (src, wrk, mode))
-        info(NO_INSTANCE_NOTE % ctx.profile)
-        return 0
-    if a.name:
-        info("%s is %s (%s; by name, so not at its own path; removed when the GUI instance stops)"
-             % (src, wrk, mode))
-        return 0
-    ok, why = bind_in_place(ctx, inst, src, rel)
-    if ok:
-        info("%s is at its own path in the GUI instance, and %s (%s; removed when the GUI instance stops)"
-             % (src, wrk, mode))
-    else:
-        info("%s is %s (%s; not at its own path: %s; removed when the GUI instance stops)" % (src, wrk, mode, why))
-    return 0
-
-
-def find_bind(ctx, arg, active):
-    """The path below /wrk of a bind given as NAME, /wrk/PATH or the host directory."""
-    if arg in active:
-        return arg
-    if arg.startswith(WRK_DIR + "/") and arg[len(WRK_DIR) + 1:].rstrip("/") in active:
-        return arg[len(WRK_DIR) + 1:].rstrip("/")
-    rp = os.path.realpath(expand_value(arg, ctx.host))
-    found = [rel for rel, source in active.items() if os.path.realpath(source) == rp]
-    # a directory bound both by name and at its full path: the host path means the full-path bind
-    found.sort(key=lambda rel: not is_full_path_bind(rel, rp))
-    return found[0] if found else None
-
-
-def unbind(ctx, rel, source, inst=None, quiet=False):
-    """Remove a live bind: its bind in the GUI instance first (else the bindfs stays in use), then the
-    bindfs mount on the host and its empty mount point directories. True on success."""
-    if inst and is_full_path_bind(rel, source):
-        for mp, src in inplace_mounts(ctx, inst).items():
-            if src == source:
-                ok, why = run_nsbind(ctx, inst, ["unbind", mp])
-                if not ok:
-                    warn("could not remove %s from the GUI instance: %s" % (mp, why))
-    fuser = ctx.host.which("fusermount3") or ctx.host.which("fusermount") or "fusermount"
-    mp = os.path.join(ctx.sbx.wrkbind, rel)
-    if ctx.dry_run:
-        print("would run: %s" % shjoin([fuser, "-u", mp]))
-        return True
-    rc, out, err = ctx.host.run([fuser, "-u", mp], timeout=30)
-    ctx.host._mounts = None
-    if rc != 0:
-        warn("could not unbind %s/%s: %s" % (WRK_DIR, rel, (err or out).strip()))
-        return False
-    remove_empty_chain(ctx.sbx.wrkbind, rel)
-    if not quiet:
-        info("unbound %s/%s" % (WRK_DIR, rel))
-    return True
-
-
-def cmd_wrkunbind(ctx):
-    a = ctx.args
-    active = wrkbind_mounts(ctx)
-    if a.all:
-        rels = sorted(active, key=lambda r: -r.count("/"))         # nested ones first
-    elif a.name:
-        rel = find_bind(ctx, a.name, active)
-        if rel is None:
-            raise CwrapError("%s is not bound (see: cwrap wrkbind)" % a.name)
-        rels = [rel]
-    else:
-        raise CwrapError("usage: cwrap wrkunbind NAME|/wrk/PATH|HOSTDIR | --all")
-    inst = read_instance(ctx)
-    rc = 0
-    for rel in rels:
-        if not unbind(ctx, rel, active[rel], inst):
-            rc = 1
-    return rc
-
-
-def release_binds(host, wrkdir, log):
-    """Unmount every live bind of a profile (after its GUI instance ended). Returns the number kept
-    because something still uses them."""
-    fuser = host.which("fusermount3") or host.which("fusermount") or "fusermount"
-    host._mounts = None
-    kept = 0
-    for rel, source in sorted(wrkbind_mounts_in(host, wrkdir).items(), key=lambda kv: -kv[0].count("/")):
-        mp = os.path.join(wrkdir, rel)
-        rc, out, err = host.run([fuser, "-u", mp], timeout=30)
-        if rc != 0:
-            kept += 1
-            log("live bind %s/%s <- %s kept: %s" % (WRK_DIR, rel, source, (err or out).strip()))
-            continue
-        remove_empty_chain(wrkdir, rel)
-        log("removed live bind %s/%s <- %s" % (WRK_DIR, rel, source))
-    host._mounts = None
-    return kept
-
-
-def release_profile_binds(ctx, prof, log):
-    """release_binds unless sandboxes of the profile without the GUI instance still run (they may use
-    /wrk; their binds go when the next GUI instance stops, or at logout)."""
-    if lock_held(os.path.join(ctx.sbx.run_base, prof, "active.lock")):
-        if wrkbind_mounts_in(ctx.host, wrk_host_dir(ctx.sbx.run_base, prof)):
-            log("live binds of profile %s kept: other sandboxes of the profile still run" % prof)
-        return
-    release_binds(ctx.host, wrk_host_dir(ctx.sbx.run_base, prof), log)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -3245,8 +2921,8 @@ def check_config_value(ctx, section, key, value):
     host = ctx.host
     if (section, key) == ("gui", "clipboard") and value not in ("both", "to-sandbox", "from-sandbox", "off"):
         raise CwrapError("[gui] clipboard must be both, to-sandbox, from-sandbox or off")
-    if (section, key) == ("sandbox", "runtime") and value not in ("bwrap", "podman"):
-        raise CwrapError("[sandbox] runtime must be bwrap or podman")
+    if (section, key) == ("sandbox", "runtime") and value != "podman":
+        raise CwrapError("[sandbox] runtime must be podman (the bwrap runtime ended with cwrap 0.2)")
     if section == "sandbox" and key in ("base", "home") and value not in ("", "auto"):
         path = expand_value(value, host)
         if key == "base" and not os.path.isabs(path):
@@ -3310,57 +2986,15 @@ def cmd_config(ctx):
     raise CwrapError("usage: cwrap config [show | path | set SECTION.KEY VALUE]")
 
 
-def doctor_bwrap(ctx, res):
-    """bwrap checks of `cwrap doctor`. False: nothing else can work."""
-    host = ctx.host
-    bwrap = host.which("bwrap")
-    if not bwrap:
-        res("FAIL", "bwrap (bubblewrap) is not installed")
-        return False
-    _, ver, _ = host.run(["bwrap", "--version"], timeout=10)
-    try:
-        setuid = bool(os.stat(bwrap).st_mode & 0o4000)
-    except OSError:
-        setuid = False
-    res("OK", "%s at %s%s" % (ver.strip() or "bwrap", bwrap, " (setuid)" if setuid else ""))
-    rc, out, err = host.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "--proc", "/proc",
-                             "--dev", "/dev", "/bin/sh", "-c", "cat /proc/self/attr/current 2>/dev/null; "
-                             "unshare -Ur true 2>/dev/null && echo nested-ok; true"], timeout=20)
-    if rc == 0:
-        lines = out.strip().splitlines()
-        label = lines[0].split(" (")[0] if lines and lines[0] != "nested-ok" else ""
-        nested = "nested-ok" in lines
-        restricted = host.apparmor_userns_restricted()
-        res("OK", "unprivileged user namespaces work%s" % (
-            " (sandbox under the AppArmor profile '%s')" % label if restricted and label else ""))
-        if not nested:
-            res("INFO", "programs in the sandbox cannot create user namespaces of their own%s: Claude "
-                        "Desktop and VS Code run without Chromium's inner sandbox (--no-sandbox; cwrap "
-                        "is their sandbox)" % (" (Ubuntu's bwrap profile)" if "unpriv_bwrap" in label else ""))
-    else:
-        res("FAIL", "bwrap cannot create a user namespace: %s" % err.strip())
-        if host.apparmor_userns_restricted():
-            print("     Ubuntu's AppArmor restricts unprivileged user namespaces, and cwrap runs %s.\n"
-                  "     An administrator installs cwrap's profile (allows user namespaces for cwrap only):\n"
-                  "       sudo cp %s /etc/apparmor.d/cwrap   (its path must match %s)\n"
-                  "       sudo apparmor_parser -r /etc/apparmor.d/cwrap\n"
-                  "     See docs/ADMIN.md, \"Ubuntu 24.04\"." % (
-                      "unconfined (no profile for its path)" if apparmor_label() in ("", "unconfined")
-                      else "under the AppArmor profile '%s'" % apparmor_label(),
-                      os.path.join(repo_dir(), "config", "apparmor", "cwrap"), os.path.realpath(__file__)))
-        return False
-    return True
-
-
 def doctor_podman(ctx, res):
-    """podman checks of `cwrap doctor` ([sandbox] runtime = podman). False: nothing else can work."""
+    """podman checks of `cwrap doctor`. False: nothing else can work."""
     host = ctx.host
     try:
         caps = podman_caps(ctx)
     except CwrapError as exc:
         res("FAIL", str(exc))
         return False
-    res("OK", "podman %s at %s (runtime podman: the host system is the sandbox's root, no image)"
+    res("OK", "podman %s at %s (the host system is the sandbox's root, no image)"
         % (caps["version"], host.which("podman")))
     if version_tuple(caps["version"]) < (3, 4):
         res("WARN", "podman older than 3.4 is untested")
@@ -3407,10 +3041,7 @@ def cmd_doctor(ctx):
 
     for p in ctx.cfg.problems:
         res("WARN", "config: " + p)
-    if ctx.runtime() == "podman":
-        if not doctor_podman(ctx, res):
-            return 1
-    elif not doctor_bwrap(ctx, res):
+    if not doctor_podman(ctx, res):
         return 1
     rc, out, err = systemctl(ctx, "is-system-running", timeout=10)
     if out.strip() in ("running", "degraded", "starting", "initializing"):
@@ -3444,52 +3075,27 @@ def cmd_doctor(ctx):
         res("FAIL", "[gui] idle_stop: %s" % exc)
     if not os.path.exists(os.path.join(ctx.repo, "lib", "host", "dialog.py")):
         res("FAIL", "lib/host/dialog.py is missing from the install")
-    # --- GUI instance: host programs, xpra, apps --------------------------------------------------
-    podman = ctx.runtime() == "podman"
+    # --- GUI instance: host programs, GUI tree, apps -----------------------------------------------
     host_progs = [("dbus-daemon", "dbus", "FAIL"), ("gnome-keyring-daemon", "gnome-keyring", "WARN"),
                   ("secret-tool", "libsecret-tools", "WARN")]
-    if not podman:
-        host_progs[:0] = [("Xvfb", "xvfb", "FAIL"), ("xauth", "xauth", "FAIL")]
     for prog, pkg, level in host_progs:
         if not host.which(prog):
             res(level, "%s is missing (package %s): %s" % (
                 prog, pkg_names(host, pkg), "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
-    if podman:
-        tree = gui_tree(ctx)
-        if tree:
-            res("OK", "GUI tree %s (Xvfb and xpra for the GUI helper container)" % tree[0])
-        else:
-            res("FAIL", "the GUI tree is missing in %s: GUI apps cannot start (admin: cwrap admin fetch gui)"
-                % os.path.join(ctx.apps, "gui"))
-        if host.env.get("DISPLAY"):
-            try:
-                hx = host_x_display(host.env)
-                res("OK", "display %s: %s" % (hx["display"], "through its socket %s (the xpra client container has no "
-                                              "network)" % hx["socket"] if hx["socket"] else
-                                              "over TCP (the xpra client container uses the host network)"))
-            except CwrapError as exc:
-                res("WARN", str(exc))
+    tree = gui_tree(ctx)
+    if tree:
+        res("OK", "GUI tree %s (Xvfb and xpra for the GUI helper container)" % tree[0])
     else:
+        res("FAIL", "the GUI tree is missing in %s: GUI apps cannot start (admin: cwrap admin fetch gui)"
+            % os.path.join(ctx.apps, "gui"))
+    if host.env.get("DISPLAY"):
         try:
-            xp = find_xpra(ctx)
-            res("OK", "xpra %s (%s)" % (xp["version"], xp["kind"]))
-            env = dict(os.environ)
-            env.update(xp["host_env"])
-            probe = ("import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; "
-                     "gi.require_foreign('cairo'); import cairo, PIL; import xpra.client.gtk3")
-            try:
-                r = subprocess.run(["python3", "-c", probe], env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, timeout=60)
-                if r.returncode == 0:
-                    res("OK", "xpra's Python modules load (GTK 3, cairo, PIL)")
-                else:
-                    last = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
-                    res("FAIL", "xpra's Python modules do not load: %s (packages %s)" % (last, pkg_names(
-                        host, "python3-gi", "gir1.2-gtk-3.0", "python3-gi-cairo", "python3-cairo", "python3-pil")))
-            except (OSError, subprocess.SubprocessError) as exc:
-                res("FAIL", "cannot run python3 for the xpra check: %s" % exc)
+            hx = host_x_display(host.env)
+            res("OK", "display %s: %s" % (hx["display"], "through its socket %s (the xpra client container has no "
+                                          "network)" % hx["socket"] if hx["socket"] else
+                                          "over TCP (the xpra client container uses the host network)"))
         except CwrapError as exc:
-            res("FAIL", "%s%s" % (exc, "" if os_rpm(host) else " (admin: cwrap admin fetch xpra)"))
+            res("WARN", str(exc))
     for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
         cur = app_current(ctx, app)
         if found:
@@ -3536,18 +3142,7 @@ def cmd_doctor(ctx):
         if "@/tmp/.X11-unix/X" in unix:
             res("WARN", "network mode 'host': sandboxed programs can reach your real X display through "
                         "its abstract socket (see docs/SECURITY.md); use --net none where that matters")
-    t = host.legacy_tiocsti()
-    if ctx.runtime() == "podman":
-        res("OK", "interactive sessions get their own terminal (podman -t): input cannot be injected into yours")
-    elif t:
-        res("WARN", "the kernel allows TIOCSTI (dev.tty.legacy_tiocsti=1): an interactive sandbox could "
-                    "inject input into your terminal after it exits")
-    elif t is False:
-        res("OK", "TIOCSTI injection is disabled by the kernel")
-    if ctx.runtime() == "podman":
-        res("INFO", "live binds (cwrap wrkbind) are mounted inside the sandboxes directly (no bindfs)")
-    elif ctx.cfg.items("wrkbind") or wrkbind_mounts(ctx):
-        res("OK" if host.which("bindfs") else "FAIL", "bindfs %s" % ("found" if host.which("bindfs") else "missing"))
+    res("OK", "interactive sessions get their own terminal (podman -t): input cannot be injected into yours")
     if ctx.gpu():
         rc, out, err = run_in_sandbox(ctx, ["nvidia-smi", "-L"], timeout=60)
         res("OK" if rc == 0 else "FAIL", "GPU: %s" % ((out or err).strip().splitlines() or ["?"])[0])
@@ -3593,7 +3188,7 @@ def code_dir(ctx):
 
 def host_firefox_usable(path="/usr/bin/firefox"):
     """A real Firefox in /usr (deb/rpm/tarball), not a wrapper around a snap or flatpak, which cannot
-    run inside bwrap."""
+    run inside the sandbox."""
     if not os.path.exists(path):
         return False
     real = os.path.realpath(path)
@@ -3621,20 +3216,11 @@ def firefox_path(ctx):
     return None
 
 
-def os_codename(host):
-    text = host.read_file("/etc/os-release") or ""
-    m = re.search(r'^VERSION_CODENAME="?([A-Za-z0-9]+)', text, re.M) or \
-        re.search(r'^UBUNTU_CODENAME="?([A-Za-z0-9]+)', text, re.M)
-    return m.group(1) if m else ""
-
-
-RPM_PACKAGES = {"xvfb": "xorg-x11-server-Xvfb", "xauth": "xorg-x11-xauth", "libsecret-tools": "libsecret",
-                "python3-gi": "python3-gobject", "gir1.2-gtk-3.0": "gtk3", "python3-gi-cairo": "python3-cairo",
-                "python3-pil": "python3-pillow"}
+RPM_PACKAGES = {"libsecret-tools": "libsecret"}
 
 
 def os_rpm(host):
-    """Fedora, RHEL or a clone (Rocky, Alma): rpm package names, no bundled xpra."""
+    """Fedora, RHEL or a clone (Rocky, Alma): rpm package names."""
     text = host.read_file("/etc/os-release") or ""
     return bool(re.search(r'^(ID|ID_LIKE)=.*\b(rhel|fedora|centos)\b', text, re.M))
 
@@ -3650,49 +3236,11 @@ def pkg_names(host, *debs):
     return " ".join(out)
 
 
-def find_xpra(ctx):
-    """Which xpra to use. Returns dict(kind, version, host_cmd, host_env, root) where root is the
-    extracted tree inside the sandbox (None: host xpra from /usr). Raises if none is usable."""
-    host = ctx.host
-    want = (ctx.cfg.get("gui", "xpra", "auto") or "auto").lower()
-    try:
-        minimum = int(ctx.cfg.get("gui", "xpra_min", "5") or 5)
-    except ValueError:
-        raise CwrapError("[gui] xpra_min must be a number")
-    problems = []
-    if want in ("auto", "host"):
-        if host.which("xpra"):
-            rc, out, _ = host.run(["xpra", "--version"], timeout=30)
-            m = re.search(r"v?(\d+)\.(\d+)", out or "")
-            if rc == 0 and m and int(m.group(1)) >= minimum:
-                return {"kind": "host", "version": m.group(0).lstrip("v"), "host_cmd": ["xpra"],
-                        "host_env": {}, "root": None}
-            problems.append("host xpra %s is older than %d" % (m.group(0) if m else "?", minimum))
-        else:
-            problems.append("no host xpra")
-    if want in ("auto", "bundled") and os_rpm(host):
-        problems.append("no bundled xpra for RPM distributions: install the package xpra (EPEL, or xpra.org's "
-                        "repository)")
-    elif want in ("auto", "bundled"):
-        code = os_codename(host)
-        cur = app_current(ctx, "xpra", code) if code else None
-        if cur:
-            root = cur[1]
-            env = {"PYTHONPATH": os.path.join(root, "usr", "lib", "python3", "dist-packages"),
-                   "XDG_CONFIG_DIRS": "/etc/xdg:" + os.path.join(root, "etc"),
-                   "XPRA_INSTALL_PREFIX": os.path.join(root, "usr")}
-            return {"kind": "bundled", "version": cur[0], "host_env": env,
-                    "host_cmd": ["python3", os.path.join(root, "usr", "bin", "xpra")],
-                    "root": inside_apps(ctx, root)}
-        problems.append("no bundled xpra for '%s' in %s" % (code or "this OS", os.path.join(ctx.apps, "xpra")))
-    raise CwrapError("no usable xpra (%s); see `cwrap doctor`" % "; ".join(problems))
-
-
 # ---------------------------------------------------------------------------------------------------
 # admin: fetch app versions into <install>/apps (on the share, or in a laptop copy) and prune old ones.
-# Layout: apps/APP/VERSION/ plus apps/APP/current (a text file: the share has no symlinks); xpra
-# per distro: apps/xpra/CODENAME/VERSION/. A fetch extracts into VERSION.partial, then renames, then
-# switches `current`; running instances keep the version they started with.
+# Layout: apps/APP/VERSION/ plus apps/APP/current (a text file: the share has no symlinks). A fetch
+# extracts into VERSION.partial, then renames, then switches `current`; running instances keep the
+# version they started with.
 # ---------------------------------------------------------------------------------------------------
 
 CLAUDE_APT = "https://downloads.claude.ai/claude-desktop/apt/stable/"
@@ -3702,8 +3250,8 @@ FIREFOX_VERSIONS = "https://product-details.mozilla.org/1.0/firefox_versions.jso
 FIREFOX_RELEASES = "https://ftp.mozilla.org/pub/firefox/releases/"
 XPRA_REPO = "https://xpra.org/"
 XPRA_PACKAGES = ("xpra-common", "xpra-server", "xpra-client", "xpra-client-gtk3", "xpra-x11", "xpra-codecs")
-FETCH_APPS = ("claude-desktop", "vscode", "firefox", "xpra", "gui")
-GUI_CODENAME = "trixie"                # Debian release of the GUI tree (runtime podman)
+FETCH_APPS = ("claude-desktop", "vscode", "firefox", "gui")
+GUI_CODENAME = "trixie"                # Debian release of the GUI tree
 SAFE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*$")
 FIREFOX_POLICIES = {"policies": {"DisableAppUpdate": True, "DontCheckDefaultBrowser": True,
                                  "DisableTelemetry": True}}
@@ -3811,8 +3359,8 @@ def latest_xpra(codename):
                for q in by_ver[v].values()]
 
 
-def app_base(ctx, app, codename=None):
-    return os.path.join(ctx.apps, app, codename) if app == "xpra" else os.path.join(ctx.apps, app)
+def app_base(ctx, app):
+    return os.path.join(ctx.apps, app)
 
 
 def read_current(base):
@@ -3830,22 +3378,6 @@ def write_current(base, ver):
     os.replace(tmp, os.path.join(base, "current"))
 
 
-def xpra_codenames(ctx):
-    names = (ctx.cfg.get("admin", "xpra_codenames", "") or "").split()
-    return names or [n for n in [os_codename(ctx.host)] if n]
-
-
-def xpra_codenames_note(ctx):
-    """Which distro releases admin fetch gets xpra for, and why (an empty value in a later config
-    layer silently undoes group.ini's list, so say where the value comes from)."""
-    names = " ".join(xpra_codenames(ctx)) or "none"
-    src = ctx.cfg.origin.get(("admin", "xpra_codenames"))
-    if (ctx.cfg.get("admin", "xpra_codenames", "") or "").split():
-        return "xpra for: %s ([admin] xpra_codenames in %s)" % (names, src)
-    why = ("emptied in %s" % src) if src and src != "<built-in>" else "not set"
-    return "xpra for: %s (this computer's release; [admin] xpra_codenames %s)" % (names, why)
-
-
 def gui_containerfile():
     return os.path.join(repo_dir(), "image", "gui", "Containerfile")
 
@@ -3859,9 +3391,7 @@ def latest_gui():
     return "%s+%s" % (xv, h), [("podman build", None, 0, "build:" + xv)]
 
 
-def latest_app(app, codename=None):
-    if app == "xpra":
-        return latest_xpra(codename)
+def latest_app(app):
     if app == "gui":
         return latest_gui()
     return {"claude-desktop": latest_claude_desktop, "vscode": latest_vscode, "firefox": latest_firefox_esr}[app]()
@@ -3998,14 +3528,14 @@ def build_gui_tree(ctx, dest, version, xpra_version, build=True):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def fetch_app(ctx, app, codename=None, check=False):
+def fetch_app(ctx, app, check=False):
     """Make the latest version of app current. True if something changed (or would, with check)."""
-    label = app + (" (%s)" % codename if codename else "")
+    label = app
     no_build = app == "gui" and getattr(ctx.args, "no_build", False)
-    ver, files = latest_gui_local(ctx) if no_build else latest_app(app, codename)
+    ver, files = latest_gui_local(ctx) if no_build else latest_app(app)
     if not SAFE_VERSION.match(ver):
         raise CwrapError("refusing the odd version name %r of %s" % (ver, label))
-    base = app_base(ctx, app, codename)
+    base = app_base(ctx, app)
     cur = read_current(base)
     dest = os.path.join(base, ver)
     if cur == ver and os.path.isdir(dest):
@@ -4062,17 +3592,8 @@ def fetch_lock(ctx):
 
 
 def app_bases(ctx):
-    """[(label, base dir)] of every app (xpra: every codename present)."""
-    res = []
-    for app in FETCH_APPS:
-        if app == "xpra":
-            d = os.path.join(ctx.apps, "xpra")
-            names = sorted(n for n in (os.listdir(d) if os.path.isdir(d) else [])
-                           if os.path.isdir(os.path.join(d, n)))
-            res += [("xpra (%s)" % n, os.path.join(d, n)) for n in names]
-        else:
-            res.append((app, os.path.join(ctx.apps, app)))
-    return res
+    """[(label, base dir)] of every app."""
+    return [(app, os.path.join(ctx.apps, app)) for app in FETCH_APPS]
 
 
 def app_versions(base):
@@ -4085,7 +3606,7 @@ def app_versions(base):
 
 
 def versions_in_use(ctx):
-    """Text of this user's running instances' records (their app paths and xpra version)."""
+    """Text of this user's running instances' records (their app paths and GUI tree)."""
     texts = []
     try:
         profs = os.listdir(ctx.sbx.run_base)
@@ -4135,7 +3656,6 @@ def cmd_admin(ctx):
             print("%-22s current %-14s %s" % (label, cur or "-", ("also: " + " ".join(v for v in vers if v != cur))
                                               if len(vers) > 1 else ""))
         print("install: %s" % ctx.repo)
-        print(xpra_codenames_note(ctx))
         return 0
     if action not in ("fetch", "prune"):
         raise CwrapError("usage: cwrap admin [status | fetch [APP...|all] [--check] [--no-build] | "
@@ -4153,20 +3673,17 @@ def cmd_admin(ctx):
         apps = list(FETCH_APPS) if "all" in names else names
         if "all" in names and not ctx.host.which("podman"):
             apps.remove("gui")
-            info("gui: skipped (the GUI tree of runtime podman is built with podman, not installed here)")
+            info("gui: skipped (the GUI tree is built with podman, not installed here)")
         bad = [n for n in apps if n not in FETCH_APPS]
         if bad:
             raise CwrapError("unknown app %s (known: %s, all)" % (", ".join(bad), ", ".join(FETCH_APPS)))
         rc = 0
-        if "xpra" in apps:
-            info(xpra_codenames_note(ctx))
         for app in apps:
-            for code in (xpra_codenames(ctx) if app == "xpra" else [None]):
-                try:
-                    fetch_app(ctx, app, code, check=a.check)
-                except CwrapError as exc:
-                    warn("%s: %s" % (app + (" (%s)" % code if code else ""), exc))
-                    rc = 1
+            try:
+                fetch_app(ctx, app, check=a.check)
+            except CwrapError as exc:
+                warn("%s: %s" % (app, exc))
+                rc = 1
         return rc
     finally:
         os.umask(old_umask)
@@ -4182,7 +3699,7 @@ def cmd_admin(ctx):
 INSTALL_RECORD = ".cwrap-install.json"
 # keep in sync with install.sh (rsync_code)
 RSYNC_CODE_EXCLUDES = ["--exclude=/apps/", "--exclude=/.git/", "--exclude=/" + INSTALL_RECORD,
-                       "--exclude=/spike/", "--exclude=__pycache__/", "--exclude=*.pyc"]
+                       "--exclude=__pycache__/", "--exclude=*.pyc"]
 
 
 def install_record(ctx):
@@ -4217,17 +3734,15 @@ def run_rsync(args):
 
 
 def self_update_apps(ctx, src):
-    """Copy the source's current app versions (xpra: for this computer's distro) and make them current;
-    then remove local versions no longer needed."""
+    """Copy the source's current app versions and make them current; then remove local versions no
+    longer needed."""
     incoming = os.path.join(ctx.apps, ".incoming")
     shutil.rmtree(incoming, ignore_errors=True)
     os.makedirs(incoming)
     run_rsync(["-a", "--prune-empty-dirs", "--include=*/", "--include=current", "--exclude=*",
                src_join(src, "apps") + "/", incoming + "/"])
-    code = os_codename(ctx.host)
-    rels = [app if app != "xpra" else "xpra/" + code for app in FETCH_APPS if app != "xpra" or code]
     switch = []
-    for rel in rels:
+    for rel in FETCH_APPS:
         ver = read_current(os.path.join(incoming, rel))
         if not ver:
             warn("%s has no current %s" % (src, rel))
@@ -4516,8 +4031,6 @@ def cmd_keyring(ctx):
 # GUI instance: one long-running sandbox per profile with xpra, D-Bus and keyring; apps join it
 # ---------------------------------------------------------------------------------------------------
 
-NS_GET_PARENT = 0xb702          # ioctl on /proc/PID/ns/user: the parent user namespace
-
 
 def instance_paths(ctx):
     r, sh = ctx.sbx.run, ctx.sbx.shared
@@ -4543,27 +4056,10 @@ def reset_shared_dir(ctx):
     os.mkdir(d, 0o700)
 
 
-def instance_run_ops(ctx):
-    """The shared run dir in the GUI instance: at /run/cwrap, and at its host path (xpra's client
-    passes the mmap file to the server by its path)."""
-    ops = [Op("bind", SANDBOX_RUN, ctx.sbx.shared, origin="instance run dir")]
-    if is_under(ctx.sbx.shared, "/run/user/%d" % ctx.host.uid):
-        ops.append(Op("bind", ctx.sbx.shared, ctx.sbx.shared, origin="instance run dir (xpra mmap)"))
-    return ops
-
-
-def pid_is_bwrap(pid):
-    try:
-        with open("/proc/%d/cmdline" % pid, "rb") as fh:
-            return os.path.basename(fh.read().split(b"\0")[0]) == b"bwrap"
-    except (OSError, ValueError):
-        return False
-
-
 def read_instance(ctx, profile=None):
     """The running instance of the profile (dict from instance.json) or None. Running means: its
     service is active, the service's main process is the supervisor that wrote the file, and the
-    sandbox (bwrap) still lives."""
+    desktop sandbox still lives."""
     profile = profile or ctx.profile
     try:
         with open_state(os.path.join(ctx.sbx.run_base, profile, "instance.json")) as fh:
@@ -4571,7 +4067,9 @@ def read_instance(ctx, profile=None):
     except (OSError, ValueError):
         return None
     pid = int(inst.get("pid", 0))
-    if not (os.path.isdir("/proc/%d" % pid) if inst.get("runtime") == "podman" else pid_is_bwrap(pid)):
+    if inst.get("runtime") != "podman":
+        return None                            # an instance of cwrap 0.2's bwrap runtime: not ours
+    if not os.path.isdir("/proc/%d" % pid):
         return None
     state, main = unit_state(ctx, profile)
     if state != "active" or main != int(inst.get("supervisor", -1)):
@@ -4718,7 +4216,7 @@ def sd_notify(msg):
         sock.close()
 
 
-def gui_env(ctx, xp=None):
+def gui_env(ctx):
     """Environment of the instance and of everything that joins it."""
     uid = ctx.host.uid
     disp = ctx.cfg.get("gui", "display", "100").strip().lstrip(":") or "100"
@@ -4741,8 +4239,6 @@ def gui_env(ctx, xp=None):
         "CWRAP_KEYRING": ("off" if (ctx.cfg.get("desktop", "keyring", "auto") or "").lower() == "off"
                           else "ask" if ctx.ask_keyring_password() else "password"),
     }
-    if xp is not None:
-        env["CWRAP_XPRA_ROOT"] = xp["root"] or ""
     if env["CWRAP_CLIPBOARD"] not in ("off", "both", "to-sandbox", "from-sandbox"):
         raise CwrapError("[gui] clipboard must be off, both, to-sandbox or from-sandbox")
     return env
@@ -4785,21 +4281,14 @@ def ensure_instance(ctx, quiet=False):
     if not host.env.get("DISPLAY"):
         raise CwrapError("no display (DISPLAY is not set): the sandbox windows need a graphical session. "
                          "Run this from a terminal on your desktop (or over ssh -X)")
-    podman = ctx.runtime() == "podman"
-    for tool in (("podman", "systemd-run", "dbus-daemon") if podman else ("bwrap", "systemd-run")):
+    for tool in ("podman", "systemd-run", "dbus-daemon"):
         if not host.which(tool):
             raise CwrapError("%s is not installed; see `cwrap doctor`" % tool)
-    if podman:
-        podman_caps(ctx)
-        if not gui_tree(ctx):
-            raise CwrapError("the GUI tree is missing in %s (admin: cwrap admin fetch gui)"
-                             % os.path.join(ctx.apps, "gui"))
-        host_x_display(host.env)
-    else:
-        find_xpra(ctx)            # fail early with a clear message
-        for tool in ("Xvfb", "dbus-daemon"):
-            if not host.which(tool):
-                raise CwrapError("%s is not installed; see `cwrap doctor`" % tool)
+    podman_caps(ctx)
+    if not gui_tree(ctx):
+        raise CwrapError("the GUI tree is missing in %s (admin: cwrap admin fetch gui)"
+                         % os.path.join(ctx.apps, "gui"))
+    host_x_display(host.env)
     _, svc_props = systemd_properties(ctx)
     ctx.sbx.ensure()
     copy_from_host(ctx)
@@ -4832,8 +4321,6 @@ def ensure_instance(ctx, quiet=False):
             "-p", "StandardOutput=append:" + p["log"], "-p", "StandardError=append:" + p["log"]]
     for prop in svc_props:
         argv += ["-p", prop]
-    # the script itself, not python3 SCRIPT: an AppArmor profile for cwrap (Ubuntu 24.04's user
-    # namespace restriction) attaches to the executed file's path, and bwrap inherits it
     argv += (["--"] + self_command() + ctx.args.global_argv +
              ["--profile", ctx.profile, "_instance"])
     debug(shjoin(argv))
@@ -4844,13 +4331,8 @@ def ensure_instance(ctx, quiet=False):
         rc = 0                                 # another cwrap started it at the same moment
     if rc == 0:
         inst = read_instance(ctx)
-        if inst and inst.get("runtime") == "podman":
-            return inst                        # live binds were mounts of its start
         if inst:
-            for rel, source in sorted(wrkbind_mounts(ctx).items()):
-                if is_full_path_bind(rel, source):
-                    bind_in_place(ctx, inst, source, rel)
-            return inst
+            return inst                        # live binds were mounts of its start
     tail = ""
     try:
         with open_state(p["log"], errors="replace") as fh:
@@ -4950,15 +4432,12 @@ def slice_app_pids(slice_dir, exclude=()):
 def instance_windows(ctx, inst, env, action="list"):
     """The app windows on the instance's display ([{id, title, closable}]), via lib/sandbox/windows.py;
     action "close" first asks each window to close (as its close button does). None on failure."""
-    argv, fd = join_argv(ctx, inst, ["/usr/bin/python3", "-I", SANDBOX_LIB + "/windows.py", action], env)
+    argv = join_argv(ctx, inst, ["/usr/bin/python3", "-I", SANDBOX_LIB + "/windows.py", action], env)
     try:
-        r = subprocess.run(argv, pass_fds=() if fd is None else (fd,), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    finally:
-        if fd is not None:
-            os.close(fd)
     for line in reversed(r.stdout.splitlines()):
         if line.startswith("{"):
             try:
@@ -5002,68 +4481,43 @@ def end_proc(proc, timeout=3):
 
 def cmd_instance_supervisor(ctx):
     """Hidden command `_instance`: the main process of the service cwrap-PROFILE.service (systemd
-    keeps it unique per profile). Owns the instance's bwrap and the host xpra client; tells systemd
-    when the instance is ready; on stop (SIGTERM) lets the apps quit first."""
-    host, p = ctx.host, instance_paths(ctx)
+    keeps it unique per profile). Owns the GUI helper, the desktop sandbox and the xpra client
+    containers; tells systemd when the instance is ready; on stop (SIGTERM) lets the apps quit first."""
+    p = instance_paths(ctx)
     ctx.sbx.ensure()
     lockfd = take_profile_lock(ctx)
-    pod = None
-    if ctx.runtime() == "podman":
-        xp = None
-        env = gui_env(ctx)
-        env.update(podman_gui_env(ctx))
-    else:
-        xp = find_xpra(ctx)
-        env = gui_env(ctx, xp)
+    env = gui_env(ctx)
+    env.update(podman_gui_env(ctx))
     if not os.path.isdir(p["shared"]) or os.path.islink(p["shared"]):
         reset_shared_dir(ctx)
     init = ["/bin/bash", SANDBOX_LIB + "/instance-init.sh"]
-    if ctx.runtime() == "podman":
-        pod = PodmanInstance(ctx, env)
-        try:
-            pod.start_helper()
-            bw, binfo = pod.start_worker(init, env, [lockfd])
-        except CwrapError as exc:
-            print("cwrap: %s" % exc, file=sys.stderr)
-            pod.stop()
-            return 1
-        child = 0
-        while bw.poll() is None and not child:
-            child = container_pid(ctx, pod.worker)
-            if not child:
-                time.sleep(0.1)
-        if not child:
-            print("cwrap: the desktop sandbox ended at once (exit %s)" % bw.returncode, file=sys.stderr)
-            pod.stop()
-            return 1
-        exclude = container_ids(ctx, [pod.worker, pod.helper])
-        xpra_label = "gui " + pod.tree[0]
-    else:
-        r, w = os.pipe()
+    pod = PodmanInstance(ctx, env)
+    try:
+        pod.start_helper()
         # the instance outlives the command that started it: it never takes that command's directory
         # (apps get theirs through join_argv's start_dir and make_visible)
-        argv, binfo = build_bwrap_argv(ctx, "instance", init, interactive=False, use_cwd=False, extra_env=env,
-                                       info_fd=w, extra_ops=instance_run_ops(ctx))
-        bw = subprocess.Popen(argv, pass_fds=(w, lockfd), stdin=subprocess.DEVNULL)
-        os.close(w)
-        with os.fdopen(r) as fh:
-            data = fh.read()
-        try:
-            child = int(json.loads(data)["child-pid"])
-        except (ValueError, KeyError):
-            print("cwrap: bwrap did not report the sandbox pid: %r" % data, file=sys.stderr)
-            bw.wait()
-            return 1
-        exclude = []
-        xpra_label = xp["kind"] + " " + xp["version"]
+        bw, binfo = pod.start_worker(init, env, [lockfd])
+    except CwrapError as exc:
+        print("cwrap: %s" % exc, file=sys.stderr)
+        pod.stop()
+        return 1
+    child = 0
+    while bw.poll() is None and not child:
+        child = container_pid(ctx, pod.worker)
+        if not child:
+            time.sleep(0.1)
+    if not child:
+        print("cwrap: the desktop sandbox ended at once (exit %s)" % bw.returncode, file=sys.stderr)
+        pod.stop()
+        return 1
+    exclude = container_ids(ctx, [pod.worker, pod.helper])
+    xpra_label = "gui " + pod.tree[0]
     inst = {"pid": child, "supervisor": os.getpid(), "profile": ctx.profile, "gpu": ctx.gpu(),
             "network": ctx.network(), "started": time.time(), "home": ctx.sbx.home,
             "mounts": [[m.src, m.dst] for m in binfo["mounts"]], "xpra": xpra_label,
             "display": env["DISPLAY"], "desktop": env["CWRAP_DESKTOP_BIN"], "code": env["CWRAP_CODE_DIR"],
             # its manager quits gracefully on SIGUSR1 (an older manager would just die of it)
-            "graceful_quit": 1}
-    if pod:
-        inst.update({"runtime": "podman", "container": pod.worker, "helper": pod.helper})
+            "graceful_quit": 1, "runtime": "podman", "container": pod.worker, "helper": pod.helper}
     write_state(p["json"], json.dumps(inst, indent=1))
 
     try:
@@ -5097,20 +4551,15 @@ def cmd_instance_supervisor(ctx):
         time.sleep(0.2)
     if bw.poll() is not None:
         print("cwrap: the sandbox ended before it was ready (exit %s)" % bw.returncode, file=sys.stderr)
-        if pod:
-            pod.stop()
+        pod.stop()
         return 1
     sd_notify("READY=1")
     cb = env["CWRAP_CLIPBOARD"]
     cb_opts = {"off": ["--clipboard=no"], "both": ["--clipboard=yes", "--clipboard-direction=both"],
                "to-sandbox": ["--clipboard=yes", "--clipboard-direction=to-server"],
                "from-sandbox": ["--clipboard=yes", "--clipboard-direction=to-client"]}[cb]
-    if pod:
-        client = []                        # options; the command is new for each start (client container)
-    else:
-        # --mmap=DIR: the client creates its mmap file there under a random name (mkstemp, O_EXCL)
-        client = xp["host_cmd"] + ["attach", "socket://" + p["sock"], "--mmap=" + p["shared"]]
-    client += ["--opengl=no", "--splash=no", "--tray=yes", "--notifications=yes",
+    # options; the command is new for each start (client container)
+    client = ["--opengl=no", "--splash=no", "--tray=yes", "--notifications=yes",
                                "--speaker=off", "--microphone=off", "--webcam=no", "--file-transfer=no",
                                "--open-files=no", "--open-url=no", "--printing=no",
                                "--title=@title@ [%s]" % (PROG if ctx.profile == "default" else PROG + ":" + ctx.profile)]
@@ -5119,8 +4568,6 @@ def cmd_instance_supervisor(ctx):
         client.append("--border=" + border)
     client += cb_opts + shlex.split(ctx.cfg.get("gui", "client_args", ""))
     cenv = dict(os.environ)
-    if xp:
-        cenv.update(xp["host_env"])
 
     def write_quit_state(text):
         try:
@@ -5148,7 +4595,7 @@ def cmd_instance_supervisor(ctx):
                     "sandbox ends.\nKeep running: nothing changes." % (name, QUIT_BUTTON),
                     ["Keep running", QUIT_BUTTON])
         if cl["proc"] is None and now >= cl["next"] and bw.poll() is None and not state["stop"]:
-            argv = (pod.client_argv() + client) if pod else client
+            argv = pod.client_argv() + client
             with open_state(p["client_log"], "a") as log:
                 log.write("=== %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), shjoin(argv)))
                 log.flush()
@@ -5232,7 +4679,7 @@ def cmd_instance_supervisor(ctx):
             idle_since = time.time()
             continue
         now = time.time()
-        if pod and not pod.helper_alive():
+        if not pod.helper_alive():
             print("cwrap: the GUI helper (xpra) ended: ending the GUI instance", file=sys.stderr)
             stop_instance_processes(child)
             continue
@@ -5250,8 +4697,7 @@ def cmd_instance_supervisor(ctx):
     end_proc(cl["dialog"], 0)
     end_proc(cl["proc"])
     bw.wait()
-    if pod:
-        pod.stop()
+    pod.stop()
     # clean up only if the run dir still describes this instance (a new one may have started)
     try:
         with open_state(p["json"]) as fh:
@@ -5264,65 +4710,26 @@ def cmd_instance_supervisor(ctx):
                 os.unlink(p[k])
             except OSError:
                 pass
-        if pod:
-            return 0                      # live binds stay listed for the profile (runtime podman)
-        # the live binds: nothing in the instance uses them any more (its own binds at the real
-        # paths went with its mount namespace)
-        try:
-            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)     # no other sandbox of the profile
-            release_binds(host, ctx.sbx.wrkbind, lambda m: print("cwrap: " + m, file=sys.stderr))
-        except OSError:
-            if wrkbind_mounts(ctx):
-                print("cwrap: live binds kept: other sandboxes of the profile still run", file=sys.stderr)
-    return 0
-
-
-def join_argv(ctx, inst, prog, env, start_dir=None, tty=False, reap=False):
-    """(argv, fd) that run `prog` inside the running instance: enter its outer user namespace
-    (which owns the mount/pid/ipc/uts namespaces), then the inner one bwrap made for the payload.
-    Runtime podman: `podman exec` in its desktop sandbox, and fd None."""
-    if inst.get("runtime") == "podman":
-        return podman_join_argv(ctx, inst, prog, env, start_dir, tty=tty, reap=reap), None
-    pid = int(inst["pid"])
-    outer = outer_userns_fd(pid)
-    ns = ["-m", "-p", "-i", "-u"]
-    try:
-        if os.readlink("/proc/%d/ns/net" % pid) != os.readlink("/proc/self/ns/net"):
-            ns.append("-n")
-    except OSError:
-        pass
-    env = dict(env)
-    # no nsenter --wd: util-linux opens that path before entering the mount namespace (so it would
-    # be the host's directory); entry.sh changes to CWRAP_START_DIR instead
-    env["CWRAP_START_DIR"] = start_dir or ctx.host.home
-    argv = (enter_outer_argv(outer, pid, ns) +
-            ["nsenter", "-t", "1", "-U", "--preserve-credentials", "--",
-             "/usr/bin/env", "-i"] + ["%s=%s" % (k, env[k]) for k in sorted(env)] +
-            ["/bin/bash", SANDBOX_LIB + "/entry.sh"] + list(prog))
-    return argv, outer
+    return 0                              # live binds stay listed for the profile
 
 
 def join_env(ctx):
     env = session_env(ctx, "gui")
     env.update(gui_env(ctx))
-    if ctx.runtime() == "podman":
-        env.update(podman_gui_env(ctx))
+    env.update(podman_gui_env(ctx))
     return env
 
 
 def join_detached(ctx, inst, prog, what):
     """Start a GUI app in the instance and return; report an early failure."""
-    argv, fd = join_argv(ctx, inst, prog, join_env(ctx), reap=True)
+    argv = join_argv(ctx, inst, prog, join_env(ctx), reap=True)
     if ctx.dry_run:
         print(shjoin(argv))
         return 0
     path = instance_paths(ctx)["launch_log"]
     argv = scope_argv(ctx, what) + argv
     with open_state(path, "w") as log:
-        proc = subprocess.Popen(argv, pass_fds=() if fd is None else (fd,), stdin=subprocess.DEVNULL,
-                                stdout=log, stderr=log, start_new_session=True)
-    if fd is not None:
-        os.close(fd)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     for _ in range(15):
         if proc.poll() is not None:
             break
@@ -5349,61 +4756,6 @@ def parse_mountinfo(text):
     return res
 
 
-def inplace_mounts(ctx, inst):
-    """Live binds at their real path inside the GUI instance: {path inside: host source}."""
-    text = ctx.host.read_file("/proc/%d/mountinfo" % int(inst["pid"])) or ""
-    return {mp: src for mp, fstype, src in parse_mountinfo(text)
-            if fstype.startswith("fuse") and src.startswith("/") and not is_under(mp, WRK_DIR)
-            and os.path.realpath(src) == mp}
-
-
-def enter_outer_argv(outer, pid, ns):
-    """argv prefix: into the instance's outer user namespace (fd `outer`), then into its namespaces
-    `ns` (nsenter flags) with its root directory. Two nsenter calls: util-linux 2.41 (Ubuntu 26.04)
-    enters the target's namespaces through a pidfd *before* a user namespace given by file, and
-    without the rights the outer user namespace gives, joining its mount namespace fails (EPERM)."""
-    return (["nsenter", "--user=/proc/self/fd/%d" % outer, "--preserve-credentials", "--",
-             "nsenter", "-t", str(pid)] + list(ns) + ["--preserve-credentials", "-r", "--"])
-
-
-def outer_userns_fd(pid):
-    """fd of the instance's outer user namespace (it owns the instance's other namespaces)."""
-    try:
-        ufd = os.open("/proc/%d/ns/user" % pid, os.O_RDONLY)
-        try:
-            outer = fcntl.ioctl(ufd, NS_GET_PARENT)
-        finally:
-            os.close(ufd)
-    except OSError as exc:
-        raise CwrapError("cannot reach the GUI instance (pid %d): %s" % (pid, exc))
-    os.set_inheritable(outer, True)
-    return outer
-
-
-def run_nsbind(ctx, inst, args):
-    """Run lib/host/nsbind.py in the instance's mount namespace (with the rights to mount there and
-    nowhere else). Returns (ok, error message)."""
-    pid = int(inst["pid"])
-    with open(os.path.join(ctx.repo, "lib", "host", "nsbind.py")) as fh:
-        code = fh.read()
-    outer = outer_userns_fd(pid)
-    argv = enter_outer_argv(outer, pid, ["-m", "-p"]) + ["/usr/bin/python3", "-I", "-c", code] + list(args)
-    try:
-        p = subprocess.run(argv, pass_fds=(outer,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
-                           env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-        out, err = p.stdout, p.stderr
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, str(exc)
-    finally:
-        os.close(outer)
-    try:
-        res = json.loads(out.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return False, (err.strip() or out.strip() or "no answer")[-300:]
-    return bool(res.get("ok")), res.get("error", "")
-
-
 def in_place_refusal(ctx, d):
     """Why directory d cannot be bound at its own path in the GUI instance (None: it can)."""
     if is_system_dir(d):
@@ -5415,82 +4767,6 @@ def in_place_refusal(ctx, d):
     if is_under(d, WRK_DIR):
         return "it is under /wrk"
     return None
-
-
-def bind_in_place(ctx, inst, src, rel):
-    """Bind /wrk/<rel> at src's own path inside the GUI instance. Returns (ok, reason if not)."""
-    why = in_place_refusal(ctx, src)
-    if why:
-        return False, why
-    if not is_full_path_bind(rel, src):
-        return False, "bound by name"
-    ok, err = run_nsbind(ctx, inst, ["bind", WRK_DIR + "/" + rel, src])
-    return ok, err
-
-
-def visible_path(ctx, inst, path):
-    """Where a host path appears inside the running instance, or None."""
-    rp = os.path.realpath(os.path.abspath(path))
-    sbx = ctx.sbx
-    for own, inside in ((sbx.home, ctx.host.home), (sbx.tmp, "/tmp"), (sbx.var, "/var")):
-        if own and is_under(rp, os.path.realpath(own)):
-            return inside.rstrip("/") + rp[len(os.path.realpath(own).rstrip("/")):]
-    cands = []          # (source, path inside, preference)
-    for mp, src in inplace_mounts(ctx, inst).items():
-        cands.append((os.path.realpath(src), mp, 0))
-    for src, dst in inst.get("mounts", []):
-        if os.path.realpath(src) != "/":
-            cands.append((os.path.realpath(src), dst, 1))
-    for rel, source in wrkbind_mounts(ctx).items():
-        if source:
-            cands.append((os.path.realpath(source), WRK_DIR + "/" + rel, 2))
-    best = None
-    for s, inside, pref in cands:
-        if is_under(rp, s) and (best is None or (len(s), -pref) > (len(best[0]), -best[2])):
-            best = (s, inside, pref)
-    if best:
-        return best[1].rstrip("/") + rp[len(best[0].rstrip("/")):]
-    if is_under(rp, "/usr") or is_under(rp, "/etc"):
-        return rp
-    return None
-
-
-def make_visible(ctx, inst, path):
-    """Inside path for a host path. A directory the instance cannot see is bound live: at its own path
-    when possible (inside the instance's mount namespace), always also as /wrk/<its full path> (all
-    sandboxes of the profile). The binds go when the GUI instance stops."""
-    if inst.get("runtime") == "podman":
-        return podman_make_visible(ctx, inst, path)
-    rp = os.path.realpath(os.path.abspath(path))
-    d = rp if os.path.isdir(rp) else os.path.dirname(rp)
-    vp = visible_path(ctx, inst, path)
-    if vp and not (vp.startswith(WRK_DIR + "/") and not ctx.dry_run):
-        if vp != rp:
-            info("%s is %s in the sandbox" % (rp, vp))
-        return vp
-    if vp:
-        # only under /wrk (e.g. bound before the GUI instance started): try its own path as well
-        active = wrkbind_mounts(ctx)
-        rel = vp[len(WRK_DIR) + 1:]
-        for r, source in active.items():
-            if is_full_path_bind(r, source) and is_under(rp, source):
-                ok, _ = bind_in_place(ctx, inst, source, r)
-                if ok:
-                    return rp
-        info("%s is %s in the sandbox" % (rp, vp))
-        return vp
-    if is_under(ctx.host.home, d):
-        raise CwrapError("%s is your home or one of its parents; give a project directory instead" % d)
-    rel = do_wrkbind(ctx, d, None, ro=False, quiet=True)
-    wrk = WRK_DIR + "/" + rel + rp[len(d.rstrip("/")):]
-    if ctx.dry_run:
-        return rp
-    ok, why = bind_in_place(ctx, inst, d, rel)
-    if ok:
-        info("%s is bound into the sandbox at its own path (until the GUI instance stops)" % d)
-        return rp
-    info("%s is %s in the sandbox (not at its own path: %s)" % (rp, wrk, why))
-    return wrk
 
 
 # VS Code options whose next argument is not a path
@@ -5626,8 +4902,8 @@ def cmd_gui_session(ctx, kind, prog):
     m, chdir, start_dir = cwd_plan(ctx, mounts)
     if m is not None:
         start_dir = make_visible(ctx, inst, m.src)
-    argv, fd = join_argv(ctx, inst, prog, join_env(ctx), start_dir=start_dir,
-                         tty=sys.stdin.isatty() and sys.stdout.isatty())
+    argv = join_argv(ctx, inst, prog, join_env(ctx), start_dir=start_dir,
+                     tty=sys.stdin.isatty() and sys.stdout.isatty())
     if ctx.dry_run:
         print(shjoin(argv))
         return 0
@@ -5729,11 +5005,8 @@ def cmd_stop(ctx):
                      "chance to ask about saving" % prof)
             r = hard_stop(ctx, prof)
         rc = max(rc, r)
-        if ctx.runtime() == "podman" and ctx.host.which("podman"):
+        if ctx.host.which("podman"):
             remove_containers(ctx, instance_leftovers(ctx, prof))   # after a SIGKILL of the supervisor
-        elif r == 0:
-            # usually done by the instance itself; not after SIGKILL
-            release_profile_binds(ctx, prof, info)
     if not stopped:
         info("no GUI instance running" + ("" if ctx.args.all else " for profile %s" % ctx.profile))
     return rc
@@ -5770,9 +5043,9 @@ def cmd_status(ctx):
     for prof in profiles:
         d = os.path.join(ctx.sbx.run_base, prof)
         active = lock_held(os.path.join(d, "active.lock"))
-        binds = live_bind_map(ctx, prof)
+        pbinds = read_live_binds(ctx, prof)
         relay = systemctl(ctx, "is-active", forward_unit(prof))[1].strip() == "active"
-        if not active and not binds and not relay:
+        if not active and not pbinds and not relay:
             continue
         shown += 1
         line = "profile %-12s" % prof
@@ -5813,17 +5086,10 @@ def cmd_status(ctx):
                 spec = []
             print("  port forwarding (cwrap's relay): %s" % ", ".join(
                 "%d -> %s:%d" % (f["port"], f["host"], f["hport"]) for f in spec))
-        if binds:
-            pbinds = read_live_binds(ctx, prof)
-            if pbinds:
-                # runtime podman: injected into every sandbox of the profile, at the own path too
-                inplace = {b["source"] for b in pbinds if live_bind_inplace(ctx, b)}
-                where = "in every sandbox of the profile"
-            else:
-                inplace = set(inplace_mounts(ctx, inst).values()) if inst else set()
-                where = "in the GUI instance"
-            print("  live binds ([own+wrk]: also at the own path %s):" % where)
-            print("\n".join(format_binds(binds, inplace, "    ")))
+        if pbinds:
+            inplace = {b["source"] for b in pbinds if live_bind_inplace(ctx, b)}
+            print("  live binds ([own+wrk]: also at the own path in every sandbox of the profile):")
+            print("\n".join(format_binds({b["rel"]: b["source"] for b in pbinds}, inplace, "    ")))
     if not shown:
         print("no sandbox running")
     return 0
@@ -5834,7 +5100,7 @@ def cmd_status(ctx):
 # ---------------------------------------------------------------------------------------------------
 
 HELP_TEXT = """\
-cwrap - run Claude Code, Claude Desktop, VS Code and tools in a bubblewrap sandbox
+cwrap - run Claude Code, Claude Desktop, VS Code and tools in a sandbox (rootless podman)
 
 usage: cwrap [OPTIONS] COMMAND [ARGS...]
 
@@ -5857,8 +5123,7 @@ commands:
   wrkbind [DIR [NAME] [--ro]]
                           show live binds, or make host DIR visible in the running sandboxes of the
                           profile and in those started later: as /wrk/<full path of DIR> (with
-                          NAME: /wrk/NAME) and at its own path; until wrkunbind or logout. (Runtime
-                          bwrap: at its own path only in the GUI instance, removed when it stops.)
+                          NAME: /wrk/NAME) and at its own path; until wrkunbind or logout.
                           cwrap code DIR and shell --gui do this themselves
   wrkunbind NAME|PATH|--all
                           remove a live bind (NAME, /wrk/PATH or the host directory)
@@ -5875,7 +5140,7 @@ commands:
   self-update [--from SRC]
                           update a local copy (laptop) with rsync from the share or a server that has
                           it mounted (SRC like server:/path/claude-wrap; remembered after the first time)
-  admin [status]          the app versions in the install (Claude Desktop, VS Code, Firefox ESR, xpra)
+  admin [status]          the app versions in the install (Claude Desktop, VS Code, Firefox ESR, GUI tree)
   admin fetch [APP...|all] [--check]
                           download the latest versions into the install (checksums verified);
                           --check: only show what is newer. Running sandboxes keep their version
@@ -5895,7 +5160,7 @@ options (before the command; for run/claude put them before the command or end t
   --env KEY=VALUE         set a variable in the sandbox
   --force                 allow mounts that are normally refused
   --dry-run               show what would be done instead of doing it (shell/run/claude: print
-                          the podman or bwrap command)
+                          the podman command)
 
 debugging:
   --config FILE           use FILE in place of the profile file; refuses to run while the profile (or
@@ -6029,9 +5294,8 @@ def main(argv=None):
         for p in cfg.problems:
             debug(p)
         c = args.cmd
-        if c == "_runtime":
-            print(ctx.runtime())                 # for install.sh
-            return 0
+        if c != "config":
+            ctx.check_runtime()
         if c == "_local_candidates":
             # for verify-host.sh: [sandbox] local_candidates, expanded, one per line
             for cand in cfg.get("sandbox", "local_candidates", "").split():
@@ -6044,10 +5308,8 @@ def main(argv=None):
             print("%s %s" % ("auto" if auto else "configured", ctx.sbx.base))
             return 0
         if c == "_userns":
-            # for install.sh: can the runtime create a user namespace? (bwrap: when started from cwrap,
-            # under its AppArmor profile, if it has one)
-            argv = (["podman", "unshare", "true"] if ctx.runtime() == "podman" else
-                    ["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"])
+            # for install.sh: can podman create a user namespace?
+            argv = ["podman", "unshare", "true"]
             try:
                 return 0 if subprocess.run(argv).returncode == 0 else 1
             except OSError:
@@ -6088,9 +5350,9 @@ def main(argv=None):
         if c == "config":
             return cmd_config(ctx)
         if c == "wrkbind":
-            return cmd_wrkbind_podman(ctx) if ctx.runtime() == "podman" else cmd_wrkbind(ctx)
+            return cmd_wrkbind(ctx)
         if c == "wrkunbind":
-            return cmd_wrkunbind_podman(ctx) if ctx.runtime() == "podman" else cmd_wrkunbind(ctx)
+            return cmd_wrkunbind(ctx)
         raise CwrapError("unknown command %s" % c)
     except CwrapError as exc:
         print(_c("1;31", PROG + ": error:") + " " + str(exc), file=sys.stderr)

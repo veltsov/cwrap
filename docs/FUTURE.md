@@ -40,7 +40,7 @@ namespace's rights cover it. In single-id mode the container's root is the user,
 
 ### Option B: bwrap with the GUI tree (xpra 7 from podman's GUI tree)
 
-The bwrap runtime today needs xpra on the host. On RHEL 9 that is EPEL's xpra 5.0, which has no
+The bwrap runtime of v0.2 needs xpra on the host. On RHEL 9 that is EPEL's xpra 5.0, which has no
 mmap transfer and no h264 decoding (it works, but slower). xpra.org's el9 RPMs need python3.12 and
 several extra packages, so bundling them like the Ubuntu .debs is awkward. Instead, bwrap can run
 xpra from the same GUI tree (`apps/gui/VERSION`, Debian trixie with xpra 7.0) that the podman
@@ -64,9 +64,9 @@ with the GUI tree on NFS (helper start 0.8 s, 1.5 s from NFS):
 namespaces and the IPC namespace belongs to the outer one; `setns` to it needs CAP_SYS_ADMIN in
 that owner and in the caller's own user namespace. The fix: open the helper's user namespace, get
 its parent with the `NS_GET_PARENT` ioctl, `setns` into that outer user namespace, then into the
-IPC namespace, then exec bwrap. cwrap already does this (`enter_outer_argv`) when joining a running
-instance, so the code can be reused. Consequence: the app sandbox's user namespace sits inside the
-helper's, so the helper's processes (cwrap's own Xvfb and xpra) have power over the app's
+IPC namespace, then exec bwrap. cwrap 0.2 does this (`enter_outer_argv`) when joining a running
+instance, so that code can be taken from v0.2. Consequence: the app sandbox's user namespace sits
+inside the helper's, so the helper's processes (cwrap's own Xvfb and xpra) have power over the app's
 namespaces, not the other way round; apps get nothing over the helper or the host.
 
 **What implementation would take** (the larger option): a bwrap version of the podman runtime's
@@ -84,12 +84,11 @@ works too, with storage on tmpfs and single-id mode. Decide when there is a real
 - **Not tested by hand in v0.2** (known gaps): `ssh -X` sessions, the clipboard modes,
   `ask_keyring_password = yes` (pops up dialogs), the quit item in the xpra tray menu.
 - **GUI tree trimming:** the tree is about 480 MB; locales, docs and unused codecs could go.
-- **TIOCSTI:** a seccomp filter for interactive CLI sandboxes on kernels that still allow TIOCSTI
-  (Rocky 9 does). Today `doctor` only warns.
 - **Host notifications/portals:** an optional `xdg-dbus-proxy`.
 - **Shared Claude Code copy:** a pinned shared install instead of the per-user self-updating one.
-- **The bwrap runtime:** v0.2 (master) is the last release with both runtimes maintained equally.
-  Development continues on the `podman-backend` branch; bwrap either follows (see below) or goes.
+- **The bwrap runtime:** v0.2 (master) is the last release with both runtimes. It was removed on
+  the `podman-backend` branch (2026-11-30) before the changes below. A future bwrap runtime would
+  be rebuilt on the helper/worker model (option B above), not revived from v0.2.
 
 ## Next: live binds per worker (decided 2026-11-30, on `podman-backend`)
 
@@ -110,7 +109,9 @@ its parent later is refused ("would nest"). The decision:
   read-only: a warning. Any bind that covers earlier ones prints a line naming them.
 - **Listing:** `cwrap status`/`cwrap wrkbind` show each worker's numbered stack with mode and what
   made each bind; `cwrap wrkunbind N|DIR` removes a specific one.
-- **bwrap:** per-worker binds there need injection instead of bindfs: enter the worker's outer
-  user namespace, unshare a mount namespace (a copy of the host's, owned by it) to `open_tree` the
-  host directory, then `move_mount` it into the worker. Untested; a one-day spike decides whether
-  bwrap follows.
+- **One mount per bind:** at the directory's own path when allowed, else under `/wrk` (system
+  directories, overlaps with cwrap's storage, named binds). The extra `/wrk` view of ordinary
+  directories was only there to match the bwrap runtime.
+- **If bwrap comes back:** per-worker binds there need injection instead of bindfs: enter the
+  worker's outer user namespace, unshare a mount namespace (a copy of the host's, owned by it) to
+  `open_tree` the host directory, then `move_mount` it into the worker. Untested.

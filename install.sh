@@ -23,9 +23,7 @@
 #                        in ~/.config/cwrap/profiles/default.ini
 #   --clipboard MODE     clipboard between the sandbox and your desktop: both (default), to-sandbox,
 #                        from-sandbox or off; in cwrap.ini
-#   --runtime RUNTIME    podman or bwrap (the earlier runtime, a fallback): what runs the sandboxes;
-#                        in cwrap.ini. Default: the group config's choice, else podman
-#   (all four can be changed later: cwrap [--profile NAME] config set SECTION.KEY VALUE)
+#   (all three can be changed later: cwrap [--profile NAME] config set SECTION.KEY VALUE)
 #
 # Packages are installed with aptdcon (aptdaemon) or pkcon (PackageKit). On Aalto workstations and
 # laptops these work without root for the computer's primary user; everyone else asks IT. Package
@@ -48,7 +46,6 @@ pass=()
 cwrap_base=""
 default_home=""
 clipboard=""
-runtime=""
 absdir() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -59,7 +56,7 @@ while [ $# -gt 0 ]; do
                  if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then dest="$2"; shift; fi ;;
         --from) [ $# -gt 1 ] || { echo "--from needs a source" >&2; exit 2; }
                 from="$2"; shift ;;
-        --cwrap-base|--default-home|--clipboard|--runtime)
+        --cwrap-base|--default-home|--clipboard)
                 [ $# -gt 1 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; }
                 case "$1" in
                     --cwrap-base) cwrap_base="$(absdir "$2")"; pass+=("$1" "${cwrap_base}") ;;
@@ -69,11 +66,6 @@ while [ $# -gt 0 ]; do
                             *) echo "--clipboard: both, to-sandbox, from-sandbox or off" >&2; exit 2 ;;
                         esac
                         clipboard="$2"; pass+=("$1" "$2") ;;
-                    --runtime)
-                        case "$2" in bwrap|podman) ;;
-                            *) echo "--runtime: bwrap or podman" >&2; exit 2 ;;
-                        esac
-                        runtime="$2"; pass+=("$1" "$2") ;;
                 esac
                 shift ;;
         -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -87,15 +79,6 @@ if ! command -v python3 >/dev/null 2>&1; then
     echo "cwrap needs python3 (it is normally preinstalled on Ubuntu)." >&2
     exit 1
 fi
-
-# --- runtime ----------------------------------------------------------------------------------------
-
-# the runtime this installation will use: --runtime, else what the configuration says (group.ini)
-if [ -z "${runtime}" ]; then
-    runtime="$("${here}/bin/cwrap" _runtime 2>/dev/null || echo podman)"
-fi
-case "${runtime}" in bwrap|podman) ;; *) runtime=podman ;; esac
-echo "sandbox runtime: ${runtime}"
 
 # --- host packages -----------------------------------------------------------------------------------
 
@@ -113,15 +96,9 @@ if grep -qsE '^(ID|ID_LIKE)=.*(rhel|fedora|centos)' "${CWRAP_TEST_OS_RELEASE:-/e
 pkg() {  # pkg DEBIAN-NAME: the package name on this distribution
     if [ "${rpm_names}" = yes ]; then
         case "$1" in
-            bubblewrap|dbus|rsync|curl|xclip|podman|passt|slirp4netns|catatonit|bindfs|xpra) echo "$1" ;;
-            xvfb) echo xorg-x11-server-Xvfb ;;
-            xauth) echo xorg-x11-xauth ;;
-            gnome-keyring) echo gnome-keyring ;;
             libsecret-tools) echo libsecret ;;
             python3-gi) echo python3-gobject ;;
             gir1.2-gtk-3.0) echo gtk3 ;;
-            python3-gi-cairo|python3-cairo) echo python3-cairo ;;
-            python3-pil) echo python3-pillow ;;
             *) echo "$1" ;;
         esac
     else
@@ -140,41 +117,22 @@ need() { required+=("$(pkg "$1"):$2"); }
 want() { recommended+=("$(pkg "$1"):$2"); }
 check_packages() {
     required=(); recommended=()
-    if [ "${runtime}" = podman ]; then
-        have podman   || need podman "runs the sandboxes (rootless containers)"
-        if ! have pasta && ! have slirp4netns; then
-            if have podman && ! podman_new; then
-                need slirp4netns "the sandboxes' isolated network (podman older than 4.4)"
-            else
-                need passt "the sandboxes' isolated network (pasta)"
-            fi
+    have podman   || need podman "runs the sandboxes (rootless containers)"
+    if ! have pasta && ! have slirp4netns; then
+        if have podman && ! podman_new; then
+            need slirp4netns "the sandboxes' isolated network (podman older than 4.4)"
+        else
+            need passt "the sandboxes' isolated network (pasta)"
         fi
-        have catatonit || [ -x /usr/libexec/podman/catatonit ] || [ -x /usr/libexec/catatonit/catatonit ] ||
-            want catatonit "reaps exited processes in the sandboxes (podman --init)"
-    else
-        have bwrap    || need bubblewrap "runs the sandbox"
-        if [ "${rpm_names}" = yes ]; then   # no bundled xpra for RHEL: EPEL's (or xpra.org's) package
-            have xpra || need xpra "sandbox windows on your desktop (from EPEL)"
-        fi
-        have Xvfb     || need xvfb "the sandbox's own display (GUI apps)"
-        have xauth    || need xauth "access control of the sandbox display"
-        pyhas python3-gi-cairo 'import gi; gi.require_foreign("cairo")' ||
-            need python3-gi-cairo "drawing in xpra's windows"
-        pyhas python3-cairo 'import cairo' || need python3-cairo "drawing in xpra's windows"
-        pyhas python3-pil 'import PIL' || need python3-pil "images in xpra"
-        have bindfs   || want bindfs "add directories to running sandboxes (cwrap wrkbind)"
     fi
+    have catatonit || [ -x /usr/libexec/podman/catatonit ] || [ -x /usr/libexec/catatonit/catatonit ] ||
+        want catatonit "reaps exited processes in the sandboxes (podman --init)"
     have dbus-daemon  || need dbus "the sandbox's own session bus"
     have gnome-keyring-daemon || need gnome-keyring "the sandbox keyring (Claude Desktop's sign-in)"
     have secret-tool  || need libsecret-tools "keeps the sandbox keyring password in your keyring"
     if ! pyhas python3-gi 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'; then
-        if [ "${runtime}" = podman ]; then
-            need python3-gi "cwrap's dialogs (quitting the sandbox)"
-            need gir1.2-gtk-3.0 "GTK for cwrap's dialogs"
-        else
-            need python3-gi "xpra (sandbox windows on your desktop) and cwrap's dialogs"
-            need gir1.2-gtk-3.0 "GTK for xpra and cwrap's dialogs"
-        fi
+        need python3-gi "cwrap's dialogs (quitting the sandbox)"
+        need gir1.2-gtk-3.0 "GTK for cwrap's dialogs"
     fi
     if [ "${local_mode}" = yes ]; then
         have rsync    || need rsync "copies the installation and updates it (cwrap self-update)"
@@ -183,7 +141,7 @@ check_packages() {
     fi
     have xclip        || want xclip "cwrap browser --clipboard (open a copied link in the sandbox)"
     have curl         || want curl "Claude Code installs itself into each sandbox home with it"
-    # one entry per package (gi-cairo and cairo are one package on RHEL)
+    # one entry per package
     local seen=" " e out=()
     for e in ${required[@]+"${required[@]}"}; do
         case "${seen}" in *" ${e%%:*} "*) ;; *) seen="${seen}${e%%:*} "; out+=("$e") ;; esac
@@ -276,30 +234,18 @@ if [ "${local_mode}" = yes ]; then
     echo "Copying cwrap from ${src} to ${dest} ..."
     # keep the excludes in sync with RSYNC_CODE_EXCLUDES in bin/cwrap
     rsync -a --delete --exclude=/apps/ --exclude=/.git/ --exclude=/.cwrap-install.json \
-        --exclude=/spike/ --exclude=__pycache__/ --exclude='*.pyc' "${src%/}/" "${dest}/"
+        --exclude=__pycache__/ --exclude='*.pyc' "${src%/}/" "${dest}/"
     "${dest}/bin/cwrap" self-update --apps-only --from "${src}"
     echo
     exec "${dest}/install.sh" ${pass[@]+"${pass[@]}"}
 fi
 
-# --- user namespaces (Ubuntu 24.04: AppArmor may forbid them for bwrap) ----------------------------------
+# --- user namespaces ------------------------------------------------------------------------------------
 
-# checked through cwrap itself: on Ubuntu 24.04 its AppArmor profile (if installed) attaches to the
-# cwrap script, and bwrap inherits it from there. podman: `podman unshare` (Ubuntu's own podman
-# profile allows it)
-if [ ${#required[@]} -eq 0 ] && [ "${runtime}" = podman ] && ! "${here}/bin/cwrap" _userns 2>/dev/null; then
+# `podman unshare` (Ubuntu's own podman AppArmor profile allows it)
+if [ ${#required[@]} -eq 0 ] && ! "${here}/bin/cwrap" _userns 2>/dev/null; then
     echo "podman cannot create its user namespace on this computer (podman unshare true failed)."
-    echo "See: cwrap doctor, and docs/ADMIN.md, \"Runtime podman\"."
-    required+=("(user namespaces):see above")
-elif [ ${#required[@]} -eq 0 ] && [ "${runtime}" = bwrap ] && ! "${here}/bin/cwrap" _userns 2>/dev/null; then
-    echo "bwrap cannot create a user namespace on this computer."
-    if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
-        echo "Ubuntu's AppArmor restricts unprivileged user namespaces. An administrator installs"
-        echo "cwrap's profile, which allows them for cwrap only (adjust its path to $(readlink -f "${here}/bin/cwrap")):"
-        echo "  sudo cp ${here}/config/apparmor/cwrap /etc/apparmor.d/cwrap"
-        echo "  sudo apparmor_parser -r /etc/apparmor.d/cwrap"
-        echo "See docs/ADMIN.md, \"Ubuntu 24.04\"."
-    fi
+    echo "See: cwrap doctor, and docs/ADMIN.md."
     required+=("(user namespaces):see above")
 fi
 
@@ -348,9 +294,6 @@ else
     esac
 fi
 [ -z "${clipboard}" ] || "${launcher}" config set gui.clipboard "${clipboard}"
-case " ${pass[*]+"${pass[*]}"} " in
-    *" --runtime "*) "${launcher}" config set sandbox.runtime "${runtime}" ;;
-esac
 [ -z "${default_home}" ] || "${launcher}" --profile default config set sandbox.home "${default_home}"
 
 if [ ${#required[@]} -gt 0 ]; then

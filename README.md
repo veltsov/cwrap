@@ -7,9 +7,8 @@ on your desktop as usual, with a magenta frame and `[cwrap]` in the title.
 
 It is built on rootless [podman](https://podman.io) and [xpra](https://xpra.org) (for the
 windows). There is no container image for the apps: the sandbox uses your computer's own system,
-read-only, so it starts quickly and needs no extra disk space beyond the sandbox's home. The
-earlier runtime, [bubblewrap](https://github.com/containers/bubblewrap) (the sandbox of Flatpak),
-can still be chosen (`[sandbox] runtime = bwrap`).
+read-only, so it starts quickly and needs no extra disk space beyond the sandbox's home. (cwrap 0.2
+also had a runtime built on [bubblewrap](https://github.com/containers/bubblewrap); it ended there.)
 
 This guide is for users. Maintainers of the shared installation read [docs/ADMIN.md](docs/ADMIN.md);
 what the sandbox protects and what it does not is in [docs/SECURITY.md](docs/SECURITY.md).
@@ -70,7 +69,6 @@ Options (all can be changed later with `cwrap config set`, see [Configuration](#
 | `--cwrap-base DIR` | where cwrap stores the sandboxes, instead of `~/cwrap` (or a local disk when your home is on NFS) |
 | `--default-home DIR` | the sandbox home of the default profile, e.g. one you already have |
 | `--clipboard MODE` | `both` (default), `to-sandbox`, `from-sandbox` or `off` |
-| `--runtime RUNTIME` | `podman` (default) or `bwrap`, the earlier runtime |
 | `--no-menu` | no application menu entries |
 | `--no-packages` | only report missing packages |
 
@@ -184,10 +182,6 @@ The list (and `cwrap status`) marks each one `[own+wrk]` or `[wrk]`. System dire
 directory itself keeps its own mount, even after `cwrap wrkunbind`. Live binds stay until
 `cwrap wrkunbind` or logout.
 
-With the bwrap runtime, live binds need bindfs on your computer. The directory appears at its own
-path only in the GUI instance (elsewhere under `/wrk`), and the binds are removed when the GUI
-instance stops.
-
 ### The GUI instance
 
 Claude Desktop, VS Code and the browser of one profile run together in its *GUI instance*. It
@@ -229,8 +223,7 @@ with the same command, e.g. `claude mcp add --transport http NAME http://localho
 - Sandboxes started after a change get it; the GUI instance at its next start (`cwrap stop`).
 - `cwrap doctor` lists the forwards and says whether something answers there; it works with
   `--net none` too.
-- Not needed with `[network] mode = host` (and the bwrap runtime), where `localhost` is your
-  computer's anyway.
+- Not needed with `[network] mode = host`, where `localhost` is your computer's anyway.
 
 ### Clipboard
 
@@ -334,9 +327,6 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   cwrap uses podman's single-id mode, which works too.
 - **`podman ps` shows containers named `cwrap-PROFILE-...`**: they belong to cwrap. After a crash,
   `cwrap stop --force` removes them; the next start does as well.
-- **`bwrap cannot create a user namespace`** (bwrap runtime, Ubuntu 24.04): AppArmor restricts
-  user namespaces; IT must allow them for `/usr/bin/bwrap`. The installer and `cwrap doctor` say
-  so.
 - **No window appears, but the app runs, or windows flicker** (`cwrap status` shows it): look for
   errors in `client.log` and `xpra.log` (see above). `cwrap stop`, then start the app again.
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
@@ -348,4 +338,4 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   about unknown keys point to typos. GUI settings take effect at the next start of the GUI
   instance (`cwrap stop`).
 - **`--dry-run`** shows what a command would do without doing it (for `shell`/`run`/`claude`:
-  the full podman or bwrap command line).
+  the full podman command line).

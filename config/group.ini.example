@@ -4,9 +4,6 @@
 [sandbox]
 # local disks for the whole sandbox base when home directories are on NFS (first usable one wins)
 local_candidates = /l/$USER /var/tmp/$USER
-# what runs the sandboxes: podman (default; GUI apps need `cwrap admin fetch gui`), or bwrap (the
-# earlier runtime, kept as a fallback; GUI apps need `cwrap admin fetch xpra`)
-# runtime = bwrap
 
 [links]
 /rota = /m/phys/rota
@@ -27,7 +24,5 @@ items = .config/mc .vimrc .tmux.conf .inputrc
 # TasksMax = 4000
 
 [admin]
-# cwrap admin fetch (run by whoever maintains the share): xpra for every Ubuntu release in the group
-# (runtime bwrap); the GUI tree of runtime podman is one for all distributions
-# xpra_codenames = jammy noble
+# cwrap admin prune (run by whoever maintains the share): versions of each app to keep
 # keep = 3

@@ -15,10 +15,9 @@
 [sandbox]
 # base = auto          ; ~/cwrap (each profile in ~/cwrap/NAME/), or local disk when your home is on NFS
 # tmp_clean = stale    ; never | stale | all
-# runtime = podman     ; podman | bwrap (the earlier runtime, kept as a fallback: no isolated network, bindfs, host xpra)
 
 [network]
-# mode = auto          ; auto (bwrap: host, podman: isolated) | host | none | isolated (podman only)
+# mode = auto          ; auto (= isolated) | host | none | isolated
 
 [forward]
 # 8765 = 8765          ; the sandbox's 127.0.0.1:8765 reaches the host's 127.0.0.1:8765 (an MCP server, say)

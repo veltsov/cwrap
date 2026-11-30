@@ -1,5 +1,5 @@
 #!/bin/bash
-# cwrap: first process inside every sandbox (run by bwrap or podman, as the user).
+# cwrap: first process inside every sandbox (run by podman, as the user).
 #
 # 1. applies the host umask so files get the same permissions as outside,
 #    and starts the [forward] relay's listener (runtime podman, see forward.py),

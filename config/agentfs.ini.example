@@ -32,5 +32,5 @@ password_store = basic
 ~/.fonts              = ro
 
 [wrkbind]
-# mounted automatically (bindfs) when a sandbox starts; shown as /wrk/NAME
+# bound automatically when a sandbox starts; shown as /wrk/NAME
 # Documents = /u/92/veltsov/data/Documents rw

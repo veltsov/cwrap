@@ -78,6 +78,10 @@ class FakeHost(cw.LinuxHost):
 
 
 class Base(unittest.TestCase):
+    # what `podman info` would report (podman_caps), so that no test runs podman
+    CAPS = {"version": "4.9.3", "pasta": True, "slirp4netns": True, "init": True,
+            "cgroup_manager": "systemd", "oci_runtime": "crun"}
+
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="cwrap-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -89,7 +93,9 @@ class Base(unittest.TestCase):
             fh.write("[sandbox]\nbase = %s\n" % os.path.join(self.tmp, "sbx") + ini)
         args = cw.parse_args(["--config", ini_path] + list(argv))
         cfg = cw.load_config(host, args)
-        return cw.Context(host, cfg, args)
+        ctx = cw.Context(host, cfg, args)
+        ctx._podman_caps = dict(self.CAPS)
+        return ctx
 
     def mkdir(self, *parts):
         p = os.path.join(self.tmp, *parts)
@@ -101,7 +107,8 @@ class MountOrderTest(Base):
     """The rule from the phase 0 DNS bug: no mount may be hidden by a later one on a parent path."""
 
     def assert_nothing_hidden(self, ctx, prog=("true",)):
-        argv, info = cw.build_bwrap_argv(ctx, "run", list(prog), interactive=False)
+        ctx.sbx.ensure()
+        argv, info = cw.build_podman_argv(ctx, "run", list(prog), interactive=False)
         hidden = cw.hidden_ops(info["ops"], info["links"])
         self.assertEqual(hidden, [], "mounts hidden by later ones: %r" % hidden)
         return argv, info
@@ -150,15 +157,23 @@ class ConfigTest(Base):
         self.assertEqual(ctx.network(), "none")
         self.assertEqual(ctx.cfg.get("env", "A"), "b")
 
-    def test_isolated_needs_podman(self):
-        ctx = self.ctx(ini="runtime = bwrap\n[network]\nmode = isolated\n")
-        with self.assertRaises(cw.CwrapError):
-            ctx.network()
-        self.assertEqual(self.ctx(ini="[network]\nmode = isolated\n").network(), "isolated")
+    def test_bwrap_runtime_is_gone(self):
+        ctx = self.ctx(ini="runtime = bwrap\n")
+        with self.assertRaises(cw.CwrapError) as cm:
+            ctx.check_runtime()
+        self.assertIn("v0.2", str(cm.exception))
+        self.ctx().check_runtime()                                   # podman, the default
+        self.ctx(ini="runtime = podman\n").check_runtime()
 
     def test_network_auto(self):
-        self.assertEqual(self.ctx(ini="runtime = bwrap\n").network(), "host")
-        self.assertEqual(self.ctx().network(), "isolated")          # podman is the default
+        self.assertEqual(self.ctx().network(), "isolated")
+        self.assertEqual(self.ctx(ini="[network]\nmode = isolated\n").network(), "isolated")
+
+    def test_retired_keys(self):
+        ctx = self.ctx(ini="[gui]\nxpra = host\n[admin]\nxpra_codenames = jammy\n")
+        self.assertEqual(sorted(p.split("] ")[1].split()[0] for p in ctx.cfg.problems if "no longer used" in p),
+                         ["xpra", "xpra_codenames"])
+        self.assertFalse(any("unknown" in p for p in ctx.cfg.problems))
 
     def test_relative_and_tmpfs_paths(self):
         ctx = self.ctx(ini="home = h\ntmp = tmpfs\nvar = /abs/var\n")
@@ -170,14 +185,10 @@ class ConfigTest(Base):
         ctx = self.ctx(argv=("--dry-run", "--profile", "lab", "shell"))
         self.assertEqual(ctx.sbx.home, os.path.join(self.tmp, "sbx", "lab", "home"))
         self.assertTrue(ctx.sbx.run.endswith("/cwrap/lab"))
-        self.assertTrue(ctx.sbx.wrkbind.endswith("/cwrap/.wrk/lab"))     # not in the run dir
 
 
 class PodmanTest(Base):
-    """[sandbox] runtime = podman: the bwrap op list as a podman command line plus a skeleton root."""
-
-    CAPS = {"version": "4.9.3", "pasta": True, "slirp4netns": True, "init": True,
-            "cgroup_manager": "systemd", "oci_runtime": "crun"}
+    """The sandbox's op list as a podman command line plus a skeleton root."""
 
     def pctx(self, ini="", caps=None, **kw):
         ctx = self.ctx(ini="runtime = podman\n" + ini, **kw)
@@ -517,18 +528,24 @@ class PodmanGuiTest(PodmanTest):
         # lib inside the shared run dir: its mount point is made there, not in the skeleton
         self.assertIn((ctx.sbx.shared, "lib", True), info["skeleton"]["host"])
 
+    def test_session_has_no_run_dir(self):
+        ctx = self.pctx()
+        _, info = self.build(ctx)
+        srcs = [op.src for op in info["ops"] if op.kind in ("bind", "ro-bind")]
+        self.assertFalse([x for x in srcs if x and cw.is_under(x, ctx.sbx.run_base)])
+        self.assertIn(("dir", "/run/cwrap"), [(op.kind, op.dst) for op in info["ops"]])
+
     def test_join_argv(self):
         ctx = self.pctx()
         inst = {"runtime": "podman", "container": "cwrap-default-gui-1", "pid": 1}
-        argv, fd = cw.join_argv(ctx, inst, ["prog", "x"], {"A": "1"}, reap=True)
-        self.assertIsNone(fd)
+        argv = cw.join_argv(ctx, inst, ["prog", "x"], {"A": "1"}, reap=True)
         self.assertEqual(argv[:3], ["podman", "exec", "-i"])
         self.assertNotIn("-t", argv)
         self.assertIn("CWRAP_START_DIR=%s" % ctx.host.home, argv)
         i = argv.index("cwrap-default-gui-1")
         self.assertEqual(argv[i + 1:], cw.podman_drop_caps(ctx) + ["/usr/bin/python3", "-I", cw.SANDBOX_LIB + "/reap.py",
                                         "/bin/bash", cw.SANDBOX_LIB + "/entry.sh", "prog", "x"])
-        argv, _ = cw.join_argv(ctx, inst, [], {}, start_dir="/srv", tty=True)
+        argv = cw.join_argv(ctx, inst, [], {}, start_dir="/srv", tty=True)
         self.assertIn("-t", argv)
         self.assertNotIn(cw.SANDBOX_LIB + "/reap.py", argv)
         self.assertIn("CWRAP_START_DIR=/srv", argv)
@@ -536,7 +553,6 @@ class PodmanGuiTest(PodmanTest):
     def test_join_env(self):
         env = cw.join_env(self.pctx())
         self.assertEqual(env["XAUTHORITY"], "/run/cwrap-x11/Xauthority")
-        self.assertEqual(env["CWRAP_RUNTIME"], "podman")
 
     def test_visible_path_prefers_own_path(self):
         proj = self.mkdir("proj")
@@ -548,12 +564,12 @@ class PodmanGuiTest(PodmanTest):
         inst = {"runtime": "podman", "container": "c", "pid": 1, "mounts": []}
         mp = {"/wrk" + proj, proj}
         with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: mp):
-            self.assertEqual(cw.podman_visible_path(ctx, inst, os.path.join(proj, "f")), proj + "/f")
+            self.assertEqual(cw.visible_path(ctx, inst, os.path.join(proj, "f")), proj + "/f")
             mp.discard(proj)                    # bound by name only, or unbound at its own path
-            self.assertEqual(cw.podman_visible_path(ctx, inst, proj), "/wrk" + proj)
+            self.assertEqual(cw.visible_path(ctx, inst, proj), "/wrk" + proj)
             mp.clear()                          # unbound since the start
-            self.assertIsNone(cw.podman_visible_path(ctx, inst, proj))
-            self.assertEqual(cw.podman_visible_path(ctx, inst, "/usr/bin/env"), "/usr/bin/env")
+            self.assertIsNone(cw.visible_path(ctx, inst, proj))
+            self.assertEqual(cw.visible_path(ctx, inst, "/usr/bin/env"), "/usr/bin/env")
 
     def test_slice_app_pids_exclude(self):
         sl = self.mkdir("slice")
@@ -679,6 +695,23 @@ class PodmanLiveBindTest(PodmanTest):
         self.assertNotIn("destination=/wrk,", mounts)                          # no bindfs directory
         self.assertIn("/wrk", info["skeleton"]["dirs"])
         self.assertNotIn(proj, [m.dst for m in info["own_mounts"]])
+
+    def test_make_visible(self):
+        proj = self.mkdir("work", "proj")
+        f = os.path.join(proj, "a.py")
+        open(f, "w").close()
+        ctx = self.pctx()
+        inst = {"runtime": "podman", "container": "c", "pid": 1, "mounts": []}
+        with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: set()):
+            self.assertEqual(cw.make_visible(ctx, inst, f), f)             # bound at its own path
+            self.assertEqual([(b["rel"], b["source"]) for b in cw.read_live_binds(ctx)],
+                             [(proj.lstrip("/"), proj)])
+            with self.assertRaises(cw.CwrapError):
+                cw.make_visible(ctx, inst, os.path.dirname(ctx.host.home))   # a parent of the home
+        # visible already: no new bind
+        with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: {proj, "/wrk" + proj}):
+            self.assertEqual(cw.make_visible(ctx, inst, f), f)
+        self.assertEqual(len(cw.read_live_binds(ctx)), 1)
 
     def test_session_cwd_wins_over_live_bind(self):
         proj = self.mkdir("realhome", "proj")
@@ -855,10 +888,10 @@ class ProfileTest(Base):
     def test_config_layers(self):
         self.write("group.ini", "[gui]\nborder = red,1\n")
         self.write("cwrap.ini", "[gui]\nclipboard = off\n")
-        dbg = self.write("profiles/dbg.ini", "[gui]\nxpra_min = 6\n")
+        dbg = self.write("profiles/dbg.ini", "[gui]\nidle_stop = 1h\n")
         cfg, _ = self.load("--config", dbg)
-        self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard"), cfg.get("gui", "xpra_min")),
-                         ("red,1", "off", "6"))
+        self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard"), cfg.get("gui", "idle_stop")),
+                         ("red,1", "off", "1h"))
         self.assertTrue(cfg.debug_config)
         cfg, _ = self.load("--config", dbg, "--config-layer", "user")
         self.assertEqual((cfg.get("gui", "border"), cfg.get("gui", "clipboard")), ("red,1", "both"))
@@ -1012,29 +1045,6 @@ class CwdTest(Base):
         self.assertIsNone(m)
         self.assertEqual(start, "/usr/share")
 
-    def test_wrkbind_source(self):
-        src = self.mkdir("docs")
-        sub = self.mkdir("docs", "a")
-        xrd = os.path.join(self.tmp, "xrd")
-        mi = ("100 50 0:77 / %s/cwrap/.wrk/default/papers rw,nosuid,nodev - fuse %s rw\n"
-              "101 50 0:78 / %s/cwrap/.wrk/default%s rw,nosuid,nodev - fuse.bindfs %s rw\n"
-              % (xrd, src, xrd, sub, sub))
-        ctx = self.ctx(cwd=sub, mountinfo=mi)
-        self.assertEqual(cw.wrkbind_mounts(ctx), {"papers": src, sub.lstrip("/"): sub})
-        self.assertTrue(cw.is_full_path_bind(sub.lstrip("/"), sub))
-        self.assertFalse(cw.is_full_path_bind("papers", src))
-        # a standalone sandbox mounts the directory at its own path itself (no /wrk detour)
-        orig = cw.is_system_dir
-        cw.is_system_dir = lambda path: False          # the test directories are under /tmp
-        self.addCleanup(setattr, cw, "is_system_dir", orig)
-        mounts, chdir, start = cw.collect_mounts(ctx)
-        self.assertIsNone(start)
-        self.assertTrue(any(m.origin == "current directory" and m.dst == sub for m in mounts))
-        # inside the host directory of /wrk: its path below /wrk
-        ctx = self.ctx(cwd=self.mkdir("xrd", "cwrap", ".wrk", "default", "papers"), mountinfo=mi)
-        self.assertEqual(cw.collect_mounts(ctx)[2], "/wrk/papers")
-
-
 class IdentityTest(Base):
     def test_files(self):
         files = {
@@ -1063,7 +1073,7 @@ class IdentityTest(Base):
         self.assertNotIn("hosts", cw.identity_files(h, hostname=""))
 
     def test_etc_symlink_target(self):
-        # RHEL: /etc/nsswitch.conf -> /etc/authselect/nsswitch.conf (bwrap cannot mount on a symlink)
+        # RHEL: /etc/nsswitch.conf -> /etc/authselect/nsswitch.conf (a mount on a symlink fails)
         links = {"/etc/nsswitch.conf": "/etc/authselect/nsswitch.conf", "/etc/hosts": "/run/elsewhere/hosts"}
         with unittest.mock.patch.object(cw.os.path, "islink", lambda p: p in links), \
                 unittest.mock.patch.object(cw.os.path, "realpath", lambda p: links.get(p, p)), \
@@ -1077,9 +1087,8 @@ class IdentityTest(Base):
         ubuntu = FakeHost(self.tmp, files={"/etc/os-release": "ID=ubuntu\nID_LIKE=debian\n"})
         self.assertTrue(cw.os_rpm(rocky))
         self.assertFalse(cw.os_rpm(ubuntu))
-        self.assertEqual(cw.pkg_names(rocky, "xvfb", "python3-gi-cairo", "python3-cairo"),
-                         "xorg-x11-server-Xvfb python3-cairo")
-        self.assertEqual(cw.pkg_names(ubuntu, "xvfb"), "xvfb")
+        self.assertEqual(cw.pkg_names(rocky, "libsecret-tools", "dbus", "libsecret-tools"), "libsecret dbus")
+        self.assertEqual(cw.pkg_names(ubuntu, "libsecret-tools"), "libsecret-tools")
 
     def test_ensure_identity_writes_and_caches(self):
         ctx = self.ctx(argv=("shell",))
@@ -1096,16 +1105,17 @@ class IdentityTest(Base):
 
 
 class ArgvTest(Base):
+    def build(self, ctx, kind="run", prog=("true",), interactive=False):
+        ctx.sbx.ensure()
+        argv, info = cw.build_podman_argv(ctx, kind, list(prog), interactive=interactive)
+        env = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-e")
+        return argv, info, env
+
     def test_env_is_clean(self):
-        argv, _ = cw.build_bwrap_argv(self.ctx(), "shell", [], interactive=True)
-        self.assertIn("--clearenv", argv)
-        setenv = {argv[i + 1]: argv[i + 2] for i, a in enumerate(argv) if a == "--setenv"}
-        self.assertNotIn("SSH_AUTH_SOCK", setenv)
-        self.assertEqual(setenv["HOME"], os.path.join(self.tmp, "realhome"))
-        self.assertEqual(setenv["CWRAP_GIT_NAME"], "Alice")
-        self.assertNotIn("--new-session", argv)            # interactive keeps the terminal
-        argv, _ = cw.build_bwrap_argv(self.ctx(), "run", ["true"], interactive=False)
-        self.assertIn("--new-session", argv)
+        _, _, env = self.build(self.ctx(), "shell", [], interactive=True)
+        self.assertNotIn("SSH_AUTH_SOCK", env)
+        self.assertEqual(env["HOME"], os.path.join(self.tmp, "realhome"))
+        self.assertEqual(env["CWRAP_GIT_NAME"], "Alice")
 
     def test_env_passthrough(self):
         ctx = self.ctx(ini="[env]\nTERM =\nFOO = $USER-x\n")
@@ -1114,26 +1124,24 @@ class ArgvTest(Base):
         self.assertEqual(env["FOO"], "alice-x")
 
     def test_network_none_and_hostname(self):
-        argv, _ = cw.build_bwrap_argv(self.ctx(ini="hostname = box\n[network]\nmode = none\n"),
-                                      "run", ["true"], interactive=False)
-        self.assertIn("--unshare-net", argv)
+        argv, _, _ = self.build(self.ctx(ini="hostname = box\n[network]\nmode = none\n"))
+        self.assertEqual(argv[argv.index("--network") + 1], "none")
         self.assertEqual(argv[argv.index("--hostname") + 1], "box")
-        argv, _ = cw.build_bwrap_argv(self.ctx(), "run", ["true"], interactive=False)
-        self.assertNotIn("--unshare-net", argv)
-        self.assertNotIn("--hostname", argv)
+        ctx = self.ctx()
+        argv, _, _ = self.build(ctx)
+        self.assertEqual(argv[argv.index("--hostname") + 1], ctx.host.hostname)      # the host's
 
     def test_gpu_devices(self):
         class GpuHost(FakeHost):
             def glob(self, pattern):
                 return {"/dev/nvidia*": ["/dev/nvidia0", "/dev/nvidiactl"], "/dev/dri": ["/dev/dri"]}.get(pattern, [])
         ctx = self.ctx(argv=("--dry-run", "--gpu", "shell"), host=GpuHost(self.tmp))
-        argv, info = cw.build_bwrap_argv(ctx, "run", ["true"], interactive=False)
-        self.assertIn(["--dev-bind-try", "/dev/nvidia0", "/dev/nvidia0"],
-                      [argv[i:i + 3] for i in range(len(argv))])
+        argv, info, _ = self.build(ctx)
+        self.assertIn(["--device", "/dev/nvidia0:/dev/nvidia0"], [argv[i:i + 2] for i in range(len(argv))])
         self.assertEqual(cw.hidden_ops(info["ops"]), [])
 
     def test_command_tail(self):
-        argv, _ = cw.build_bwrap_argv(self.ctx(), "run", ["make", "-j4"], interactive=False)
+        argv, _, _ = self.build(self.ctx(), prog=("make", "-j4"))
         self.assertEqual(argv[-4:], ["/bin/bash", "/run/cwrap/lib/entry.sh", "make", "-j4"])
 
 
@@ -1179,33 +1187,6 @@ class GuiTest(Base):
         self.put_app(apps, "firefox", "161.0", ["firefox/firefox"])
         self.assertEqual(cw.firefox_path(ctx), "/run/cwrap/apps/firefox/161.0/firefox/firefox")
 
-    def test_xpra_bundled_and_minimum(self):
-        class OldXpraHost(FakeHost):
-            def which(self, name):
-                return "/usr/bin/xpra" if name == "xpra" else super().which(name)
-
-            def run(self, argv, timeout=60, input_text=None):
-                if argv[:2] == ["xpra", "--version"]:
-                    return 0, "xpra v3.1-r0\n", ""
-                return super().run(argv, timeout, input_text)
-
-            def read_file(self, path):
-                if path == "/etc/os-release":
-                    return 'NAME="Ubuntu"\nVERSION_CODENAME=jammy\n'
-                return super().read_file(path)
-
-        ctx = self.ctx(host=OldXpraHost(self.tmp))
-        apps = self.apps(ctx)
-        with self.assertRaises(cw.CwrapError) as cm:
-            cw.find_xpra(ctx)
-        self.assertIn("older than 5", str(cm.exception))
-        self.put_app(apps, "xpra/jammy", "7.0", ["usr/bin/xpra"])
-        xp = cw.find_xpra(ctx)
-        self.assertEqual((xp["kind"], xp["root"]), ("bundled", "/run/cwrap/apps/xpra/jammy/7.0"))
-        self.assertTrue(xp["host_env"]["PYTHONPATH"].endswith("/usr/lib/python3/dist-packages"))
-        ctx.cfg.set("gui", "xpra_min", "3")
-        self.assertEqual(cw.find_xpra(ctx)["kind"], "host")
-
     def test_gui_env(self):
         ctx = self.ctx(ini="[gui]\ndisplay = :120\nclipboard = to-sandbox\n")
         env = cw.gui_env(ctx)
@@ -1217,38 +1198,12 @@ class GuiTest(Base):
             with self.assertRaises(cw.CwrapError):
                 cw.gui_env(self.ctx(ini=bad))
 
-    def test_instance_run_dir_binds(self):
-        ctx = self.ctx()
-        extra = cw.instance_run_ops(ctx)
-        argv, info = cw.build_bwrap_argv(ctx, "instance", ["true"], interactive=False, extra_ops=extra,
-                                         info_fd=5)
-        self.assertEqual(cw.hidden_ops(info["ops"]), [])
-        self.assertEqual(argv[argv.index("--info-fd") + 1], "5")
-        binds = [(op.kind, op.dst, op.src) for op in info["ops"]]
-        self.assertIn(("bind", "/run/cwrap", ctx.sbx.shared), binds)
-        # the host-side run dir itself is never mounted
-        self.assertFalse([b for b in binds if b[2] == ctx.sbx.run])
-        # standalone sessions: an empty /run/cwrap, nothing of the run dir
-        _, info = cw.build_bwrap_argv(ctx, "run", ["true"], interactive=False)
-        srcs = [op.src for op in info["ops"] if op.kind in ("bind", "ro-bind")]
-        self.assertFalse([x for x in srcs if x and cw.is_under(x, ctx.sbx.run_base)
-                          and not cw.is_under(x, ctx.sbx.wrkbind)])
-        self.assertIn(("dir", "/run/cwrap"), [(op.kind, op.dst) for op in info["ops"]])
-
     def test_visible_path(self):
         ctx = self.ctx()
         data = self.mkdir("data", "sub")
         inst = {"pid": 4242, "mounts": [[os.path.join(self.tmp, "data"), "/d"]]}
+        ctx.host._files["/proc/4242/mountinfo"] = "8 1 0:9 / /d rw - ext4 /dev/x rw\n"
         self.assertEqual(cw.visible_path(ctx, inst, data), "/d/sub")
-        # live binds: at the own path inside the instance wins over /wrk
-        proj = self.mkdir("proj", "src")
-        wrk = os.path.join(ctx.sbx.wrkbind, self.tmp.lstrip("/"), "proj")
-        ctx.host._mountinfo = "7 1 0:9 / %s rw - fuse.bindfs %s rw\n" % (wrk, os.path.dirname(proj))
-        ctx.host._mounts = None
-        self.assertEqual(cw.visible_path(ctx, inst, proj), "/wrk%s/proj/src" % self.tmp)
-        pdir = os.path.dirname(proj)
-        ctx.host._files["/proc/4242/mountinfo"] = "8 1 0:9 / %s rw - fuse.bindfs %s rw\n" % (pdir, pdir)
-        self.assertEqual(cw.visible_path(ctx, inst, proj), proj)
         inside_home = self.mkdir("sbx", "default", "home", "wrk")
         self.assertEqual(cw.visible_path(ctx, inst, inside_home), ctx.host.home + "/wrk")
         self.assertEqual(cw.visible_path(ctx, inst, "/usr/share"), "/usr/share")
@@ -1317,7 +1272,7 @@ class SystemdTest(Base):
         self.assertEqual(cw.systemd_properties(ctx), ([], []))
 
     def gui_ctx(self, ini=""):
-        ctx = self.ctx(argv=("desktop",), ini="runtime = bwrap\n[desktop]\nkeyring = off\n" + ini)
+        ctx = self.ctx(argv=("desktop",), ini="[desktop]\nkeyring = off\n" + ini)
         ctx.host.env["DISPLAY"] = ":0"
         ctx.host.which = lambda name: "/usr/bin/" + name
         return ctx
@@ -1325,13 +1280,10 @@ class SystemdTest(Base):
     def test_instance_starts_as_transient_service(self):
         ctx = self.gui_ctx("[systemd]\nMemoryMax = 8G\nRuntimeMaxSec = 12h\n")
         ctx.host.systemd = {"systemd-run --user --quiet": (1, "", "boom")}
-        orig = cw.find_xpra
-        cw.find_xpra = lambda c: {"root": None}
-        try:
+        with unittest.mock.patch.object(cw, "gui_tree", lambda c: ("1", "/tree")), \
+                unittest.mock.patch.object(cw, "host_x_display", lambda env: {}):
             with self.assertRaisesRegex(cw.CwrapError, "did not start \\(boom"):
                 cw.ensure_instance(ctx, quiet=True)
-        finally:
-            cw.find_xpra = orig
         calls = ctx.host.calls
         setprop = [c for c in calls if "set-property" in c]
         self.assertEqual(setprop, [["systemctl", "--user", "set-property", "--runtime", "cwrap-default.slice",
@@ -1353,19 +1305,21 @@ class SystemdTest(Base):
     def test_read_instance_needs_active_unit_with_its_supervisor(self):
         ctx = self.gui_ctx()
         ctx.sbx.ensure()
+        rec = {"pid": os.getpid(), "supervisor": 42, "home": ctx.sbx.home, "runtime": "podman"}
         with open(cw.instance_paths(ctx)["json"], "w") as fh:
-            fh.write('{"pid": 7, "supervisor": 42, "home": "%s"}' % ctx.sbx.home)
-        orig = cw.pid_is_bwrap
-        cw.pid_is_bwrap = lambda pid: True
-        try:
-            ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=42\nActiveState=active\n", "")}
-            self.assertEqual(cw.read_instance(ctx)["pid"], 7)
-            ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=43\nActiveState=active\n", "")}
-            self.assertIsNone(cw.read_instance(ctx))
-            ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=0\nActiveState=inactive\n", "")}
-            self.assertIsNone(cw.read_instance(ctx))
-        finally:
-            cw.pid_is_bwrap = orig
+            json.dump(rec, fh)
+        ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=42\nActiveState=active\n", "")}
+        self.assertEqual(cw.read_instance(ctx)["pid"], os.getpid())
+        ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=43\nActiveState=active\n", "")}
+        self.assertIsNone(cw.read_instance(ctx))
+        ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=0\nActiveState=inactive\n", "")}
+        self.assertIsNone(cw.read_instance(ctx))
+        # an instance of cwrap 0.2's bwrap runtime is not taken for ours
+        ctx.host.systemd = {"show cwrap-default.service": (0, "MainPID=42\nActiveState=active\n", "")}
+        del rec["runtime"]
+        with open(cw.instance_paths(ctx)["json"], "w") as fh:
+            json.dump(rec, fh)
+        self.assertIsNone(cw.read_instance(ctx))
 
     def test_stop_force_uses_systemctl_stop(self):
         ctx = self.ctx(argv=("stop", "--force"))
@@ -1622,60 +1576,13 @@ class InstallTest(Base):
         self.assertFalse(any(n.endswith(".desktop") for n in os.listdir(apps)))
 
 
-class LiveBindTest(Base):
-    def test_make_visible_binds_in_place_or_wrk(self):
-        ctx = self.ctx(argv=("code",))
-        inst = {"pid": 4242, "mounts": []}
-        orig_sys = cw.is_system_dir
-        cw.is_system_dir = lambda path: path.startswith("/opt")     # the test directories are under /tmp
-        self.addCleanup(setattr, cw, "is_system_dir", orig_sys)
-        proj = self.mkdir("work", "proj")
-        calls = []
-        orig = (cw.do_wrkbind, cw.run_nsbind)
-        self.addCleanup(lambda: (setattr(cw, "do_wrkbind", orig[0]), setattr(cw, "run_nsbind", orig[1])))
-        cw.do_wrkbind = lambda c, src, name, ro, quiet=False: calls.append(("wrk", src)) or src.lstrip("/")
-        cw.run_nsbind = lambda c, i, args: calls.append(tuple(args)) or (True, "")
-        self.assertEqual(cw.make_visible(ctx, inst, os.path.join(proj, "f.py")), os.path.join(proj, "f.py"))
-        self.assertEqual(calls, [("wrk", proj), ("bind", "/wrk" + proj, proj)])
-        # the namespace refuses (e.g. a symlink in the way): /wrk/<full path>
-        cw.run_nsbind = lambda c, i, args: (False, "a symlink")
-        self.assertEqual(cw.make_visible(ctx, inst, proj), "/wrk" + proj)
-        # system directories and the home's parents are not bound at their own path
-        self.assertEqual(cw.in_place_refusal(ctx, "/opt/x"), "system directories keep the sandbox's own contents")
-        self.assertRaises(cw.CwrapError, cw.make_visible, ctx, inst, os.path.dirname(ctx.host.home))
-
+class FormatBindsTest(Base):
     def test_format_binds(self):
         binds = {"home/a/proj": "/home/a/proj", "var/tmp/x": "/var/tmp/x", "papers": "/home/a/Docs/papers"}
         self.assertEqual(cw.format_binds(binds, {"/home/a/proj"}), [
             "[wrk]     /wrk/papers   <- /home/a/Docs/papers",
             "[own+wrk] /home/a/proj",
             "[wrk]     /wrk/var/tmp/x"])
-
-    def test_release_binds_nested_first(self):
-        ctx = self.ctx(argv=("stop",))
-        wrk = ctx.sbx.wrkbind
-        a, b = self.mkdir("a"), self.mkdir("a", "b")
-        for d in (a, b):
-            os.makedirs(os.path.join(wrk, d.lstrip("/")), exist_ok=True)
-        ctx.host._mountinfo = "".join("7 1 0:9 / %s/%s rw - fuse.bindfs %s rw\n" % (wrk, d.lstrip("/"), d)
-                                      for d in (a, b))
-        ran = []
-        ctx.host.run = lambda argv, timeout=60, input_text=None: ran.append(argv[-1]) or (0, "", "")
-        self.assertEqual(cw.release_binds(ctx.host, wrk, lambda m: None), 0)
-        self.assertEqual(ran, [os.path.join(wrk, b.lstrip("/")), os.path.join(wrk, a.lstrip("/"))])
-        self.assertEqual(os.listdir(wrk), [])                    # empty mount point dirs removed
-
-    def test_nsbind_refuses_symlinks(self):
-        import runpy
-        mod = runpy.run_path(os.path.join(cw.repo_dir(), "lib", "host", "nsbind.py"))
-        real = self.mkdir("real")
-        os.symlink(real, os.path.join(self.tmp, "link"))
-        with self.assertRaises(OSError):
-            mod["open_dir_nofollow"](os.path.join(self.tmp, "link", "x"), True)
-        self.assertFalse(os.path.exists(os.path.join(real, "x")))
-        fd, created = mod["open_dir_nofollow"](os.path.join(self.tmp, "new", "dir"), True)
-        os.close(fd)
-        self.assertEqual(created, [os.path.join(self.tmp, "new"), os.path.join(self.tmp, "new", "dir")])
 
 
 class ConfigSetTest(Base):
@@ -1704,6 +1611,7 @@ class ConfigSetTest(Base):
         self.assertIn("\nclipboard = to-sandbox\n", text)
         self.assertIn("# clipboard = both", text)                     # from the example
         for bad in (["gui.clipboard", "sideways"], ["sandbox.base", "relative"], ["sandbox.root", "/x"],
+                    ["sandbox.runtime", "bwrap"],
                     ["sandbox.base", ctx.host.home], ["nosuch.key", "1"], ["clipboard", "off"]):
             ctx.args.rest = bad
             self.assertRaises(cw.CwrapError, cw.cmd_config, ctx)
@@ -1712,14 +1620,6 @@ class ConfigSetTest(Base):
         cw.cmd_config(ctx)
         with open(os.path.join(self.tmp, "xdg", "cwrap", "profiles", "default.ini")) as fh:
             self.assertIn("[sandbox]\nhome = /l/alice/home\n", fh.read())
-
-    def test_xpra_codenames_note(self):
-        ctx = self.ctx(argv=("admin",), ini="[admin]\nxpra_codenames = jammy noble\n")
-        self.assertEqual(cw.xpra_codenames(ctx), ["jammy", "noble"])
-        self.assertIn("xpra for: jammy noble ([admin] xpra_codenames in", cw.xpra_codenames_note(ctx))
-        ctx = self.ctx(argv=("admin",), ini="[admin]\nxpra_codenames =\n")
-        self.assertIn("emptied in", cw.xpra_codenames_note(ctx))
-
 
 class CopyFromHostTest(Base):
     def test_copy_once_and_refusals(self):
