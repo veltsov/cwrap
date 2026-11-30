@@ -195,7 +195,7 @@ overwrite = no
 
 [mounts]
 
-[wrkbind]
+[bind]
 # NAME = DIR [ro]: DIR as /wrk/NAME in every sandbox of the profile
 
 [env]
@@ -212,7 +212,8 @@ keep = 3
 # cwrap-PROFILE.service. An empty value unsets a setting of a lower layer (group.ini).
 """
 
-FREEFORM = ("links", "mounts", "wrkbind", "env", "systemd", "forward")
+FREEFORM = ("links", "mounts", "bind", "env", "systemd", "forward")
+SECTION_ALIASES = {"wrkbind": "bind"}         # the name before cwrap 0.3
 # settings of the bwrap runtime (cwrap 0.2): ignored, with a note
 RETIRED_KEYS = {("gui", "xpra"), ("gui", "xpra_min"), ("admin", "xpra_codenames")}
 KNOWN_KEYS = {}
@@ -290,6 +291,7 @@ class Config:
     def _merge_parser(self, cp, source):
         for sec in cp.sections():
             s = sec.strip().lower()
+            s = SECTION_ALIASES.get(s, s)
             dst = self.data.setdefault(s, {})
             for key, value in cp.items(sec, raw=True):
                 k = key.strip() if s in FREEFORM else key.strip().lower()
@@ -923,19 +925,19 @@ def collect_mounts(ctx, use_cwd=True):
                 mounts.append(Mount(p, p, "ro", "[gpu] mounts"))
             else:
                 once(warn, "[gpu] mounts: %s does not exist, skipped" % p)
-    for name, value in ctx.cfg.items("wrkbind"):
-        # [wrkbind] NAME = DIR [ro]: DIR at /wrk/NAME in every sandbox of the profile
+    for name, value in ctx.cfg.items("bind"):
+        # [bind] NAME = DIR [ro]: DIR at /wrk/NAME in every sandbox of the profile
         words = value.split()
         if not words:
             continue
         src = os.path.realpath(expand_value(words[0], host))
         if not BIND_NAME.match(name) or name in (".", ".."):
-            once(warn, "[wrkbind] %s: invalid name (letters, digits and _ . + - only), skipped" % name)
+            once(warn, "[bind] %s: invalid name (letters, digits and _ . + - only), skipped" % name)
         elif not os.path.isdir(src):
-            once(warn, "[wrkbind] %s: %s is not a directory, skipped" % (name, src))
+            once(warn, "[bind] %s: %s is not a directory, skipped" % (name, src))
         else:
             mounts.append(Mount(src, WRK_DIR + "/" + name, "ro" if words[-1].lower() == "ro" and len(words) > 1
-                                else "rw", "[wrkbind] " + ctx.cfg.origin.get(("wrkbind", name), "config")))
+                                else "rw", "[bind] " + ctx.cfg.origin.get(("bind", name), "config")))
     for p in getattr(args, "ro", None) or []:
         mounts.append(parse_volume_spec(p, host, "--ro", "ro"))
     for p in getattr(args, "rw", None) or []:
@@ -949,7 +951,7 @@ def collect_mounts(ctx, use_cwd=True):
             mounts.append(m)
     by_dst = {}                    # later entries (command line, cwd) win
     for m in mounts:
-        check_mount(m, ctx, check_dst=not m.origin.startswith("[wrkbind]"))
+        check_mount(m, ctx, check_dst=not m.origin.startswith("[bind]"))
         by_dst[m.dst.rstrip("/") or "/"] = m
     return list(by_dst.values()), chdir, start_dir
 
@@ -2988,6 +2990,7 @@ def cmd_config_set(ctx, rest):
                          "to-sandbox; with --profile it goes into that profile's file, else cwrap.ini)")
     section, key = rest[0].split(".", 1)
     section = section.strip().lower()
+    section = SECTION_ALIASES.get(section, section)
     key = key.strip() if section in FREEFORM else key.strip().lower()
     value = check_config_value(ctx, section, key, rest[1].strip())
     if getattr(ctx.args, "profile", None):

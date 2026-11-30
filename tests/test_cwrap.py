@@ -693,10 +693,11 @@ class PodmanLiveBindTest(PodmanTest):
 
     def test_session_start_has_config_binds_only(self):
         data = self.mkdir("data")
-        ctx = self.pctx(ini="[wrkbind]\nd = %s ro\nbad/name = %s\n" % (data, data))
+        ctx = self.pctx(ini="[bind]\nd = %s ro\nbad/name = %s\n[wrkbind]\nold = %s\n" % (data, data, data))
         argv, info = self.build(ctx)
         mounts = " ".join(self.opt_values(argv, "--mount"))
         self.assertIn("source=%s,destination=/wrk/d,ro=true" % data, mounts)
+        self.assertIn("source=%s,destination=/wrk/old" % data, mounts)    # the old section name
         self.assertNotIn("bad", mounts)
         self.assertIn("/wrk", info["skeleton"]["dirs"])
         self.assertIn("/wrk/d", [m.dst for m in info["own_mounts"]])

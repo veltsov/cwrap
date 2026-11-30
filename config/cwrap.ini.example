@@ -40,7 +40,7 @@
 # /m/phys/rota/programs = ro
 # /data = /m/phys/rota/data/2026 ro
 
-[wrkbind]
+[bind]
 # directories at /wrk/NAME in every sandbox of the profile (one running sandbox: cwrap bind)
 # docs = ~/Documents/papers ro
 

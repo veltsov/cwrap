@@ -155,8 +155,8 @@ Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu ru
   read-only, `--no-cwd` for none). Your home itself and the directories that hold credentials
   (`~/.ssh`, `~/.gnupg`, `~/.config`, ...) are never mounted; started from there, cwrap uses the
   sandbox's own directory of that name.
-- More directories, always available: `[mounts]` in the configuration, or for one command
-  `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
+- More directories, always available: `[mounts]` in the configuration (or `[bind]`, for
+  `/wrk/NAME`), or for one command `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
 - Group directories such as `/m/phys/rota/programs` are usually already configured by the group
   (`cwrap config show` lists them).
 
@@ -282,6 +282,9 @@ home = home             ; the profile's sandbox home: relative to <base>/<profil
 [mounts]
 ~/projects/thesis = rw  ; always visible: DST = [SRC] ro|rw
 /data = /m/phys/rota/data/2026 ro
+
+[bind]
+papers = ~/Documents/papers ro   ; always visible as /wrk/papers: NAME = DIR [ro]
 
 [links]
 /rota = /m/phys/rota    ; a symlink inside the sandbox

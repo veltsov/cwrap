@@ -31,6 +31,6 @@ password_store = basic
 ~/texmf               = ro
 ~/.fonts              = ro
 
-[wrkbind]
+[bind]
 # bound automatically when a sandbox starts; shown as /wrk/NAME
 # Documents = /u/92/veltsov/data/Documents rw
