@@ -41,7 +41,7 @@ import time
 import urllib.parse
 import urllib.request
 
-LAUNCHER_VERSION = "0.1.0"
+LAUNCHER_VERSION = "0.2.0"
 PROG = "cwrap"
 SANDBOX_LIB = "/run/cwrap/lib"         # lib/sandbox inside the sandbox
 SANDBOX_APPS = "/run/cwrap/apps"       # apps/ inside the sandbox
@@ -3364,11 +3364,14 @@ def doctor_podman(ctx, res):
         % (caps["version"], host.which("podman")))
     if version_tuple(caps["version"]) < (3, 4):
         res("WARN", "podman older than 3.4 is untested")
+    userns = (ctx.cfg.get("podman", "userns", "auto") or "auto").strip().lower()
     if podman_single_id(ctx):
-        res("INFO", "user namespace: single-id (no subordinate ids for %s in /etc/subuid, /etc/subgid): "
-                    "only your own uid and gid exist in the sandbox" % host.user)
+        why = ("[podman] userns = single" if userns == "single" else
+               "no subordinate ids for %s in /etc/subuid, /etc/subgid" % host.user)
+        res("INFO", "user namespace: single-id (%s): only your own uid and gid exist in the sandbox" % why)
     else:
-        res("OK", "user namespace: keep-id (subordinate ids in /etc/subuid and /etc/subgid)")
+        res("OK", "user namespace: keep-id (%s)" % ("[podman] userns = keep-id" if userns == "keep-id" else
+                                                     "subordinate ids in /etc/subuid and /etc/subgid"))
     try:
         net = podman_network_args(ctx, caps)
         mode = ctx.network()
