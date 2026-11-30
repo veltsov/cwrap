@@ -1,147 +1,256 @@
 # cwrap: what the sandbox protects, and what it does not
 
-cwrap is meant to contain AI assistants and the tools they run: Claude Code and Claude Desktop
-execute commands, install packages and read files on your behalf, and they can be misled by what
-they read (prompt injection in a web page, a README, an issue). The sandbox limits what such a
-program can see and change to the project you give it, its own home and the network. It is not a
-virtual machine: the programs run on your computer's kernel, as your user.
+cwrap is meant to contain AI assistants and the tools they run. Claude Code and Claude Desktop
+execute commands, install packages and read files on your behalf, and what they read can mislead
+them: prompt injection in a web page, a README or an issue. The sandbox limits what such a program
+can see and change: the project you give it, its own home, and the network. It is not a virtual
+machine. The programs run on your computer's kernel, as your user.
+
+cwrap has two runtimes, set by `[sandbox] runtime`:
+
+- **podman** (the default): rootless podman containers whose root is your computer's own system
+  (`/usr`, `/etc`), with no container image. Each container has its own network stack.
+- **bwrap**: bubblewrap, the earlier runtime, kept as a fallback. It shares the host's network.
+
+Most of this page applies to both. Where they differ, it says so.
 
 ## The model in one paragraph
 
-Everything in one profile's sandbox is one trust domain: the apps, the shells, the sandbox home
-with its logins (Claude, GitHub through the sandbox's SSH key, VS Code extensions), and the
-directories mounted into it. A program in the sandbox can read and change all of that, and can
-send it anywhere over the network. What it should not reach is everything else: the rest of your
-home (SSH keys, browser profiles, mail, other projects), your other programs and desktop session,
-other profiles' sandboxes, and the system.
+Everything in one profile's sandbox is one trust domain:
+- the apps and the shells;
+- the sandbox home, with its logins (Claude, GitHub through the sandbox's SSH key, VS Code
+  extensions);
+- the directories mounted into it.
+
+A program in the sandbox can read and change all of that, and it can send it anywhere over the
+network. What it should not reach is everything else:
+- the rest of your home: SSH keys, browser profiles, mail, other projects;
+- your other programs and your desktop session;
+- other profiles' sandboxes;
+- the system.
 
 ## What is separated
 
 | area | inside the sandbox |
 |---|------------|
-| files | a private root; `/usr`, `/etc`, `/sys` from the host read-only; `/proc` of the sandbox's own processes; a minimal `/dev`; the profile's own home, `/tmp` and (optionally) `/var`; `/run` private. Of your files only: the current directory, configured `[mounts]`, live binds |
-| credentials | your real `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.local`, `~/.mozilla`, `~/.aws`, `~/.kube`, `~/.netrc`, ... are never mounted (cwrap refuses unless `--force`), and `[copy_from_host]` never copies them |
-| identity | generated `/etc/passwd`, `/etc/group` with the system accounts, you and your groups; no access to SSSD/LDAP sockets |
-| processes | own PID, IPC, UTS and cgroup namespaces: host processes are invisible and cannot be signalled or traced |
-| environment | cleared; only a fixed list (locale, time zone, terminal type, git name/email) and `[env]` are passed. No `SSH_AUTH_SOCK`, no tokens, no `DBUS_SESSION_BUS_ADDRESS` of yours |
-| session bus | a private D-Bus; the host's session and system buses are not reachable (no desktop services, no secret service of yours) |
-| display | GUI programs draw on a private X server (Xvfb) inside; xpra shows their windows on your desktop. They cannot read the contents of your other windows, take screenshots of your desktop or see your keystrokes in other windows (but see the X11 gap below) |
-| keyring | a gnome-keyring inside the sandbox, unlocked automatically, holds the apps' logins |
-| system | no privileges are gained: cwrap uses unprivileged user namespaces, the sandbox user has no capabilities over its mounts (it cannot unmount or remount the read-only parts) |
+| files | A private root, with `/usr` and `/etc` from the host read-only. `/proc` shows only the sandbox's own processes, and `/dev` is minimal. The profile has its own home, `/tmp` and (optionally) `/var`, and `/run` is private. Of your files, only the current directory, the configured `[mounts]` and live binds are visible |
+| credentials | Your real `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.local`, `~/.mozilla`, `~/.aws`, `~/.kube`, `~/.netrc` and similar are never mounted (cwrap refuses unless `--force`), and `[copy_from_host]` never copies them |
+| identity | Generated `/etc/passwd` and `/etc/group`, with the system accounts, you and your groups. No access to SSSD/LDAP sockets |
+| processes | Own PID, IPC, UTS and cgroup namespaces: host processes are invisible and cannot be signalled or traced |
+| network | podman: its own network stack (see [the network](#the-network)). bwrap: the host's |
+| environment | Cleared. Only a fixed list (locale, time zone, terminal type, git name and email) and `[env]` are passed. No `SSH_AUTH_SOCK`, no tokens, and not your `DBUS_SESSION_BUS_ADDRESS` |
+| session bus | A private D-Bus. The host's session and system buses are not reachable: no desktop services, no secret service of yours |
+| display | GUI programs draw on a private X server (Xvfb), and xpra shows their windows on your desktop. They cannot read your other windows, take screenshots of your desktop, or see keystrokes in other windows. Under bwrap, see the X11 gap below |
+| keyring | A gnome-keyring inside the sandbox, unlocked automatically, holds the apps' logins |
+| system | No privileges are gained. cwrap uses unprivileged user namespaces, with `no_new_privs` set, so set-id programs and file capabilities do not apply. The sandbox user cannot unmount or remount the read-only parts |
 
-GUI apps run with the GPU devices only with `--gpu` / `[gpu] mode = on`.
+GUI apps get the GPU devices only with `--gpu` or `[gpu] mode = on`.
+
+### Details of the podman runtime
+
+- **Image:** none. The container's root is an empty skeleton that cwrap makes for each session on
+  the runtime tmpfs. The host's `/usr` and `/etc` are bound into it read-only.
+- **Users:** with subordinate ids (`/etc/subuid`), your uid is mapped to itself (`keep-id`).
+  Without them, which is common for directory-service accounts on managed computers, podman maps
+  only your uid ("single-id" mode); cwrap handles both.
+- **Capabilities:** all are dropped, except `CAP_SYS_CHROOT`, which is kept on the container.
+  Podman's seccomp filter allows `chroot` only when the container has it, and the browsers' own
+  sandboxes (Chromium and Electron, Firefox) need `chroot` in a user namespace of their own.
+  Programs in the sandbox start without it (podman would pass it on as an ambient capability), so
+  they cannot `chroot` themselves.
+- **seccomp:** podman's default filter applies, and `no-new-privileges` is set.
+- **SELinux** (RHEL and its clones): the containers run with `label=disable`, because the host's
+  `/usr` and your project directories cannot be relabelled for containers. toolbox and distrobox
+  do the same. The isolation then comes from namespaces and seccomp, as with bwrap.
 
 ## What is shared on purpose
 
-- **Your project directories**, read-write unless you choose `--cwd-ro` / `ro` mounts. A
-  program in the sandbox can change or delete anything there. Use version control.
-- **The network** (`[network] mode = host`, the default). Programs can reach the internet and
-  every service on your computer and local network that does not ask for a password:
-  `localhost` ports (a Jupyter server, a database, a development web server), printers, other
-  machines. With `--net none` the sandbox has only its own loopback interface.
-- **The clipboard**, in both directions by default. Programs in the sandbox can read what you copy
-  in other windows (including passwords from a password manager) while clipboard sharing into the
-  sandbox is on. `[gui] clipboard = from-sandbox` or `off` stops that.
+- **Your project directories**, read-write unless you choose `--cwd-ro` or `ro` mounts. A program
+  in the sandbox can change or delete anything there. Use version control.
+- **The network.** See [the network](#the-network) below.
+- **The clipboard**, in both directions by default. While clipboard sharing into the sandbox is
+  on, programs in it can read what you copy in other windows, including passwords from a password
+  manager. `[gui] clipboard = from-sandbox` or `off` stops that.
+- **Forwarded ports** (`[forward]`): each listed port of the sandbox's `localhost` reaches one
+  configured service outside, such as an MCP server on your computer. Everything in the sandbox
+  can use that service, with whatever rights it gives (local MCP servers usually ask for no
+  password). Only the listed ports are opened, each to its configured address; the sandbox
+  chooses nothing else.
 - **Desktop notifications** from the sandbox are shown on your desktop.
-- **Configured group directories** (`group.ini` `[mounts]`), usually read-only.
+- **Configured group directories** (`[mounts]` in `group.ini`), usually read-only.
+
+### The network
+
+`[network] mode`:
+
+- **isolated** (the default with podman): the sandbox has its own network stack, through pasta
+  (podman 4.4 and newer) or slirp4netns. It reaches the internet and other machines on your
+  network. It does not reach:
+  - services listening on your computer's `127.0.0.1`: a Jupyter server, a database, a
+    development web server;
+  - abstract Unix sockets, which includes your X server's.
+- **host** (the default with bwrap): the sandbox shares your computer's network. It reaches
+  everything above, including `localhost` ports, and abstract sockets (see the X11 gap).
+- **none**: only its own loopback interface.
+
+Machines on your local network (printers, other computers) are reachable in `isolated` and `host`
+mode. Use `none` where that matters.
+
+`[forward]` opens single ports of your computer's (or another computer's) services in `isolated`
+and `none` mode. With pasta, pasta passes them on to your computer's loopback (only where the
+service listens on both `127.0.0.1` and `::1`); otherwise cwrap's relay does: a service of the
+profile on the host listens on Unix sockets in the host-only run directory, mounted read-only into
+the sandboxes, and connects each connection to the configured address only.
 
 ## Things to keep in mind
 
 - **Files written by the sandbox and used outside it.** The sandbox cannot run anything outside
-  itself, but it can write files that *you* later run outside: scripts and Makefiles in the
-  project, `.git/hooks`, `.vscode/tasks.json`, `.envrc`, Python packages in a project venv. If
-  you work on the same project outside the sandbox, review such changes like any other
+  itself. It can, however, write files that *you* later run outside it: scripts and Makefiles in
+  the project, `.git/hooks`, `.vscode/tasks.json`, `.envrc`, Python packages in a project venv.
+  If you work on the same project outside the sandbox, review such changes like any other
   contribution. Keeping both git hooks and builds inside the sandbox avoids the issue.
 - **The sandbox home persists.** If a program in the sandbox was misled into changing
-  `~/.bashrc` or installing something there, it stays changed for later sessions of that profile
-  (it still cannot leave the sandbox). Use separate profiles for unrelated work; a profile's home
-  can be deleted and recreated (`cwrap init`).
-- **Logins in the sandbox are exposed to everything in it.** Give the sandbox its own
-  credentials with limited rights: register its own SSH key (`~/.ssh/id_ed25519.pub` in the
-  sandbox home) only where it is needed, use tokens with narrow scopes.
+  `~/.bashrc` or installing something there, it stays changed for later sessions of that profile,
+  though it still cannot leave the sandbox. Use separate profiles for unrelated work. A profile's
+  home can be deleted and recreated with `cwrap init`.
+- **Logins in the sandbox are exposed to everything in it.** Give the sandbox its own credentials
+  with limited rights. Register its own SSH key (`~/.ssh/id_ed25519.pub` in the sandbox home) only
+  where it is needed, and use tokens with narrow scopes.
 - **The keyring password.** It is generated at the first GUI start and kept in your own desktop
-  keyring (entry "cwrap sandbox keyring"), or in a 0600 file if you have none, and handed to the
-  sandbox to unlock its keyring. Programs in the sandbox can read it; it protects only against
-  someone copying the sandbox home elsewhere. On shared computers,
-  `[profile] ask_keyring_password = yes` stores nothing and asks at each start.
+  keyring (entry "cwrap sandbox keyring"), or in a 0600 file if you have none. It is handed to the
+  sandbox to unlock its keyring.
+  - Programs in the sandbox can read it, so it protects only against someone copying the sandbox
+    home elsewhere.
+  - On shared computers, `[profile] ask_keyring_password = yes` stores nothing and asks at each
+    start.
 - **Electron's own sandbox.** Claude Desktop and VS Code keep Chromium's inner sandbox when the
-  kernel allows nested user namespaces; otherwise they run with `--no-sandbox` inside cwrap
+  kernel allows nested user namespaces. Otherwise they run with `--no-sandbox` inside cwrap
   (`[desktop] no_sandbox`, shown by `cwrap doctor`).
+
+## The GUI instance
+
+Each profile has one GUI instance at a time. Its apps share a private X display, a session bus and
+a keyring. With **bwrap** it is one sandbox, and the xpra client runs on the host.
+
+With **podman** it is three containers. Only the xpra client can reach your display.
+
+| container | runs | sees |
+|---|---|---|
+| desktop sandbox | the apps, the session bus, the keyring | an ordinary sandbox of the profile, plus the X socket and cookie of the private display (read-only). It shares an IPC namespace with the helper (for MIT-SHM with the private display), not the host's |
+| GUI helper | Xvfb and the xpra server, from the GUI tree `apps/gui` | the tree, the private display's directory, its own socket directory. No network, no sandbox home, not your display |
+| xpra client | the xpra client, from the same tree | your display's socket and a copy of its cookie, and the helper's socket directory. No network (with a TCP display such as `ssh -X`: the host's) |
+
+- **The client container uses the host's IPC namespace.** GTK hands images to your X server in
+  shared memory, and the X server looks the segments up by number in the host's namespace. From any
+  other namespace those numbers name other programs' segments: the client crashes, or shows
+  another program's image.
+  - Like every program on your desktop, the client could therefore reach your other programs'
+    shared memory.
+  - It runs xpra's client from the GUI tree. No program of the sandbox runs in it, and the
+    sandbox reaches it only through the xpra protocol.
+- **The helper is the sandbox's only way to the client:** the sandbox shares an IPC namespace and
+  the display with it.
 
 ## Known gaps
 
-- **X11 in network mode `host`.** Your desktop's X server also listens on an *abstract* Unix
-  socket (`@/tmp/.X11-unix/X0`), and abstract sockets belong to the network namespace, which the
-  sandbox shares in `host` mode. X servers usually admit any process of your user without a
-  password (`xhost +SI:localuser:...`). So a program in the sandbox *can* connect to your real
-  display if it tries deliberately: read the screen, log keystrokes, inject input. The private
-  display only protects against programs that use the display they are given. `cwrap doctor`
-  warns when this applies; `--net none` closes it. A network mode with its own namespace and
-  internet access (`isolated`) is planned. Wayland sessions do not have this gap for Wayland
-  programs, but XWayland behaves like X11.
-- **Other abstract sockets** of programs on your computer are reachable in `host` mode for the
-  same reason (few programs use them).
+- **X11 in network mode `host`** (the bwrap default, or `--net host`). Your desktop's X server
+  also listens on an *abstract* Unix socket (`@/tmp/.X11-unix/X0`). Abstract sockets belong to the
+  network namespace, which the sandbox shares in `host` mode.
+  - X servers usually admit any process of your user without a password
+    (`xhost +SI:localuser:...`).
+  - So a program in the sandbox *can* connect to your real display if it tries deliberately: read
+    the screen, log keystrokes, inject input. The private display only protects against programs
+    that use the display they are given.
+  - `cwrap doctor` warns when this applies. `isolated` (podman) and `none` close it.
+  - Wayland sessions do not have this gap for Wayland programs, but XWayland behaves like X11.
+- **Other abstract sockets** of programs on your computer are reachable in `host` mode for the same
+  reason (few programs use them).
 - **TIOCSTI.** An interactive sandbox shell shares your terminal. On kernels that still allow the
-  `TIOCSTI` ioctl (`dev.tty.legacy_tiocsti = 1`, or kernels before 6.2), a program in the sandbox
-  could push characters into your terminal's input that run after the sandbox exits.
-  Non-interactive runs and GUI apps use a new session and are not affected. `cwrap doctor` and
-  `tests/verify-host.sh` report the setting; on recent Ubuntu kernels it is usually off.
-- **Ubuntu 24.04's user namespace restriction.** cwrap needs user namespaces, and on Ubuntu 24.04
-  they need cwrap's AppArmor profile ([ADMIN.md](ADMIN.md)). It allows user namespaces to
-  everything started through cwrap, so a program can get them by running `cwrap run ...`, just as
-  through `flatpak run`. The restriction mainly makes kernel bugs reachable through user
-  namespaces harder to use, which is the next point.
+  `TIOCSTI` ioctl (`dev.tty.legacy_tiocsti = 1`, or kernels before 6.2, such as RHEL 9's 5.14), a
+  program in the sandbox could push characters into your terminal's input that run after the
+  sandbox exits.
+  - Non-interactive runs and GUI apps use a new session and are not affected.
+  - `cwrap doctor` and `tests/verify-host.sh` report the setting. On recent Ubuntu kernels it is
+    usually off.
+- **User namespace restrictions.** Both runtimes need unprivileged user namespaces.
+  - Ubuntu 24.04 and newer restrict them with AppArmor. Ubuntu's own profiles allow them for
+    podman and crun. For bwrap, cwrap's AppArmor profile does ([ADMIN.md](ADMIN.md)).
+  - Either way, a program can get user namespaces by running `podman` or `cwrap run ...`, as
+    through `flatpak run`.
+  - The restriction mainly makes kernel bugs reachable through user namespaces harder to use,
+    which is the next point.
 - **The kernel.** User namespaces give the sandbox access to kernel interfaces that are normally
-  reserved for root inside the namespace; kernel bugs there are a known route out of such
-  sandboxes. Keep the system updated. This is the main difference to a virtual machine.
+  reserved for root inside the namespace. Kernel bugs there are a known way out of such sandboxes.
+  Keep the system updated. This is the main difference from a virtual machine.
 - **Resource use.** The `[systemd]` limits can cap memory and the number of processes per
-  profile; without them a program in the sandbox can use all of your computer's CPU and memory.
+  profile. Without them, a program in the sandbox can use all of your computer's CPU and memory.
 
 ## How cwrap on the host avoids acting through the sandbox
 
-cwrap runs on the host with all of your rights, and it also creates and changes files in places
-that programs in the sandbox can write: the sandbox home, the profile's `/tmp`, and the files the
-GUI instance shares with the host. A program in the sandbox could put a symbolic link there, for
-example `~/.vimrc` pointing to `/home/you/.bashrc`. Inside the sandbox that name means the
-sandbox's own file; on the host it means your real one. cwrap therefore never follows such
-links when it works in these places:
+cwrap runs on the host with all of your rights. It also creates and changes files in places that
+programs in the sandbox can write: the sandbox home, the profile's `/tmp`, and the files the GUI
+instance shares with the host.
+- A program in the sandbox could put a symbolic link there, for example `~/.vimrc` pointing to
+  `/home/you/.bashrc`.
+- Inside the sandbox that name means the sandbox's own file; on the host it means your real one.
 
-- **Run directory.** cwrap's own state of a profile (`instance.json`, logs, locks) lives in
-  `$XDG_RUNTIME_DIR/cwrap/PROFILE`, which is not mounted into any sandbox. Only its subdirectory
-  `shared/` is mounted, and only in the GUI instance, as `/run/cwrap`. It holds the xpra socket,
-  the ready flag, xpra's mmap file and, for a moment at the start, the keyring password.
-  Standalone sandboxes (`cwrap shell`, `run`, `claude`) get an empty `/run/cwrap`. Before an
-  instance starts, `shared/` is emptied (no sandbox can use it then). cwrap then creates the
-  password file with `O_EXCL|O_NOFOLLOW`, and xpra's client creates its mmap file under a random
-  name. cwrap also opens its own state files without following links.
-- **Sandbox home.** `[copy_from_host]` and `cwrap sync-config` walk the destination one
-  directory at a time without following links. A link in the way stops the copy of that item
-  with a warning. A link at the file itself is replaced, not written through. Moving the sandbox
-  keyring aside (`cwrap keyring reset`) works the same way.
+cwrap therefore never follows such links when it works in these places:
+
+- **Run directory.** cwrap's own state of a profile (`instance.json`, logs, locks, the list of live
+  binds) lives in `$XDG_RUNTIME_DIR/cwrap/PROFILE`, which is not mounted into any sandbox.
+  - Only its subdirectory `shared/` is mounted, and only in the GUI instance, as `/run/cwrap`. It
+    holds the ready flag and, for a moment at the start, the keyring password.
+  - With bwrap it also holds the xpra socket and xpra's mmap file. With podman these are in
+    `xpra/`, which only the helper and the client see.
+  - Standalone sandboxes (`cwrap shell`, `run`, `claude`) get an empty `/run/cwrap`.
+  - Before an instance starts, `shared/` is emptied: no sandbox can use it then. cwrap then creates
+    the password file with `O_EXCL|O_NOFOLLOW`, and xpra's client creates its mmap file under a
+    random name.
+  - cwrap opens its own state files without following links.
+- **Session roots (podman).** Each container's root skeleton is a new directory under
+  `sessions/` in the run directory. cwrap makes it before the container starts and removes it
+  when the container's lock is released.
+- **Sandbox home.** `[copy_from_host]` and `cwrap sync-config` walk the destination one directory
+  at a time without following links.
+  - A link in the way stops the copy of that item with a warning.
+  - A link at the file itself is replaced, not written through.
+  - Moving the sandbox keyring aside (`cwrap keyring reset`) works the same way.
 - **`/tmp` cleanup.** At the first start, cwrap removes stale lock files and sockets of earlier
-  sandboxes (`.X11-unix/*`, ...) from the profile's `/tmp`. It skips them when their directory is
-  a link (to the host's `/tmp/.X11-unix`, say).
-
-GUI instances started by a cwrap version before this change still have the old layout until
-they stop.
+  sandboxes (`.X11-unix/*`, ...) from the profile's `/tmp`. It skips them when their directory is a
+  link (to the host's `/tmp/.X11-unix`, say).
 
 ## How live binds stay safe
 
 `cwrap wrkbind` and `cwrap code DIR` add directories to running sandboxes. The design avoids
-giving the sandbox influence over where things are mounted on the host:
+giving the sandbox influence over where things are mounted on the host.
 
-- On the host, the directory is mounted with bindfs below `$XDG_RUNTIME_DIR/cwrap/.wrk/PROFILE`,
-  which is outside the sandbox-writable run directory and appears **read-only** as `/wrk`, so no
+**podman:** nothing is mounted on the host.
+
+- The bind is added to every running container of the profile. cwrap runs `lib/host/nsmount.py`
+  through `podman unshare`, as root of podman's rootless user namespace. That namespace owns the
+  containers' namespaces, so it may mount in them, and nowhere on the host.
+- The helper takes a detached copy of the host directory with `open_tree` before it enters any
+  container. Read-only binds are made read-only on the copy with `mount_setattr`.
+- It then enters each container's mount namespace. There it walks the target path one component
+  at a time without following symbolic links, so a planted link is refused. It attaches the copy
+  with `move_mount` to the opened directory itself, so the path cannot be swapped in between.
+- `/wrk` is read-only for the sandbox user.
+- The binds are listed in the host-only run directory. Containers started later get them when they
+  start. `cwrap wrkunbind` detaches them inside the containers, and they end with the containers.
+
+**bwrap:**
+
+- On the host, the directory is mounted with bindfs below `$XDG_RUNTIME_DIR/cwrap/.wrk/PROFILE`.
+  That is outside the sandbox-writable run directory and appears **read-only** as `/wrk`, so no
   program in the sandbox can plant links there.
 - For the GUI instance, cwrap enters the sandbox's mount namespace through the sandbox's own
   (outer) user namespace. The rights to mount that this gives apply to that namespace only:
-  nothing on the host changes. The small helper (`lib/host/nsbind.py`) is passed from the
-  installation as program text; it walks the target path one component at a time without
-  following symbolic links (a planted link is refused, not followed) and mounts on the opened
-  directory itself, so the path cannot be swapped in between.
+  nothing on the host changes.
+- The small helper (`lib/host/nsbind.py`) is passed from the installation as program text. It
+  walks the target path like the podman helper and mounts on the opened directory.
 - All live binds are removed when the GUI instance ends.
 
 ## Reporting
 
-Security problems: contact the maintainer of the installation (see the group's pages) rather than
-opening a public issue.
+For security problems, contact the maintainer of the installation (see the group's pages) rather
+than opening a public issue.

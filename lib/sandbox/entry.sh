@@ -1,7 +1,8 @@
 #!/bin/bash
-# cwrap: first process inside every sandbox (run by bwrap, as the user).
+# cwrap: first process inside every sandbox (run by bwrap or podman, as the user).
 #
 # 1. applies the host umask so files get the same permissions as outside,
+#    and starts the [forward] relay's listener (runtime podman, see forward.py),
 # 2. sets up the sandbox environment (profile.sh),
 # 3. initialises an empty / outdated sandbox home (init-home.sh, idempotent and fast when done),
 # 4. changes to CWRAP_START_DIR (or its nearest existing parent) if the launcher asked for it,
@@ -11,6 +12,14 @@ CWRAP_LIB="${CWRAP_LIB:-/run/cwrap/lib}"
 
 if [ -n "${CWRAP_UMASK:-}" ]; then
     umask "${CWRAP_UMASK}"
+fi
+
+# [forward] through cwrap's relay: listen on the sandbox's 127.0.0.1/[::1] ports before the program
+# starts (returns once listening; skips ports a running relay of this container already has)
+if [ -n "${CWRAP_FORWARD_PORTS:-}" ]; then
+    # shellcheck disable=SC2086
+    /usr/bin/python3 -I "${CWRAP_LIB}/forward.py" ${CWRAP_FORWARD_PORTS} ||
+        echo "cwrap: warning: port forwarding (${CWRAP_FORWARD_PORTS}) did not start" >&2
 fi
 
 # shellcheck source=profile.sh
