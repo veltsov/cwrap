@@ -168,11 +168,12 @@ there):
 - **No subordinate ids:** without `/etc/subuid` and `/etc/subgid` entries, sandboxes run in
   single-id mode (`[podman] userns`), where only the user's own uid and gid exist.
 
-- **Live binds without host mounts.** `cwrap wrkbind` uses `lib/host/nsmount.py`, run through
-  `podman unshare`. It copies the host directory with `open_tree`, enters each running container's
-  mount namespace, and attaches the copy with `move_mount`. Read-only binds use `mount_setattr`.
-  Nothing is mounted on the host, so there is no FUSE mount to get stuck on NFS. Unbinding is a lazy
-  detach inside the containers. The binds are listed in `$XDG_RUNTIME_DIR/cwrap/PROFILE/binds.json`.
+- **Live binds without host mounts.** `cwrap bind` uses `lib/host/nsmount.py`, run through
+  `podman unshare`. It copies the host directory with `open_tree`, enters the mount namespace of
+  one running container, and attaches the copy with `move_mount` on top of what is there.
+  Read-only binds use `mount_setattr`. Nothing is mounted on the host, so there is no FUSE mount to
+  get stuck on NFS. Unbinding is a lazy detach inside the container. Each container's binds are
+  listed in its record, `$XDG_RUNTIME_DIR/cwrap/PROFILE/sessions/NAME.json`, and end with it.
   Needs kernel 5.2 or newer, and 5.12 or newer for read-only binds.
 
 - **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, Xvfb or xauth on the host.

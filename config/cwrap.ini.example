@@ -41,7 +41,7 @@
 # /data = /m/phys/rota/data/2026 ro
 
 [wrkbind]
-# Live binds made at every start, shown as /wrk/NAME (also: cwrap wrkbind DIR [NAME] [--ro])
+# directories at /wrk/NAME in every sandbox of the profile (one running sandbox: cwrap bind)
 # docs = ~/Documents/papers ro
 
 [copy_from_host]

@@ -20,7 +20,7 @@ what the sandbox protects and what it does not is in [docs/SECURITY.md](docs/SEC
   SSH keys, browser profiles, mail and documents is not there.
 - **Your project, and nothing else.** The directory you start cwrap in is available at its own
   path, read-write. More directories can be added in the configuration, or live with
-  `cwrap wrkbind`.
+  `cwrap bind`.
 - **The system is read-only.** `/usr` and `/etc` come from your computer; nothing in the sandbox
   can change them. `/tmp` is the sandbox's own.
 - **Separate processes, environment and session bus.** Sandboxed programs cannot see or signal
@@ -139,9 +139,9 @@ window's title, so you always know where you are.
 | `cwrap browser [URL]` | the sandbox's Firefox (`--clipboard`: the address you copied) |
 | `cwrap shell` | interactive shell; `cwrap shell -c 'CMD'` runs one command line |
 | `cwrap run CMD [ARGS]` | run a program |
-| `cwrap status` | what runs (each sandbox with its own directories), memory use, live binds |
+| `cwrap status` | what runs (each sandbox with its directories and live binds), memory use |
 | `cwrap stop` | quit the GUI instance (apps may ask to save) |
-| `cwrap wrkbind DIR` | make a directory visible in running sandboxes |
+| `cwrap bind DIR` | make a directory visible in a running sandbox |
 | `cwrap doctor` | check the computer and the sandbox |
 | `cwrap config show` | the effective configuration |
 | `cwrap help` | all commands and options |
@@ -162,25 +162,33 @@ Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu ru
 
 ### Adding a directory to a running sandbox
 
-A running sandbox cannot get ordinary new mounts, so cwrap adds them *live*. `cwrap code DIR` and
-`cwrap shell --gui` do this by themselves when the directory is not visible yet; by hand:
+A running sandbox cannot get ordinary new mounts, so cwrap adds them *live*, into one running
+sandbox. `cwrap code DIR` and `cwrap shell --gui` do this by themselves for the GUI instance when
+the directory is not visible there yet. By hand:
 
 ```bash
-cwrap wrkbind ~/projects/other          # add
-cwrap wrkbind                           # list
-cwrap wrkunbind ~/projects/other        # remove
+cwrap bind ~/projects/other               # add to the GUI instance
+cwrap bind --to shell-1a2b3c ~/data --ro  # add to another running sandbox, read-only
+cwrap bind                                # list, per sandbox
+cwrap unbind                              # take the latest one off again
 ```
 
-The directory then appears in every running sandbox of the profile, and in those started later:
-
-- at its **own path**, and
-- as **`/wrk/<its full path>`**, e.g. `/wrk/home/you/projects/other`.
-
-The list (and `cwrap status`) marks each one `[own+wrk]` or `[wrk]`. System directories such as
-`/tmp` or `/opt` only get the `/wrk` path. `cwrap wrkbind DIR NAME` makes it `/wrk/NAME` instead;
-`--ro` makes it read-only. Nothing is mounted on your computer itself. A sandbox that runs in the
-directory itself keeps its own mount, even after `cwrap wrkunbind`. Live binds stay until
-`cwrap wrkunbind` or logout.
+- **Where it appears:** at its own path. System directories such as `/tmp` or `/opt` appear as
+  `/wrk/<their full path>` instead; `cwrap bind DIR NAME` makes it `/wrk/NAME`. `--ro` makes it
+  read-only. Nothing is mounted on your computer itself.
+- **Which sandbox:** the GUI instance, or the one `--to` names. `cwrap status` shows the names of
+  the running sandboxes (`shell-1a2b3c`, `run-...`, `gui-...`). Sandboxes started later do not get
+  it; one started in that directory has it anyway.
+- **How long:** until `cwrap unbind` or the end of that sandbox (`cwrap stop` for the GUI
+  instance).
+- **Stacked:** each bind lies on top of what is there, also on earlier binds. A parent directory
+  bound by mistake over `~/projects/thesis/task1` is undone with `cwrap unbind`, and the earlier
+  bind is visible again unchanged. `cwrap bind` numbers the binds of each sandbox;
+  `cwrap unbind N` (or `DIR`, `NAME`) takes out a particular one, and `--all` all of them.
+- **Read-only stays read-only unless you agree.** Binding a directory read-write over read-only
+  ones (configured `[mounts]` or earlier `--ro` binds) asks first, because they become writable in
+  that sandbox. Without a terminal (a menu launch, a script) it is refused; `cwrap --cover-ro bind
+  ...` allows it. Binding read-only over writable directories gives a warning.
 
 ### The GUI instance
 
@@ -332,7 +340,7 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
   `cwrap keyring status`; `cwrap keyring reset` starts a new, empty keyring (sign in again).
-- **A directory is missing in the sandbox:** `cwrap config show` (`[mounts]`), `cwrap wrkbind`,
+- **A directory is missing in the sandbox:** `cwrap config show` (`[mounts]`), `cwrap bind`,
   or start from that directory.
 - **Settings seem ignored:** `cwrap config show` tells which file a value comes from; warnings
   about unknown keys point to typos. GUI settings take effect at the next start of the GUI

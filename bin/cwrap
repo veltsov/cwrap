@@ -48,7 +48,7 @@ PROG = "cwrap"
 SANDBOX_LIB = "/run/cwrap/lib"         # lib/sandbox inside the sandbox
 SANDBOX_APPS = "/run/cwrap/apps"       # apps/ inside the sandbox
 SANDBOX_RUN = "/run/cwrap"             # the GUI instance's shared run dir inside (else empty)
-WRK_DIR = "/wrk"                       # live binds (cwrap wrkbind) inside the sandbox
+WRK_DIR = "/wrk"                       # named binds, and binds of system directories
 IDENTITY_MAX_AGE = 7 * 24 * 3600
 
 NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "afs", "ceph", "glusterfs", "fuse.sshfs",
@@ -80,7 +80,7 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
                    "vscode-git-*.sock", "dbus-*", ".org.chromium.Chromium.*", "xpra-*")
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
-            "doctor", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates"]
+            "doctor", "bind", "unbind", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates"]
 PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
@@ -196,6 +196,7 @@ overwrite = no
 [mounts]
 
 [wrkbind]
+# NAME = DIR [ro]: DIR as /wrk/NAME in every sandbox of the profile
 
 [env]
 
@@ -922,6 +923,19 @@ def collect_mounts(ctx, use_cwd=True):
                 mounts.append(Mount(p, p, "ro", "[gpu] mounts"))
             else:
                 once(warn, "[gpu] mounts: %s does not exist, skipped" % p)
+    for name, value in ctx.cfg.items("wrkbind"):
+        # [wrkbind] NAME = DIR [ro]: DIR at /wrk/NAME in every sandbox of the profile
+        words = value.split()
+        if not words:
+            continue
+        src = os.path.realpath(expand_value(words[0], host))
+        if not BIND_NAME.match(name) or name in (".", ".."):
+            once(warn, "[wrkbind] %s: invalid name (letters, digits and _ . + - only), skipped" % name)
+        elif not os.path.isdir(src):
+            once(warn, "[wrkbind] %s: %s is not a directory, skipped" % (name, src))
+        else:
+            mounts.append(Mount(src, WRK_DIR + "/" + name, "ro" if words[-1].lower() == "ro" and len(words) > 1
+                                else "rw", "[wrkbind] " + ctx.cfg.origin.get(("wrkbind", name), "config")))
     for p in getattr(args, "ro", None) or []:
         mounts.append(parse_volume_spec(p, host, "--ro", "ro"))
     for p in getattr(args, "rw", None) or []:
@@ -935,7 +949,7 @@ def collect_mounts(ctx, use_cwd=True):
             mounts.append(m)
     by_dst = {}                    # later entries (command line, cwd) win
     for m in mounts:
-        check_mount(m, ctx)
+        check_mount(m, ctx, check_dst=not m.origin.startswith("[wrkbind]"))
         by_dst[m.dst.rstrip("/") or "/"] = m
     return list(by_dst.values()), chdir, start_dir
 
@@ -1633,9 +1647,7 @@ def build_podman_argv(ctx, kind, prog_args, interactive=None, use_cwd=True, extr
     mounts, chdir, start_dir = collect_mounts(ctx, use_cwd)
     links = parse_links(ctx)
     etc_dir = ensure_identity(ctx)
-    # live binds first: a mount of the session itself on the same target (its current directory) wins
     own = list(mounts)
-    mounts = live_bind_mounts(ctx) + mounts
     caps = podman_caps(ctx)
     fwd_ops, fwd_env = forward_session(ctx, forward_plan(ctx, caps)[1])
     ops = sandbox_ops(ctx, mounts, links, etc_dir, list(extra_ops) + fwd_ops)
@@ -1772,11 +1784,13 @@ def podman_make_skeleton(ctx, skel, root):
 
 
 def write_session_record(ctx, name, kind, info):
-    """The session's own mounts: `cwrap wrkunbind` must leave them alone, `cwrap status` lists them."""
+    """The session's record: its own mounts (`cwrap status` lists them, `cwrap bind` warns before
+    covering them) and, added later, its live binds."""
     write_state(os.path.join(podman_sessions_dir(ctx), name + ".json"), json.dumps({
         "kind": kind,
-        "own": sorted(set(resolve_through_links(m.dst, info["links"]) for m in info["own_mounts"])),
-        "dirs": [[m.src, m.dst, m.mode, m.origin] for m in info["own_mounts"]]}))
+        "dirs": [[m.src, resolve_through_links(m.dst, info["links"]), m.mode, m.origin]
+                 for m in info["own_mounts"]],
+        "binds": []}))
 
 
 def running_sessions(sessions_dir):
@@ -1851,77 +1865,83 @@ def podman_run_once(ctx, prog, timeout=60, extra_env=None):
 
 
 # ---------------------------------------------------------------------------------------------------
-# live binds: the binds of a profile are a list in its host-only run dir; sessions get them as
-# mounts at start, and running containers get them injected into their mount namespace
-# (lib/host/nsmount.py). Nothing is mounted on the host. They last until `cwrap wrkunbind` or
-# logout (the runtime dir is a tmpfs).
+# live binds: directories added to one running sandbox (a worker: a shell/run/claude session, or
+# the GUI instance's desktop sandbox with all GUI apps). Each worker has its own stack of binds, in
+# its session record (sessions/NAME.json); each bind is one mount, injected into the worker's
+# mount namespace (lib/host/nsmount.py) on top of what is there. Nothing is mounted on the host.
+# The binds end with the worker. The worker's state is always the replay of its remaining binds in
+# order: `cwrap unbind` takes one out and puts back the later ones it would take along.
 # ---------------------------------------------------------------------------------------------------
 
-def live_binds_path(ctx, prof=None):
-    return os.path.join(ctx.sbx.run_base, prof or ctx.profile, "binds.json")
+BIND_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 
 
-def read_live_binds(ctx, prof=None):
-    """[{"rel": path below /wrk, "source": host dir, "ro": bool}] of the profile."""
+def worker_record_path(ctx, name):
+    return os.path.join(podman_sessions_dir(ctx), name + ".json")
+
+
+def read_worker(ctx, name):
     try:
-        with open_state(live_binds_path(ctx, prof)) as fh:
-            data = json.load(fh)
-        return [b for b in data if isinstance(b, dict) and b.get("rel") and b.get("source")]
+        with open_state(worker_record_path(ctx, name)) as fh:
+            rec = json.load(fh)
+        return rec if isinstance(rec, dict) else {}
     except (OSError, ValueError):
-        return []
+        return {}
 
 
-def write_live_binds(ctx, binds):
-    os.makedirs(ctx.sbx.run, mode=0o700, exist_ok=True)
-    write_state(live_binds_path(ctx), json.dumps(binds, indent=1))
+def worker_binds(rec):
+    return [b for b in rec.get("binds", []) if isinstance(b, dict) and b.get("src") and b.get("dst")]
 
 
-def live_bind_inplace(ctx, b):
-    """True if the bind also appears at its source's own path (bound without a name, and allowed)."""
-    return is_full_path_bind(b["rel"], b["source"]) and in_place_refusal(ctx, b["source"]) is None
+def short_worker_name(ctx, name, prof=None):
+    """cwrap-default-shell-1a2b3c -> shell-1a2b3c"""
+    pre = "cwrap-%s-" % (prof or ctx.profile).lstrip(".")
+    return name[len(pre):] if name.startswith(pre) else name
 
 
-def live_bind_mounts(ctx):
-    """Mounts for a new podman session: every live bind under /wrk, and at its own path."""
-    res = []
-    for b in read_live_binds(ctx):
-        mode = "ro" if b.get("ro") else "rw"
-        if not os.path.isdir(b["source"]):
-            warn("live bind %s: %s is gone" % (WRK_DIR + "/" + b["rel"], b["source"]))
-            continue
-        res.append(Mount(b["source"], WRK_DIR + "/" + b["rel"], mode, "live bind"))
-        if live_bind_inplace(ctx, b):
-            res.append(Mount(b["source"], b["source"], mode, "live bind"))
-    return res
+def find_worker(ctx, to=None):
+    """(container name, record) of the worker a bind command acts on: the GUI instance's desktop
+    sandbox, or the running sandbox named by --to (full or short name, or its hex part)."""
+    if not to:
+        inst = read_instance(ctx)
+        if not inst or not inst.get("container"):
+            names = [short_worker_name(ctx, n) for n, _ in running_sessions(podman_sessions_dir(ctx))]
+            raise CwrapError("no GUI instance of profile %s is running; name a sandbox with --to NAME%s"
+                             % (ctx.profile, (" (running: %s)" % ", ".join(names)) if names else ""))
+        return inst["container"], read_worker(ctx, inst["container"])
+    found = [(n, rec) for n, rec in running_sessions(podman_sessions_dir(ctx))
+             if to in (n, short_worker_name(ctx, n), n.rsplit("-", 1)[-1])]
+    if len(found) != 1:
+        names = [short_worker_name(ctx, n) for n, _ in running_sessions(podman_sessions_dir(ctx))]
+        raise CwrapError("no running sandbox '%s' in profile %s (running: %s)"
+                         % (to, ctx.profile, ", ".join(names) or "none"))
+    return found[0]
 
 
-def podman_containers(ctx, prof=None):
-    """[(name, pid of its init)] of the running containers of a profile."""
-    rc, out, _ = ctx.host.run(["podman", "ps", "--filter", "label=cwrap.profile=" + (prof or ctx.profile),
-                               "--format", "{{.Names}}"], timeout=60)
-    names = out.split() if rc == 0 else []
-    if not names:
-        return []
-    rc, out, _ = ctx.host.run(["podman", "inspect", "--format", "{{.Name}} {{.State.Pid}}"] + names, timeout=60)
-    res = []
-    for line in out.splitlines() if rc == 0 else []:
-        w = line.split()
-        if len(w) == 2 and w[1].isdigit() and int(w[1]) > 0:
-            res.append((w[0], int(w[1])))
-    return res
+class bind_lock:
+    """One bind or unbind at a time per profile (they read, inject and write a worker's stack)."""
+
+    def __init__(self, ctx):
+        self.path = os.path.join(ctx.sbx.run, "binds.lock")
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+def write_worker_binds(ctx, name, binds):
+    rec = read_worker(ctx, name)
+    rec["binds"] = binds
+    write_state(worker_record_path(ctx, name), json.dumps(rec))
 
 
 def container_mountpoints(ctx, pid):
     return {mp for mp, _, _ in parse_mountinfo(ctx.host.read_file("/proc/%d/mountinfo" % pid) or "")}
-
-
-def container_own_mounts(ctx, name):
-    """Targets a session mounted itself at start (not live binds): recorded by podman_session."""
-    try:
-        with open_state(os.path.join(podman_sessions_dir(ctx), name + ".json")) as fh:
-            return set(json.load(fh).get("own", []))
-    except (OSError, ValueError):
-        return set()
 
 
 def run_nsmount(ctx, jobs):
@@ -1941,16 +1961,54 @@ def run_nsmount(ctx, jobs):
     return [{"ok": False, "error": msg[0] if msg else "no answer"}] * len(jobs)
 
 
-def live_bind_targets(ctx, b):
-    t = [WRK_DIR + "/" + b["rel"]]
-    if live_bind_inplace(ctx, b):
-        t.append(b["source"])
-    return t
+def bind_target(ctx, src, name=None):
+    """Where a bind appears: /wrk/NAME, else its own path, else (system directories, cwrap's
+    storage) /wrk/<its full path>."""
+    if name:
+        return WRK_DIR + "/" + name
+    if in_place_refusal(ctx, src) is None:
+        return src
+    return WRK_DIR + src
 
 
-def podman_wrkbind(ctx, src, name, ro, quiet=False):
-    """Add a live bind and inject it into the profile's running containers.
-    Returns (path below /wrk, [(container, problem)], number of containers)."""
+def paths_overlap(a, b):
+    return is_under(a, b) or is_under(b, a)
+
+
+def bind_label(b, n=None):
+    where = b["dst"] if b["dst"] == b["src"] else "%s <- %s" % (b["dst"], b["src"])
+    return "%s%s%s" % ("#%d " % n if n else "", where, " (read-only)" if b.get("ro") else "")
+
+
+def covered_by(rec, dst):
+    """What a new bind at dst would cover: [(label, read-only)] of the worker's own directories
+    and earlier binds at dst or below it."""
+    res = []
+    for d in rec.get("dirs", []):
+        if isinstance(d, list) and len(d) >= 4 and is_under(d[1], dst):
+            res.append(("%s (its own: %s)" % (d[1], d[3]), d[2] == "ro"))
+    for n, b in enumerate(worker_binds(rec), 1):
+        if is_under(b["dst"], dst):
+            res.append((bind_label(b, n), bool(b.get("ro"))))
+    return res
+
+
+def ask_yes(question):
+    """y/N on the terminal; None when there is no terminal to ask on."""
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return None
+    sys.stderr.write(question + " [y/N] ")
+    sys.stderr.flush()
+    try:
+        return sys.stdin.readline().strip().lower() in ("y", "yes")
+    except (OSError, KeyboardInterrupt):
+        return False
+
+
+def worker_bind(ctx, worker, src, name=None, ro=False, by="bind"):
+    """Bind host directory src into the running worker (on top of its stack). Returns the bind
+    (dict), or None when it is there already."""
+    wname, _ = worker
     src = os.path.realpath(src)
     try:
         os.stat(src)                         # an automount point mounts its filesystem now, on the host
@@ -1958,136 +2016,163 @@ def podman_wrkbind(ctx, src, name, ro, quiet=False):
         pass
     if not os.path.isdir(src):
         raise CwrapError("%s is not a directory" % src)
-    if name:
-        if not re.match(r"^[A-Za-z0-9_.+-]+$", name) or name in (".", ".."):
-            raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % name)
-        rel = name
-    else:
-        if src == "/":
-            raise CwrapError("refusing to bind /")
-        rel = src.lstrip("/")
-    check_mount(Mount(src, os.path.join(WRK_DIR, rel), "ro" if ro else "rw", "wrkbind"), ctx, check_dst=False)
-    binds = read_live_binds(ctx)
-    for b in binds:
-        if b["rel"] == rel:
-            if b["source"] == src and bool(b.get("ro")) == bool(ro):
-                return rel, [], 0                                   # already there
-            raise CwrapError("%s/%s is already bound (to %s%s); `cwrap wrkunbind %s` first"
-                             % (WRK_DIR, rel, b["source"], ", read-only" if b.get("ro") else "", rel))
-        if is_under(rel, b["rel"]) or is_under(b["rel"], rel):
-            raise CwrapError("cannot bind %s at %s/%s: it would nest with %s/%s (<- %s)"
-                             % (src, WRK_DIR, rel, WRK_DIR, b["rel"], b["source"]))
-    new = {"rel": rel, "source": src, "ro": bool(ro)}
-    if ctx.dry_run:
-        print("would add live bind %s/%s <- %s and inject it into running sandboxes" % (WRK_DIR, rel, src))
-        return rel, [], 0
-    write_live_binds(ctx, binds + [new])
-    jobs, where = [], []
-    containers = podman_containers(ctx)
-    for cname, pid in containers:
-        present, own = container_mountpoints(ctx, pid), container_own_mounts(ctx, cname)
-        for dst in live_bind_targets(ctx, new):
-            if dst in present or dst in own:
-                continue                     # already visible there (e.g. its current directory)
-            jobs.append({"op": "bind", "pid": pid, "src": src, "dst": dst, "ro": bool(ro)})
-            where.append((cname, dst))
-    problems = [(w[0], "%s: %s" % (w[1], r.get("error"))) for w, r in zip(where, run_nsmount(ctx, jobs))
-                if not r.get("ok")]
-    return rel, problems, len(containers)
+    if name and (not BIND_NAME.match(name) or name in (".", "..")):
+        raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % name)
+    if src == "/":
+        raise CwrapError("refusing to bind /")
+    check_mount(Mount(src, src, "ro" if ro else "rw", "bind"), ctx, check_dst=False)
+    new = {"src": src, "dst": bind_target(ctx, src, name), "ro": bool(ro), "by": by, "time": int(time.time())}
+    with bind_lock(ctx):
+        rec = read_worker(ctx, wname)
+        binds = worker_binds(rec)
+        for n, b in enumerate(binds, 1):
+            if (b["src"], b["dst"], bool(b.get("ro"))) == (new["src"], new["dst"], new["ro"]):
+                info("%s is bound already (#%d)" % (bind_label(b), n))
+                return None
+        cov = covered_by(rec, new["dst"])
+        ro_cov = [c for c, cro in cov if cro]
+        if ro_cov and not ro:
+            what = "read-write %s covers read-only %s" % (new["dst"], ", ".join(ro_cov))
+            if ctx.args and getattr(ctx.args, "cover_ro", False):
+                warn(what)
+            elif ctx.dry_run:
+                info("would ask: " + what)
+            else:
+                ans = ask_yes("cwrap: %s: they become writable in that sandbox. Bind anyway?" % what)
+                if ans is None:
+                    raise CwrapError("%s: they would become writable (bind anyway with --cover-ro)" % what)
+                if not ans:
+                    raise CwrapError("not bound")
+        elif ro and [c for c, cro in cov if not cro]:
+            warn("read-only %s covers %s: writes there fail in that sandbox now"
+                 % (new["dst"], ", ".join(c for c, cro in cov if not cro)))
+        if ctx.dry_run:
+            print("would bind %s into %s" % (bind_label(new), short_worker_name(ctx, wname)))
+            return new
+        pid = container_pid(ctx, wname)
+        if not pid:
+            raise CwrapError("the sandbox %s is not running" % short_worker_name(ctx, wname))
+        res = run_nsmount(ctx, [{"op": "bind", "pid": pid, "src": src, "dst": new["dst"], "ro": new["ro"]}])[0]
+        if not res.get("ok"):
+            raise CwrapError("cannot bind %s into %s: %s" % (src, short_worker_name(ctx, wname), res.get("error")))
+        binds.append(new)
+        write_worker_binds(ctx, wname, binds)
+    if cov:
+        info("it covers %s; `cwrap unbind%s` takes it off again"
+             % (", ".join(c for c, _ in cov), "" if wname == (read_instance(ctx) or {}).get("container")
+                else " --to " + short_worker_name(ctx, wname)))
+    return new
 
 
-def podman_wrkunbind(ctx, rel):
-    """Remove a live bind from the list and from the running containers."""
-    binds = read_live_binds(ctx)
-    b = next((x for x in binds if x["rel"] == rel), None)
-    if b is None:
-        raise CwrapError("%s/%s is not bound" % (WRK_DIR, rel))
-    if ctx.dry_run:
-        print("would remove live bind %s/%s <- %s" % (WRK_DIR, rel, b["source"]))
-        return True
-    write_live_binds(ctx, [x for x in binds if x["rel"] != rel])
-    jobs, where = [], []
-    for cname, pid in podman_containers(ctx):
-        present, own = container_mountpoints(ctx, pid), container_own_mounts(ctx, cname)
-        for dst in live_bind_targets(ctx, b):
-            if dst in present and dst not in own:
-                jobs.append({"op": "unbind", "pid": pid, "dst": dst})
-                where.append((cname, dst))
-    ok = True
-    for w, r in zip(where, run_nsmount(ctx, jobs)):
-        if not r.get("ok"):
-            ok = False
-            warn("could not remove %s from %s: %s" % (w[1], w[0], r.get("error")))
+def unbind_plan(binds, k):
+    """Indexes (0-based) of the binds that come off when bind k is removed: k, and every later one
+    that overlaps it or another one taken off (the kernel takes nested mounts along, and a later
+    mount over k must go first). The later ones are put back afterwards, in order."""
+    out = [k]
+    for j in range(k + 1, len(binds)):
+        if any(paths_overlap(binds[j]["dst"], binds[i]["dst"]) for i in out):
+            out.append(j)
+    return out
+
+
+def worker_unbind(ctx, worker, which):
+    """Remove binds of a worker: which = list of 0-based indexes (all of them for --all). True if
+    everything worked."""
+    wname, _ = worker
+    with bind_lock(ctx):
+        binds = worker_binds(read_worker(ctx, wname))
+        gone = sorted(set(which))
+        off = sorted(set(j for k in gone for j in unbind_plan(binds, k)))
+        back = [j for j in off if j not in gone]
+        if ctx.dry_run:
+            for k in gone:
+                print("would unbind %s from %s" % (bind_label(binds[k], k + 1), short_worker_name(ctx, wname)))
+            return True
+        pid = container_pid(ctx, wname)
+        jobs = [{"op": "unbind", "pid": pid, "dst": binds[j]["dst"]} for j in reversed(off)]
+        jobs += [{"op": "bind", "pid": pid, "src": binds[j]["src"], "dst": binds[j]["dst"],
+                  "ro": bool(binds[j].get("ro"))} for j in back]
+        results = run_nsmount(ctx, jobs) if pid else []
+        ok = bool(pid) and all(r.get("ok") for r in results)
+        for job, r in zip(jobs, results):
+            if not r.get("ok"):
+                warn("%s %s in %s: %s" % ("removing" if job["op"] == "unbind" else "putting back",
+                                          job["dst"], short_worker_name(ctx, wname), r.get("error")))
+        if pid:
+            write_worker_binds(ctx, wname, [b for j, b in enumerate(binds) if j not in gone])
+    for k in gone:
+        info("unbound %s" % bind_label(binds[k], k + 1))
+    if back and ok:
+        info("put back on top again: %s" % ", ".join(bind_label(binds[j]) for j in back))
     return ok
 
 
-def find_bind(ctx, arg, active):
-    """The path below /wrk of a bind given as NAME, /wrk/PATH or the host directory."""
-    if arg in active:
-        return arg
-    if arg.startswith(WRK_DIR + "/") and arg[len(WRK_DIR) + 1:].rstrip("/") in active:
-        return arg[len(WRK_DIR) + 1:].rstrip("/")
-    rp = os.path.realpath(expand_value(arg, ctx.host))
-    found = [rel for rel, source in active.items() if os.path.realpath(source) == rp]
-    # a directory bound both by name and at its full path: the host path means the full-path bind
-    found.sort(key=lambda rel: not is_full_path_bind(rel, rp))
-    return found[0] if found else None
+def find_binds(ctx, binds, arg):
+    """0-based index of the bind given as N (its number), NAME, /wrk/PATH or a host directory: the
+    latest one that matches."""
+    if arg.isdigit():
+        k = int(arg) - 1
+        return k if 0 <= k < len(binds) else None
+    cands = {arg, WRK_DIR + "/" + arg}
+    try:
+        cands.add(os.path.realpath(expand_value(arg, ctx.host)))
+    except CwrapError:
+        pass
+    for k in range(len(binds) - 1, -1, -1):
+        if binds[k]["dst"].rstrip("/") in cands or binds[k]["src"] in cands:
+            return k
+    return None
 
 
-def cmd_wrkbind(ctx):
+def format_worker_binds(binds, indent=""):
+    return ["%s#%-2d %-9s %s  (%s)" % (indent, n, "read-only" if b.get("ro") else "",
+                                       b["dst"] if b["dst"] == b["src"] else "%s <- %s" % (b["dst"], b["src"]),
+                                       b.get("by", "?"))
+            for n, b in enumerate(binds, 1)]
+
+
+def cmd_bind(ctx):
     a = ctx.args
     if not a.src:
-        binds = read_live_binds(ctx)
-        if not binds:
-            print("no live binds (add one with: cwrap wrkbind HOSTDIR [NAME] [--ro])")
-            return 0
-        print("live binds of profile %s (until `cwrap wrkunbind` or logout):" % ctx.profile)
-        for b in sorted(binds, key=lambda x: x["source"]):
-            ro = "  (read-only)" if b.get("ro") else ""
-            if live_bind_inplace(ctx, b):
-                print("  [own+wrk] %s%s" % (b["source"], ro))
-            else:
-                print("  [wrk]     %s/%s%s%s" % (WRK_DIR, b["rel"], "" if is_full_path_bind(b["rel"], b["source"])
-                                                 else "   <- %s" % b["source"], ro))
-        print("[own+wrk]: at its own path and under /wrk in every sandbox of the profile\n"
-              "[wrk]:     only under /wrk")
+        shown = False
+        for n, rec in running_sessions(podman_sessions_dir(ctx)):
+            binds = worker_binds(rec)
+            if binds:
+                shown = True
+                print("%s:" % short_worker_name(ctx, n))
+                print("\n".join(format_worker_binds(binds, "  ")))
+        if not shown:
+            print("no live binds (add one with: cwrap bind DIR [NAME] [--ro])")
         return 0
+    worker = find_worker(ctx, a.to)
     src = os.path.realpath(expand_value(a.src, ctx.host))
-    rel, problems, n = podman_wrkbind(ctx, src, a.name, a.wrk_ro)
-    if ctx.dry_run:
-        return 0
-    b = {"rel": rel, "source": src}
-    where = ("at its own path and %s/%s" % (WRK_DIR, rel)) if live_bind_inplace(ctx, b) else "%s/%s" % (WRK_DIR, rel)
-    info("%s is %s in the sandboxes of profile %s (%s; %s running now, the others when they start)"
-         % (src, where, ctx.profile, "read-only" if a.wrk_ro else "read-write",
-            "%d" % n if n else "none"))
-    if not live_bind_inplace(ctx, b) and not a.name:
-        info("not at its own path: %s" % in_place_refusal(ctx, src))
-    for cname, why in problems:
-        warn("%s: %s" % (cname, why))
-    return 1 if problems else 0
+    b = worker_bind(ctx, worker, src, a.name, a.bind_ro, by="bind")
+    if b and not ctx.dry_run:
+        info("%s is %s in %s (%s) until `cwrap unbind` or the sandbox ends"
+             % (src, "at its own path" if b["dst"] == src else b["dst"], short_worker_name(ctx, worker[0]),
+                "read-only" if b["ro"] else "read-write"))
+        if b["dst"] != src and not a.name:
+            info("not at its own path: %s" % in_place_refusal(ctx, src))
+    return 0
 
 
-def cmd_wrkunbind(ctx):
+def cmd_unbind(ctx):
     a = ctx.args
-    active = {b["rel"]: b["source"] for b in read_live_binds(ctx)}
+    worker = find_worker(ctx, a.to)
+    binds = worker_binds(worker[1])
+    if not binds:
+        info("no live binds in %s" % short_worker_name(ctx, worker[0]))
+        return 0
     if a.all:
-        rels = sorted(active)
+        which = list(range(len(binds)))
     elif a.name:
-        rel = find_bind(ctx, a.name, active)
-        if rel is None:
-            raise CwrapError("%s is not bound (see: cwrap wrkbind)" % a.name)
-        rels = [rel]
+        k = find_binds(ctx, binds, a.name)
+        if k is None:
+            raise CwrapError("%s is not bound in %s (see: cwrap bind)" % (a.name, short_worker_name(ctx, worker[0])))
+        which = [k]
     else:
-        raise CwrapError("usage: cwrap wrkunbind NAME|/wrk/PATH|HOSTDIR | --all")
-    rc = 0
-    for rel in rels:
-        if podman_wrkunbind(ctx, rel):
-            if not ctx.dry_run:
-                info("unbound %s/%s" % (WRK_DIR, rel))
-        else:
-            rc = 1
-    return rc
+        which = [len(binds) - 1]                # the latest one
+    return 0 if worker_unbind(ctx, worker, which) else 1
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2439,8 +2524,7 @@ def visible_path(ctx, inst, path):
     present = container_mountpoints(ctx, int(inst["pid"]))
     cands = [(os.path.realpath(src), dst) for src, dst in inst.get("mounts", [])
              if os.path.realpath(src) != "/"]
-    for b in read_live_binds(ctx):
-        cands += [(os.path.realpath(b["source"]), t) for t in live_bind_targets(ctx, b)]
+    cands += [(b["src"], b["dst"]) for b in worker_binds(read_worker(ctx, inst["container"]))]
     best = None
     for s, inside in cands:
         # the deepest source; at its own path rather than under /wrk
@@ -2454,9 +2538,9 @@ def visible_path(ctx, inst, path):
     return None
 
 
-def make_visible(ctx, inst, path):
-    """Inside path for a host path; a directory the sandbox cannot see becomes a live bind (of all
-    sandboxes of the profile, at its own path when allowed)."""
+def make_visible(ctx, inst, path, by="code"):
+    """Inside path for a host path; a directory the desktop sandbox cannot see becomes a live bind
+    there (at its own path when allowed)."""
     rp = os.path.realpath(os.path.abspath(path))
     d = rp if os.path.isdir(rp) else os.path.dirname(rp)
     vp = visible_path(ctx, inst, rp)
@@ -2466,18 +2550,13 @@ def make_visible(ctx, inst, path):
         return vp
     if is_under(ctx.host.home, d):
         raise CwrapError("%s is your home or one of its parents; give a project directory instead" % d)
-    rel, problems, _ = podman_wrkbind(ctx, d, None, ro=False, quiet=True)
-    if ctx.dry_run:
+    b = worker_bind(ctx, (inst["container"], None), d, by=by)
+    if ctx.dry_run or b is None:
         return rp
-    mine = [p for c, p in problems if c == inst["container"]]
-    if mine:
-        raise CwrapError("cannot bind %s into the sandbox: %s" % (d, "; ".join(mine)))
-    if live_bind_inplace(ctx, {"rel": rel, "source": d}):
-        info("%s is bound into the sandbox at its own path (until `cwrap wrkunbind %s` or logout)" % (d, d))
-        return rp
-    wrk = WRK_DIR + "/" + rel + rp[len(d.rstrip("/")):]
-    info("%s is %s in the sandbox" % (rp, wrk))
-    return wrk
+    inside = b["dst"].rstrip("/") + rp[len(d.rstrip("/")):]
+    info("%s is bound into the GUI instance%s (until `cwrap unbind` or the instance ends)"
+         % (d, " at its own path" if b["dst"] == d else " as " + b["dst"]))
+    return inside
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2629,25 +2708,6 @@ def take_profile_lock(ctx):
     return fd
 
 
-def ensure_wrkbinds(ctx):
-    """Mount the [wrkbind] entries that are not mounted yet."""
-    entries = ctx.cfg.items("wrkbind")
-    if not entries:
-        return
-    active = {b["rel"]: b["source"] for b in read_live_binds(ctx)}
-    for name, value in entries:
-        if name in active:
-            continue
-        words = value.split()
-        if not words:
-            continue
-        ro = len(words) > 1 and words[-1].lower() == "ro"
-        try:
-            podman_wrkbind(ctx, expand_value(words[0], ctx.host), name, ro, quiet=True)
-        except CwrapError as exc:
-            warn("[wrkbind] %s: %s" % (name, exc))
-
-
 # never copied by [copy_from_host]: they hold credentials of the real account (the broad .config,
 # .local and .var stay allowed, so that e.g. .config/mc can be copied)
 COPY_REFUSED = [p for p in SENSITIVE_HOME_PATHS if p not in (".config", ".local", ".var")] + [
@@ -2788,7 +2848,6 @@ def prepare_session(ctx):
     if not ctx.dry_run:
         ctx.sbx.ensure()
         copy_from_host(ctx)
-        ensure_wrkbinds(ctx)
 
 
 def cmd_session(ctx, kind, prog_args):
@@ -2814,20 +2873,6 @@ def run_in_sandbox(ctx, prog, timeout=60):
         ctx._lockfd = take_profile_lock(ctx)    # held by this process until it exits
     ensure_forwarder(ctx, forward_plan(ctx)[1])
     return podman_run_once(ctx, prog, timeout, extra_env={"CWRAP_SKIP_INIT": "1"})
-
-
-def format_binds(binds, inplace_sources, indent=""):
-    """Lines for live binds ({path below /wrk: source}); inplace_sources: the sources that are also at
-    their own path."""
-    lines = []
-    for rel, source in sorted(binds.items(), key=lambda kv: kv[1]):
-        wrk = WRK_DIR + "/" + rel
-        if source in inplace_sources:
-            lines.append("%s[own+wrk] %s" % (indent, source))
-        else:
-            lines.append("%s[wrk]     %s%s" % (indent, wrk, "" if is_full_path_bind(rel, source)
-                                                else "   <- %s" % source))
-    return lines
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -4901,7 +4946,7 @@ def cmd_gui_session(ctx, kind, prog):
     mounts = [Mount(s, d, "rw", "instance") for s, d in inst.get("mounts", [])]
     m, chdir, start_dir = cwd_plan(ctx, mounts)
     if m is not None:
-        start_dir = make_visible(ctx, inst, m.src)
+        start_dir = make_visible(ctx, inst, m.src, by=kind + " --gui")
     argv = join_argv(ctx, inst, prog, join_env(ctx), start_dir=start_dir,
                      tty=sys.stdin.isatty() and sys.stdout.isatty())
     if ctx.dry_run:
@@ -5043,9 +5088,8 @@ def cmd_status(ctx):
     for prof in profiles:
         d = os.path.join(ctx.sbx.run_base, prof)
         active = lock_held(os.path.join(d, "active.lock"))
-        pbinds = read_live_binds(ctx, prof)
         relay = systemctl(ctx, "is-active", forward_unit(prof))[1].strip() == "active"
-        if not active and not pbinds and not relay:
+        if not active and not relay:
             continue
         shown += 1
         line = "profile %-12s" % prof
@@ -5073,11 +5117,13 @@ def cmd_status(ctx):
             print("  %s: %s" % (unit_names(prof)[1], usage))
         sessions = running_sessions(os.path.join(d, "sessions")) if (inst or active) else []
         if sessions:
-            print("  sandboxes now, with their own host directories (besides the live binds):")
+            print("  sandboxes now, with their host directories (own, then live binds #1, #2, ...):")
             for n, rec in sessions:
                 dirs = format_session_dirs(rec)
-                print("    %s%s" % (n, "" if dirs else ": none"))
-                for line in dirs:
+                binds = worker_binds(rec)
+                print("    %s%s%s" % (short_worker_name(ctx, n, prof), " (GUI instance)" if rec.get("kind") == "gui"
+                                      else "", "" if dirs or binds else ": none"))
+                for line in dirs + format_worker_binds(binds):
                     print("      " + line.rstrip())
         if relay:
             try:
@@ -5086,10 +5132,6 @@ def cmd_status(ctx):
                 spec = []
             print("  port forwarding (cwrap's relay): %s" % ", ".join(
                 "%d -> %s:%d" % (f["port"], f["host"], f["hport"]) for f in spec))
-        if pbinds:
-            inplace = {b["source"] for b in pbinds if live_bind_inplace(ctx, b)}
-            print("  live binds ([own+wrk]: also at the own path in every sandbox of the profile):")
-            print("\n".join(format_binds({b["rel"]: b["source"] for b in pbinds}, inplace, "    ")))
     if not shown:
         print("no sandbox running")
     return 0
@@ -5109,24 +5151,25 @@ commands:
   run CMD [ARGS...]       run a program in the sandbox
   claude [ARGS...]        Claude Code (installed into the sandbox home on first use)
   desktop [ARGS...]       Claude Desktop (in the profile's GUI instance, started on demand)
-  code [PATH...]          VS Code in the GUI instance (directories it cannot see yet are bound in
-                          live, at their own path; see wrkbind)
+  code [PATH...]          VS Code in the GUI instance (directories it cannot see yet are bound into
+                          it live, at their own path; see bind)
   browser [URL|--clipboard]
                           the sandbox's Firefox (for signing in: claude:// links reach Claude Desktop)
   stop [--all] [--force]  stop the GUI instance: its apps are asked to close, as when you close their
                           windows (they may ask whether to save); --force: at once, without questions
                           (when something is broken; unsaved work is lost)
-  status                  running sandboxes, GUI instances, memory use and live binds
+  status                  running sandboxes with their directories and live binds, memory use
                           (the GUI instance is the user service cwrap-PROFILE.service)
   keyring [status|password|reset]
                           the sandbox keyring that holds Claude Desktop's sign-in
-  wrkbind [DIR [NAME] [--ro]]
-                          show live binds, or make host DIR visible in the running sandboxes of the
-                          profile and in those started later: as /wrk/<full path of DIR> (with
-                          NAME: /wrk/NAME) and at its own path; until wrkunbind or logout.
-                          cwrap code DIR and shell --gui do this themselves
-  wrkunbind NAME|PATH|--all
-                          remove a live bind (NAME, /wrk/PATH or the host directory)
+  bind [--to SANDBOX] [DIR [NAME] [--ro]]
+                          show live binds, or make host DIR visible in one running sandbox: the
+                          GUI instance, or the one --to names (see cwrap status). At its own path
+                          (system directories: /wrk/<full path>; with NAME: /wrk/NAME), on top of
+                          what is there; until unbind or the sandbox ends. cwrap code DIR and
+                          shell --gui do this themselves
+  unbind [--to SANDBOX] [N|DIR|NAME|--all]
+                          remove the latest live bind, or the one given (number from cwrap bind)
   init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
   sync-config             copy the [copy_from_host] files (e.g. ~/.config/mc) from your real home
                           into the sandbox home again, overwriting
@@ -5159,6 +5202,7 @@ options (before the command; for run/claude put them before the command or end t
   --no-cwd                do not mount the current directory   --cwd-ro  mount it read-only
   --env KEY=VALUE         set a variable in the sandbox
   --force                 allow mounts that are normally refused
+  --cover-ro              bind read-write over read-only directories without asking
   --dry-run               show what would be done instead of doing it (shell/run/claude: print
                           the podman command)
 
@@ -5193,6 +5237,7 @@ def common_parser():
     p.add_argument("--config-layer", choices=["profile", "user", "all"])
     p.add_argument("--gui", action="store_true")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--cover-ro", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p
 
@@ -5228,6 +5273,7 @@ def split_argv(argv):
 
 def parse_args(argv):
     pre, cmd, cmd_opts, prog_args = split_argv(argv)
+    cmd = {"wrkbind": "bind", "wrkunbind": "unbind"}.get(cmd, cmd)      # the names before cwrap 0.3
     p = argparse.ArgumentParser(prog=PROG, parents=[common_parser()], add_help=False, allow_abbrev=False)
     p.add_argument("-h", "--help", action="store_true")
     if cmd == "shell":
@@ -5237,14 +5283,16 @@ def parse_args(argv):
     if cmd == "config":
         p.add_argument("action", nargs="?")
         p.add_argument("rest", nargs="*")
-    if cmd == "wrkbind":
+    if cmd == "bind":
         p.add_argument("src", nargs="?")
         p.add_argument("name", nargs="?")
-        # after `wrkbind`, --ro is a flag (read-only bind), not the global --ro PATH option
-        cmd_opts = ["--wrkbind-ro" if t == "--ro" else t for t in cmd_opts]
-        p.add_argument("--wrkbind-ro", dest="wrk_ro", action="store_true")
-    if cmd == "wrkunbind":
+        p.add_argument("--to")
+        # after `bind`, --ro is a flag (read-only bind), not the global --ro PATH option
+        cmd_opts = ["--bind-ro" if t == "--ro" else t for t in cmd_opts]
+        p.add_argument("--bind-ro", dest="bind_ro", action="store_true")
+    if cmd == "unbind":
         p.add_argument("name", nargs="?")
+        p.add_argument("--to")
         p.add_argument("--all", action="store_true")
     if cmd == "stop":
         p.add_argument("--all", action="store_true")
@@ -5349,10 +5397,10 @@ def main(argv=None):
             return cmd_doctor(ctx)
         if c == "config":
             return cmd_config(ctx)
-        if c == "wrkbind":
-            return cmd_wrkbind(ctx)
-        if c == "wrkunbind":
-            return cmd_wrkunbind(ctx)
+        if c == "bind":
+            return cmd_bind(ctx)
+        if c == "unbind":
+            return cmd_unbind(ctx)
         raise CwrapError("unknown command %s" % c)
     except CwrapError as exc:
         print(_c("1;31", PROG + ": error:") + " " + str(exc), file=sys.stderr)

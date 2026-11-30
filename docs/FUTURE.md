@@ -87,31 +87,8 @@ works too, with storage on tmpfs and single-id mode. Decide when there is a real
 - **Host notifications/portals:** an optional `xdg-dbus-proxy`.
 - **Shared Claude Code copy:** a pinned shared install instead of the per-user self-updating one.
 - **The bwrap runtime:** v0.2 (master) is the last release with both runtimes. It was removed on
-  the `podman-backend` branch (2026-11-30) before the changes below. A future bwrap runtime would
+  the `podman-backend` branch (2026-11-30), before live binds became per sandbox. A future bwrap runtime would
   be rebuilt on the helper/worker model (option B above), not revived from v0.2.
-
-## Next: live binds per worker (decided 2026-11-30, on `podman-backend`)
-
-Today (v0.2) live binds belong to the whole profile and last until `cwrap wrkunbind` or logout, so
-a directory opened once with `cwrap code` stays in every later sandbox of the profile, and binding
-its parent later is refused ("would nest"). The decision:
-
-- **Per worker:** a worker is one container: each `shell`/`run`/`claude` session, and the GUI
-  desktop container for all GUI apps. `cwrap code DIR` binds into the GUI worker; `cwrap wrkbind`
-  too, or into a session named with an option. Binds die with the worker. `[wrkbind]` config
-  entries become start-up mounts of every worker.
-- **Stacked, never merged or reordered:** each bind is its own mount on top of what is there, so
-  `cwrap wrkunbind` (no argument) undoes the last one, e.g. a parent bound by mistake. The state
-  is always the replay of the remaining binds in order; removing a lower bind re-injects later
-  binds nested inside it (the kernel detaches them with it).
-- **Read-only covered by read-write:** warn and ask y/N on a terminal; an error otherwise (also a
-  menu launch, shown as a dialog), unless an override option is given. Read-write covered by
-  read-only: a warning. Any bind that covers earlier ones prints a line naming them.
-- **Listing:** `cwrap status`/`cwrap wrkbind` show each worker's numbered stack with mode and what
-  made each bind; `cwrap wrkunbind N|DIR` removes a specific one.
-- **One mount per bind:** at the directory's own path when allowed, else under `/wrk` (system
-  directories, overlaps with cwrap's storage, named binds). The extra `/wrk` view of ordinary
-  directories was only there to match the bwrap runtime.
-- **If bwrap comes back:** per-worker binds there need injection instead of bindfs: enter the
-  worker's outer user namespace, unshare a mount namespace (a copy of the host's, owned by it) to
-  `open_tree` the host directory, then `move_mount` it into the worker. Untested.
+  Its live binds would need injection instead of bindfs: enter the worker's outer user
+  namespace, unshare a mount namespace (a copy of the host's, owned by it) to `open_tree` the host
+  directory, then `move_mount` it into the worker. Untested.

@@ -201,7 +201,6 @@ cleanup() {
     if [ "$(systemctl --user is-active cwrap-verify.service 2>/dev/null)" = active ]; then
         cw stop --force >/dev/null 2>&1
     fi
-    cw wrkunbind --all >/dev/null 2>&1
     systemctl --user stop cwrap-verify-forward.service >/dev/null 2>&1
     [ -n "${listeners}" ] && kill ${listeners} 2>/dev/null
     diagnostics "${orig_args[@]+"${orig_args[@]}"}" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >> "${log}"
@@ -332,38 +331,64 @@ esac
 
 # --- live binds -------------------------------------------------------------------------------------------
 section "live binds"
-# injected into the running containers: nothing mounted on the host. A directory
-# gets its own path too unless it is in a system directory (e.g. a scratch dir under /var/tmp)
-cw --no-cwd run sh -c "for i in \$(seq 50); do [ -e '/wrk${T}/live/hello' ] && break; sleep 0.2; done; sleep 0.5
-    [ -e '/wrk${T}/live/hello' ] || exit 1; [ -e '${T}/live/hello' ] && echo own; exit 0" \
-    >"${T}/waiter.out" 2>/dev/null &
-waiter=$!
-sleep 1
-cw wrkbind "${T}/live" >/dev/null 2>&1
-own=no
-cw wrkbind 2>/dev/null | grep -q "\[own+wrk\] ${T}/live\$" && own=yes
-if wait "${waiter}"; then
-    if [ "${own}" = yes ] && grep -qx own "${T}/waiter.out"; then
-        ok "cwrap wrkbind: a directory appears in an already running sandbox, at /wrk/<path> and its own path"
-    elif [ "${own}" = yes ]; then
-        bad "cwrap wrkbind: the directory appeared under /wrk, but not at its own path"
-    else
-        ok "cwrap wrkbind: a directory appears in an already running sandbox at /wrk/<path> (${T} is in a system directory: no own path)"
-    fi
+# a directory added to one running sandbox (a worker), injected into it: nothing mounted on the
+# host. It is at its own path unless that is in a system directory (e.g. a scratch dir under
+# /var/tmp): then under /wrk
+cw --no-cwd run sleep 600 >/dev/null 2>&1 &
+keeper=$!
+wk=""
+for _ in $(seq 60); do
+    wk="$(cw status 2>/dev/null | sed -n 's/^    \(run-[0-9a-f]*\)\(: none\)\{0,1\}$/\1/p' | head -1)"
+    [ -n "${wk}" ] && break; sleep 0.5
+done
+ctr="cwrap-verify-${wk}"
+pexec() { podman exec "${ctr}" sh -c "$1" >/dev/null 2>&1; }
+topdst() {   # where bind number $1 of the worker is inside
+    cw bind 2>/dev/null | awk -v n="#$1" '$1 == n { print ($2 == "read-only") ? $3 : $2 }'
+}
+mkdir -p "${T}/stack/a/task1"; echo task > "${T}/stack/a/task1/f"
+if [ -z "${wk}" ]; then
+    bad "no running sandbox to bind into (cwrap status shows none)"
 else
-    bad "cwrap wrkbind: the directory did not appear in the running sandbox"
+    cw bind --to "${wk}" "${T}/live" </dev/null >/dev/null 2>&1
+    P="$(topdst 1)"; own=no; [ "${P}" = "${T}/live" ] && own=yes
+    if [ -n "${P}" ] && pexec "cat '${P}/hello'"; then
+        ok "cwrap bind: a directory appears in a running sandbox ($([ "${own}" = yes ] && echo "at its own path" || echo "as ${P}: ${T} is in a system directory"))"
+    else
+        bad "cwrap bind: the directory did not appear in the running sandbox (${P:-not listed})"
+    fi
+    grep -q "${T}/live" /proc/self/mountinfo && bad "a live bind is mounted on the host" || ok "nothing mounted on the host for live binds"
+    cw status 2>/dev/null | grep -A5 "^    ${wk}\$" | grep -q "#1 .*${T}/live" && ok "cwrap status lists it under that sandbox" ||
+        bad "cwrap status: $(cw status 2>&1 | grep -A5 "${wk}")"
+    check "another sandbox does not get it" inside sh -c "! test -e '${P}/hello'"
+    cw bind --to "${wk}" --ro "${T}/live2" </dev/null >/dev/null 2>&1
+    P2="$(topdst 2)"
+    check "a --ro live bind is read-only" pexec "test -e '${P2}/hello' && ! touch '${P2}/x'"
+    check "/wrk is read-only inside" pexec '! touch /wrk/x'
+    # stacking: a read-write parent over a read-only bind, then taken off again
+    cw bind --to "${wk}" --ro "${T}/stack/a/task1" </dev/null >/dev/null 2>&1
+    T1="$(topdst 3)"
+    out="$(cw bind --to "${wk}" "${T}/stack/a" </dev/null 2>&1)"
+    case "${out}" in *--cover-ro*) ok "read-write over a read-only bind is refused without a terminal" ;;
+                     *) bad "read-write over read-only, no terminal: ${out}" ;; esac
+    cw --cover-ro bind --to "${wk}" "${T}/stack/a" </dev/null >/dev/null 2>&1
+    check "with --cover-ro the parent is stacked on top (task1 writable)" pexec "touch '${T1}/w1'"
+    cw unbind --to "${wk}" </dev/null >/dev/null 2>&1
+    check "cwrap unbind takes the latest off (task1 read-only again)" pexec "test -e '${T1}/f' && ! touch '${T1}/w2'"
+    cw --cover-ro bind --to "${wk}" "${T}/stack/a" </dev/null >/dev/null 2>&1
+    cw unbind --to "${wk}" 3 </dev/null >/dev/null 2>&1
+    if pexec "touch '${T1}/w3'" && [ "$(topdst 3)" = "$(dirname "${T1}")" ]; then
+        ok "unbinding a lower bind keeps the later one over it (#4 became #3)"
+    else
+        bad "after unbinding #3: $(cw bind 2>&1 | tr '\n' ' ')"
+    fi
+    cw unbind --to "${wk}" --all </dev/null >/dev/null 2>&1
+    [ -z "$(cw bind 2>/dev/null | grep '#')" ] && ! pexec "test -e '${P}/hello'" &&
+        ok "cwrap unbind --all" || bad "binds left after unbind --all: $(cw bind 2>&1 | tr '\n' ' ')"
+    out="$(cw wrkbind --to "${wk}" "${T}/live" </dev/null 2>&1; cw wrkunbind --to "${wk}" </dev/null 2>&1)"
+    [ -z "$(cw bind 2>/dev/null | grep '#')" ] && ok "the old names wrkbind and wrkunbind still work" || bad "wrkbind/wrkunbind: ${out}"
 fi
-grep -q "${T}/live" /proc/self/mountinfo && bad "a live bind is mounted on the host" || ok "nothing mounted on the host for live binds"
-label="$([ "${own}" = yes ] && echo "\[own+wrk\] ${T}/live" || echo "\[wrk\] *\/wrk${T}/live")"
-cw status 2>/dev/null | grep -q "${label}\$" && ok "cwrap status lists it as $(echo "${label}" | cut -d' ' -f1 | tr -d '\\')" ||
-    bad "cwrap status: $(cw status 2>&1 | grep live)"
-owncheck() { [ "${own}" = yes ] && echo "$1" || echo true; }
-check "a sandbox started later gets it too" inside sh -c "cat '/wrk${T}/live/hello' && $(owncheck "cat '${T}/live/hello'")"
-cw wrkbind --ro "${T}/live2" >/dev/null 2>&1
-check "a --ro live bind is read-only" inside sh -c "test -e '/wrk${T}/live2/hello' && ! touch '/wrk${T}/live2/x' 2>/dev/null && $(owncheck "! touch '${T}/live2/x' 2>/dev/null")"
-check "/wrk is read-only inside" inside sh -c '! touch /wrk/x 2>/dev/null'
-cw wrkunbind --all >/dev/null 2>&1
-[ -z "$(cw wrkbind 2>/dev/null | grep '\[wrk\]\|\[own+wrk\]')" ] && ok "cwrap wrkunbind --all" || bad "binds left after wrkunbind --all"
+podman kill "${ctr}" >/dev/null 2>&1; wait "${keeper}" 2>/dev/null
 
 # --- port forwarding ([forward]) --------------------------------------------------------------
 fwd=no
@@ -492,6 +517,12 @@ if [ "${gui}" = yes ]; then
             out="$(cd "${T}/live2" && cw --gui run sh -c 'pwd; cat hello' 2>/dev/null)"
             [ "${out}" = "$(printf '%s\nlive bind 2' "${T}/live2")" ] &&
                 ok "a directory joins the running GUI instance at its own path" || bad "directory not at its own path in the GUI instance: ${out}"
+            # (earlier --gui runs of this script bound their own current directory before it)
+            cw bind 2>/dev/null | grep -A9 '^gui-' | grep -q "#[0-9]* .*${T}/live2  (run --gui)" &&
+                ok "it is a live bind of the GUI instance's sandbox" || bad "GUI binds: $(cw bind 2>&1 | tr '\n' ' ')"
+            cw unbind </dev/null >/dev/null 2>&1
+            ! cw bind 2>/dev/null | grep -q "${T}/live2" && ok "cwrap unbind (no --to): the GUI instance's latest bind" ||
+                bad "GUI binds after unbind: $(cw bind 2>&1 | tr '\n' ' ')"
         fi
         if cw stop >/dev/null 2>&1 && [ "$(systemctl --user is-active cwrap-verify.service)" != active ]; then
             ok "cwrap stop ends the GUI instance"

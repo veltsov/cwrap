@@ -557,17 +557,16 @@ class PodmanGuiTest(PodmanTest):
     def test_visible_path_prefers_own_path(self):
         proj = self.mkdir("proj")
         ctx = self.pctx(argv=("shell",))
-        cw.write_live_binds(ctx, [{"rel": proj.lstrip("/"), "source": proj, "ro": False}])
-        orig = cw.SYSTEM_DIRS
-        cw.SYSTEM_DIRS = tuple(d for d in orig if d != "/tmp")
-        self.addCleanup(setattr, cw, "SYSTEM_DIRS", orig)
+        os.makedirs(cw.podman_sessions_dir(ctx), exist_ok=True)
+        cw.write_state(cw.worker_record_path(ctx, "c"), json.dumps({"binds": [
+            {"src": proj, "dst": "/wrk/named", "ro": False}, {"src": proj, "dst": proj, "ro": False}]}))
         inst = {"runtime": "podman", "container": "c", "pid": 1, "mounts": []}
-        mp = {"/wrk" + proj, proj}
+        mp = {"/wrk/named", proj}
         with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: mp):
             self.assertEqual(cw.visible_path(ctx, inst, os.path.join(proj, "f")), proj + "/f")
-            mp.discard(proj)                    # bound by name only, or unbound at its own path
-            self.assertEqual(cw.visible_path(ctx, inst, proj), "/wrk" + proj)
-            mp.clear()                          # unbound since the start
+            mp.discard(proj)                    # its own path gone: the named one
+            self.assertEqual(cw.visible_path(ctx, inst, proj), "/wrk/named")
+            mp.clear()
             self.assertIsNone(cw.visible_path(ctx, inst, proj))
             self.assertEqual(cw.visible_path(ctx, inst, "/usr/bin/env"), "/usr/bin/env")
 
@@ -655,7 +654,7 @@ class PodmanGuiTest(PodmanTest):
 
 
 class PodmanLiveBindTest(PodmanTest):
-    """Live binds with runtime podman: a list in the run dir, mounts at session start, injection."""
+    """Live binds: a stack per worker (one running container), each bind one injected mount."""
 
     def setUp(self):
         super().setUp()
@@ -664,114 +663,157 @@ class PodmanLiveBindTest(PodmanTest):
         orig = cw.SYSTEM_DIRS
         cw.SYSTEM_DIRS = tuple(d for d in orig if d != "/tmp")
         self.addCleanup(setattr, cw, "SYSTEM_DIRS", orig)
+        for name, value in (("container_pid", lambda c, n: 4242), ("read_instance", lambda c, p=None: None)):
+            patcher = unittest.mock.patch.object(cw, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def pctx(self, *a, **kw):
-        kw.setdefault("argv", ("shell",))     # not --dry-run: the bind list is really written
+        kw.setdefault("argv", ("shell",))     # not --dry-run: the stack is really written
         ctx = super().pctx(*a, **kw)
-        calls = ctx.host.__dict__.setdefault("podman_calls", [])
-        real_run = ctx.host.run
+        ctx.jobs = []
 
         def run(argv, timeout=60, input_text=None):
-            if argv and argv[0] == "podman":
-                calls.append((list(argv), input_text))
-                return 0, "", ""                # no running containers
-            return real_run(argv, timeout, input_text)
+            if argv[:2] == ["podman", "unshare"]:
+                jobs = json.loads(input_text)["jobs"]
+                ctx.jobs.append(jobs)
+                return 0, json.dumps([{"ok": True}] * len(jobs)), ""
+            return 0, "", ""
         ctx.host.run = run
         return ctx
 
-    def test_bind_list_and_session_mounts(self):
-        proj = self.mkdir("realhome", "proj")
+    def worker(self, ctx, dirs=(), name="cwrap-default-shell-abc123"):
+        os.makedirs(cw.podman_sessions_dir(ctx), exist_ok=True)
+        cw.write_state(cw.worker_record_path(ctx, name),
+                       json.dumps({"kind": "shell", "dirs": [list(d) for d in dirs], "binds": []}))
+        return (name, cw.read_worker(ctx, name))
+
+    def stack(self, ctx, w):
+        return [(b["dst"], b["src"], b["ro"]) for b in cw.worker_binds(cw.read_worker(ctx, w[0]))]
+
+    def test_session_start_has_config_binds_only(self):
         data = self.mkdir("data")
-        ctx = self.pctx()
-        rel, problems, n = cw.podman_wrkbind(ctx, proj, None, False)
-        self.assertEqual((rel, problems, n), (proj.lstrip("/"), [], 0))
-        cw.podman_wrkbind(ctx, data, "d", True)
-        self.assertEqual([b["rel"] for b in cw.read_live_binds(ctx)], [proj.lstrip("/"), "d"])
+        ctx = self.pctx(ini="[wrkbind]\nd = %s ro\nbad/name = %s\n" % (data, data))
         argv, info = self.build(ctx)
         mounts = " ".join(self.opt_values(argv, "--mount"))
-        self.assertIn("source=%s,destination=/wrk%s" % (proj, proj), mounts)
-        self.assertIn("source=%s,destination=%s" % (proj, proj), mounts)       # at its own path
         self.assertIn("source=%s,destination=/wrk/d,ro=true" % data, mounts)
-        self.assertNotIn("destination=/wrk,", mounts)                          # no bindfs directory
+        self.assertNotIn("bad", mounts)
         self.assertIn("/wrk", info["skeleton"]["dirs"])
-        self.assertNotIn(proj, [m.dst for m in info["own_mounts"]])
+        self.assertIn("/wrk/d", [m.dst for m in info["own_mounts"]])
+
+    def test_bind_targets_and_stack(self):
+        a = self.mkdir("work", "a")
+        task = self.mkdir("work", "a", "task1")
+        ctx = self.pctx()
+        w = self.worker(ctx)
+        cw.worker_bind(ctx, w, task)
+        cw.worker_bind(ctx, w, a)                                   # the parent: stacked on top
+        cw.worker_bind(ctx, w, a, name="named", ro=True)
+        cw.worker_bind(ctx, w, "/usr/share", ro=True)               # a system directory: under /wrk
+        self.assertEqual(self.stack(ctx, w), [(task, task, False), (a, a, False), ("/wrk/named", a, True),
+                                              ("/wrk/usr/share", "/usr/share", True)])
+        self.assertEqual([j[0]["op"] for j in ctx.jobs], ["bind"] * 4)
+        self.assertEqual(ctx.jobs[1], [{"op": "bind", "pid": 4242, "src": a, "dst": a, "ro": False}])
+        self.assertIsNone(cw.worker_bind(ctx, w, a))                # the same again: nothing to do
+        self.assertEqual(len(ctx.jobs), 4)
+        with self.assertRaises(cw.CwrapError):
+            cw.worker_bind(ctx, w, os.path.join(ctx.host.home, ".ssh"))
+        with self.assertRaises(cw.CwrapError):
+            cw.worker_bind(ctx, w, a, name="no/slash")
+
+    def test_read_write_over_read_only_asks(self):
+        a = self.mkdir("work", "a")
+        ro_dir = self.mkdir("work", "a", "ro")
+        ctx = self.pctx()
+        w = self.worker(ctx, dirs=[(ro_dir, ro_dir, "ro", "[mounts] in cwrap.ini")])
+        with unittest.mock.patch.object(cw, "ask_yes", lambda q: None):        # no terminal
+            with self.assertRaisesRegex(cw.CwrapError, "--cover-ro"):
+                cw.worker_bind(ctx, w, a)
+        with unittest.mock.patch.object(cw, "ask_yes", lambda q: False):
+            with self.assertRaisesRegex(cw.CwrapError, "not bound"):
+                cw.worker_bind(ctx, w, a)
+        self.assertEqual(ctx.jobs, [])
+        cw.worker_bind(ctx, w, a, ro=True)                          # read-only over read-only: fine
+        with unittest.mock.patch.object(cw, "ask_yes", lambda q: True):
+            cw.worker_bind(ctx, w, a)                               # covers the own one and #1
+        ctx.args.cover_ro = True
+        b = self.mkdir("work", "b")
+        cw.worker_bind(ctx, w, b, ro=True)
+        cw.worker_bind(ctx, w, self.mkdir("work"))                  # over the read-only #3: allowed now
+        self.assertEqual(len(self.stack(ctx, w)), 4)
+
+    def test_unbind_plan(self):
+        binds = [{"dst": d} for d in ("/a/b", "/c", "/a", "/a/b/x", "/d")]
+        self.assertEqual(cw.unbind_plan(binds, 0), [0, 2, 3])       # /a covers it, /a/b/x is inside
+        self.assertEqual(cw.unbind_plan(binds, 1), [1])
+        self.assertEqual(cw.unbind_plan(binds, 2), [2, 3])
+        self.assertEqual(cw.unbind_plan(binds, 4), [4])
+
+    def test_unbind_takes_off_and_puts_back(self):
+        a = self.mkdir("work", "a")
+        b = self.mkdir("work", "a", "b")
+        c = self.mkdir("work", "c")
+        ctx = self.pctx()
+        w = self.worker(ctx)
+        for d in (b, c, a):
+            cw.worker_bind(ctx, w, d)
+        ctx.jobs.clear()
+        self.assertTrue(cw.worker_unbind(ctx, w, [0]))              # b, under the later a
+        self.assertEqual([(j["op"], j["dst"]) for j in ctx.jobs[0]], [("unbind", a), ("unbind", b), ("bind", a)])
+        self.assertEqual(self.stack(ctx, w), [(c, c, False), (a, a, False)])
+        ctx.jobs.clear()
+        self.assertTrue(cw.worker_unbind(ctx, w, [0, 1]))           # --all
+        self.assertEqual([(j["op"], j["dst"]) for j in ctx.jobs[0]], [("unbind", a), ("unbind", c)])
+        self.assertEqual(self.stack(ctx, w), [])
+
+    def test_find_binds(self):
+        a = self.mkdir("work", "a")
+        binds = [{"src": a, "dst": a}, {"src": a, "dst": "/wrk/named"}, {"src": "/usr/share", "dst": "/wrk/usr/share"}]
+        ctx = self.pctx()
+        self.assertEqual(cw.find_binds(ctx, binds, "2"), 1)
+        self.assertIsNone(cw.find_binds(ctx, binds, "4"))
+        self.assertEqual(cw.find_binds(ctx, binds, "named"), 1)
+        self.assertEqual(cw.find_binds(ctx, binds, "/wrk/usr/share"), 2)
+        self.assertEqual(cw.find_binds(ctx, binds, "/usr/share"), 2)
+        self.assertEqual(cw.find_binds(ctx, binds, a), 1)           # the latest that matches
+        self.assertIsNone(cw.find_binds(ctx, binds, "/nowhere"))
 
     def test_make_visible(self):
         proj = self.mkdir("work", "proj")
         f = os.path.join(proj, "a.py")
         open(f, "w").close()
         ctx = self.pctx()
+        w = self.worker(ctx, name="c")
         inst = {"runtime": "podman", "container": "c", "pid": 1, "mounts": []}
         with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: set()):
             self.assertEqual(cw.make_visible(ctx, inst, f), f)             # bound at its own path
-            self.assertEqual([(b["rel"], b["source"]) for b in cw.read_live_binds(ctx)],
-                             [(proj.lstrip("/"), proj)])
+            self.assertEqual(self.stack(ctx, w), [(proj, proj, False)])
+            self.assertEqual(cw.worker_binds(cw.read_worker(ctx, "c"))[0]["by"], "code")
             with self.assertRaises(cw.CwrapError):
                 cw.make_visible(ctx, inst, os.path.dirname(ctx.host.home))   # a parent of the home
-        # visible already: no new bind
-        with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: {proj, "/wrk" + proj}):
-            self.assertEqual(cw.make_visible(ctx, inst, f), f)
-        self.assertEqual(len(cw.read_live_binds(ctx)), 1)
+        with unittest.mock.patch.object(cw, "container_mountpoints", lambda c, pid: {proj}):
+            self.assertEqual(cw.make_visible(ctx, inst, f), f)           # visible: no new bind
+        self.assertEqual(len(self.stack(ctx, w)), 1)
 
-    def test_session_cwd_wins_over_live_bind(self):
-        proj = self.mkdir("realhome", "proj")
-        ctx = self.pctx(cwd=proj)
-        cw.podman_wrkbind(ctx, proj, None, True)
-        argv, info = self.build(ctx)
-        mine = [a for a in self.opt_values(argv, "--mount") if a.endswith("destination=%s" % proj)
-                or a.endswith("destination=%s,ro=true" % proj)]
-        self.assertEqual(mine, ["type=bind,source=%s,destination=%s" % (proj, proj)])    # rw: the cwd
-        self.assertIn(proj, [m.dst for m in info["own_mounts"]])
-
-    def test_conflicts(self):
-        a, b = self.mkdir("realhome", "a"), self.mkdir("realhome", "a", "b")
+    def test_find_worker(self):
         ctx = self.pctx()
-        cw.podman_wrkbind(ctx, a, None, False)
-        self.assertEqual(cw.podman_wrkbind(ctx, a, None, False)[0], a.lstrip("/"))    # again: no-op
-        with self.assertRaises(cw.CwrapError):
-            cw.podman_wrkbind(ctx, b, None, False)               # nests with the first
-        with self.assertRaises(cw.CwrapError):
-            cw.podman_wrkbind(ctx, a, None, True)                # same place, other mode
-        with self.assertRaises(cw.CwrapError):
-            cw.podman_wrkbind(ctx, os.path.join(ctx.host.home, ".ssh"), None, False)
+        self.worker(ctx, name="cwrap-default-shell-abc123")
+        self.worker(ctx, name="cwrap-default-run-def456")
+        with unittest.mock.patch.object(cw, "lock_held", lambda p: True):
+            for to in ("shell-abc123", "cwrap-default-shell-abc123", "abc123"):
+                self.assertEqual(cw.find_worker(ctx, to)[0], "cwrap-default-shell-abc123")
+            with self.assertRaisesRegex(cw.CwrapError, "running: run-def456, shell-abc123"):
+                cw.find_worker(ctx, "nope")
+            with self.assertRaisesRegex(cw.CwrapError, "no GUI instance"):
+                cw.find_worker(ctx)
+        with unittest.mock.patch.object(cw, "read_instance", lambda c, p=None: {"container": "cwrap-default-gui-1"}):
+            self.assertEqual(cw.find_worker(ctx)[0], "cwrap-default-gui-1")
 
-    def test_unbind_and_find(self):
-        proj = self.mkdir("realhome", "proj")
-        ctx = self.pctx()
-        cw.podman_wrkbind(ctx, proj, "byname", False)
-        cw.podman_wrkbind(ctx, proj, None, False)
-        active = {b["rel"]: b["source"] for b in cw.read_live_binds(ctx)}
-        self.assertEqual(cw.find_bind(ctx, proj, active), proj.lstrip("/"))   # full path preferred
-        self.assertEqual(cw.find_bind(ctx, "byname", active), "byname")
-        self.assertTrue(cw.podman_wrkunbind(ctx, proj.lstrip("/")))
-        self.assertEqual([b["rel"] for b in cw.read_live_binds(ctx)], ["byname"])
-        with self.assertRaises(cw.CwrapError):
-            cw.podman_wrkunbind(ctx, proj.lstrip("/"))
-
-    def test_injection_jobs(self):
-        proj = self.mkdir("realhome", "proj")
-        ctx = self.pctx()
-        sent = []
-        ctx.host.read_file = lambda path, _r=ctx.host.read_file: (
-            "1 0 0:1 / %s rw - ext4 /dev/x rw\n" % proj if path == "/proc/4242/mountinfo" else _r(path))
-
-        def run(argv, timeout=60, input_text=None):
-            if argv[:2] == ["podman", "ps"]:
-                return 0, "c1 c2\n", ""
-            if argv[:2] == ["podman", "inspect"]:
-                return 0, "c1 4242\nc2 4343\n", ""
-            if argv[:2] == ["podman", "unshare"]:
-                jobs = json.loads(input_text)["jobs"]
-                sent.extend(jobs)
-                return 0, json.dumps([{"ok": True}] * len(jobs)), ""
-            return 0, "", ""
-        ctx.host.run = run
-        _, problems, n = cw.podman_wrkbind(ctx, proj, None, False)
-        self.assertEqual((problems, n), ([], 2))
-        targets = sorted((j["pid"], j["dst"]) for j in sent)
-        # c1 already has a mount at the own path (its current directory): only /wrk there
-        self.assertEqual(targets, [(4242, "/wrk" + proj), (4343, proj), (4343, "/wrk" + proj)])
-        self.assertTrue(all(j["op"] == "bind" and j["src"] == proj for j in sent))
+    def test_format(self):
+        binds = [{"src": "/p", "dst": "/p", "ro": False, "by": "code"},
+                 {"src": "/usr/share", "dst": "/wrk/usr/share", "ro": True, "by": "bind"}]
+        self.assertEqual([l.split() for l in cw.format_worker_binds(binds)],
+                         [["#1", "/p", "(code)"], ["#2", "read-only", "/wrk/usr/share", "<-", "/usr/share", "(bind)"]])
 
 
 class SessionRecordTest(Base):
@@ -1201,7 +1243,7 @@ class GuiTest(Base):
     def test_visible_path(self):
         ctx = self.ctx()
         data = self.mkdir("data", "sub")
-        inst = {"pid": 4242, "mounts": [[os.path.join(self.tmp, "data"), "/d"]]}
+        inst = {"pid": 4242, "container": "c", "mounts": [[os.path.join(self.tmp, "data"), "/d"]]}
         ctx.host._files["/proc/4242/mountinfo"] = "8 1 0:9 / /d rw - ext4 /dev/x rw\n"
         self.assertEqual(cw.visible_path(ctx, inst, data), "/d/sub")
         inside_home = self.mkdir("sbx", "default", "home", "wrk")
@@ -1444,9 +1486,15 @@ class ArgParseTest(unittest.TestCase):
                          ([], "run", ["--net", "none"], ["curl", "x"]))
         self.assertEqual(cw.split_argv(["--profile", "run", "shell"]), (["--profile", "run"], "shell", [], []))
 
-    def test_wrkbind_ro_flag(self):
-        a = cw.parse_args(["wrkbind", "/x", "name", "--ro"])
-        self.assertEqual((a.src, a.name, a.wrk_ro, a.ro), ("/x", "name", True, None))
+    def test_bind_args(self):
+        a = cw.parse_args(["bind", "/x", "name", "--ro", "--to", "shell-1"])
+        self.assertEqual((a.cmd, a.src, a.name, a.bind_ro, a.ro, a.to), ("bind", "/x", "name", True, None, "shell-1"))
+        a = cw.parse_args(["--cover-ro", "wrkbind", "/x"])                  # the old name
+        self.assertEqual((a.cmd, a.src, a.bind_ro, a.cover_ro), ("bind", "/x", False, True))
+        a = cw.parse_args(["wrkunbind", "--all"])
+        self.assertEqual((a.cmd, a.all, a.name, a.to), ("unbind", True, None, None))
+        a = cw.parse_args(["unbind", "2", "--to", "abc"])
+        self.assertEqual((a.name, a.to), ("2", "abc"))
         a = cw.parse_args(["--ro", "/data", "shell"])
         self.assertEqual(a.ro, ["/data"])
 
@@ -1574,15 +1622,6 @@ class InstallTest(Base):
         ctx.args.action = "remove"
         cw.cmd_menu(ctx)
         self.assertFalse(any(n.endswith(".desktop") for n in os.listdir(apps)))
-
-
-class FormatBindsTest(Base):
-    def test_format_binds(self):
-        binds = {"home/a/proj": "/home/a/proj", "var/tmp/x": "/var/tmp/x", "papers": "/home/a/Docs/papers"}
-        self.assertEqual(cw.format_binds(binds, {"/home/a/proj"}), [
-            "[wrk]     /wrk/papers   <- /home/a/Docs/papers",
-            "[own+wrk] /home/a/proj",
-            "[wrk]     /wrk/var/tmp/x"])
 
 
 class ConfigSetTest(Base):

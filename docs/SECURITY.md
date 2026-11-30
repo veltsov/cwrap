@@ -212,12 +212,13 @@ cwrap therefore never follows such links when it works in these places:
 
 ## How live binds stay safe
 
-`cwrap wrkbind` and `cwrap code DIR` add directories to running sandboxes. The design avoids
+`cwrap bind` and `cwrap code DIR` add directories to a running sandbox. The design avoids
 giving the sandbox influence over where things are mounted on the host.
 
 Nothing is mounted on the host.
 
-- The bind is added to every running container of the profile. cwrap runs `lib/host/nsmount.py`
+- The bind is added to one running container: the GUI instance's, or the one named. Other
+  sandboxes of the profile, running or started later, do not get it. cwrap runs `lib/host/nsmount.py`
   through `podman unshare`, as root of podman's rootless user namespace. That namespace owns the
   containers' namespaces, so it may mount in them, and nowhere on the host.
 - The helper takes a detached copy of the host directory with `open_tree` before it enters any
@@ -226,8 +227,11 @@ Nothing is mounted on the host.
   at a time without following symbolic links, so a planted link is refused. It attaches the copy
   with `move_mount` to the opened directory itself, so the path cannot be swapped in between.
 - `/wrk` is read-only for the sandbox user.
-- The binds are listed in the host-only run directory. Containers started later get them when they
-  start. `cwrap wrkunbind` detaches them inside the containers, and they end with the containers.
+- Each bind is mounted on top of what is there. A read-write bind over read-only directories of
+  that sandbox (configured `[mounts]`, earlier read-only binds) needs a yes on the terminal or
+  `--cover-ro`; it is never made silently.
+- The binds are listed in the container's record in the host-only run directory. `cwrap unbind`
+  detaches them inside the container, and they end with the container.
 
 ## Reporting
 
