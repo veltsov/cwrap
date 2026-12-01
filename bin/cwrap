@@ -1475,8 +1475,13 @@ def native_overlay_works(ctx, dirpath):
 
 
 def storage_needs_fuse(ctx, graphroot):
-    """True if podman's storage in graphroot needs fuse-overlayfs: the kernel refuses overlay
-    mounts of normal users there (probed), or, without a working podman to ask, kernel < 5.13."""
+    """True if podman's storage in graphroot needs fuse-overlayfs: podman older than 4 (installed, or
+    the one the distribution release ships: Ubuntu 22.04's 3.4, whose rootless overlay without it
+    failed on IT's computers), the kernel refuses overlay mounts of normal users there (probed),
+    or, without a working podman to ask, kernel < 5.13."""
+    pv = expected_podman_version(ctx)
+    if pv and version_tuple(pv) < (4,):
+        return True
     parent = nearest_existing(graphroot)
     if not os.access(parent, os.W_OK):
         parent = None
@@ -1505,8 +1510,9 @@ def cmd_storage(ctx):
     plan = podman_storage_plan(ctx)
     fuse = plan["state"] == "create" and storage_needs_fuse(ctx, plan["graphroot"])
     if action == "plan":
-        print("state=%s\ngraphroot=%s\nfuse=%s\nmessage=%s"
-              % (plan["state"], plan["graphroot"], "yes" if fuse else "no", plan["message"]))
+        pv = expected_podman_version(ctx)
+        print("state=%s\ngraphroot=%s\nfuse=%s\npodman=%s\nmessage=%s"
+              % (plan["state"], plan["graphroot"], "yes" if fuse else "no", pv or "recent", plan["message"]))
         return 0
     if action != "write":
         raise CwrapError("usage: cwrap _storage [plan|write]")
@@ -3689,10 +3695,51 @@ def firefox_path(ctx):
 RPM_PACKAGES = {"libsecret-tools": "libsecret"}
 
 
+def os_release(host):
+    """The fields of /etc/os-release (CWRAP_TEST_OS_RELEASE: another file, for tests)."""
+    text = host.read_file(os.environ.get("CWRAP_TEST_OS_RELEASE") or "/etc/os-release") or ""
+    res = {}
+    for line in text.splitlines():
+        m = re.match(r'^([A-Z_]+)=(.*)$', line.strip())
+        if m:
+            res[m.group(1)] = m.group(2).strip().strip('"\'')
+    return res
+
+
 def os_rpm(host):
     """Fedora, RHEL or a clone (Rocky, Alma): rpm package names."""
-    text = host.read_file("/etc/os-release") or ""
-    return bool(re.search(r'^(ID|ID_LIKE)=.*\b(rhel|fedora|centos)\b', text, re.M))
+    rel = os_release(host)
+    return bool(re.search(r'\b(rhel|fedora|centos)\b', rel.get("ID", "") + " " + rel.get("ID_LIKE", "")))
+
+
+def os_podman_version(host):
+    """The podman version the distribution release ships (for decisions before podman is
+    installed), or None when not known (then: a recent one)."""
+    rel = os_release(host)
+    ids = (rel.get("ID", "") + " " + rel.get("ID_LIKE", "")).split()
+    ver = version_tuple(rel.get("VERSION_ID", ""))
+    ver = None if ver == (0,) else ver
+    if rel.get("ID") == "ubuntu" or ("ubuntu" in ids and rel.get("UBUNTU_CODENAME")):
+        if rel.get("ID") != "ubuntu":                     # a derivative (Mint, ...): by Ubuntu's codename
+            ver = {"focal": (20, 4), "jammy": (22, 4), "noble": (24, 4)}.get(rel.get("UBUNTU_CODENAME"), ver)
+        if ver and ver < (23,):
+            return "3.4.4"                                # 20.04 (from backports), 22.04
+        if ver and ver < (24, 4):
+            return "4.3.1"                                # 23.04, 23.10
+        return None
+    if rel.get("ID") == "debian" and ver:
+        return {11: "3.0.1", 12: "4.3.1"}.get(ver[0])
+    return None
+
+
+def expected_podman_version(ctx):
+    """podman's version: the installed one, else the one of the distribution release (or None)."""
+    if ctx.host.which("podman"):
+        rc, out, _ = ctx.host.run(["podman", "--version"], timeout=30)
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", out) if rc == 0 else None
+        if m:
+            return m.group(1)
+    return os_podman_version(ctx.host)
 
 
 def pkg_names(host, *debs):

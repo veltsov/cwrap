@@ -166,7 +166,9 @@ compression = lz4                            ; of the images: lz4 (fastest to re
 
 `install.sh` checks the packages cwrap needs and offers to install the missing ones with
 `aptdcon` or `pkcon` (on Aalto computers the primary user may do this without root). On RHEL and
-its clones it uses their package names and suggests `dnf`.
+its clones it uses their package names and suggests `dnf`. Before podman is installed, it takes
+podman's version from the release in `/etc/os-release` (Ubuntu 22.04 and its derivatives: 3.4,
+so slirp4netns and, on NFS homes, fuse-overlayfs).
 
 | package (Ubuntu) | needed for |
 |------|------|
@@ -287,9 +289,10 @@ shows what the computer offers.
     has no `~/.config/containers/storage.conf` and that place is on a network filesystem,
     `install.sh` writes one with `graphroot = <first usable local_candidates>/containers/storage`
     (e.g. `/l/$USER/containers/storage`).
-  - Where the kernel does not let normal users make overlay mounts on that disk (tried with
-    `podman unshare`; without podman, kernels before 5.13), the file also sets
-    `mount_program = fuse-overlayfs`, and `install.sh` asks for the package `fuse-overlayfs`.
+  - With podman older than 4 (Ubuntu 22.04's 3.4), or where the kernel does not let normal users
+    make overlay mounts on that disk (tried with `podman unshare`; without podman, kernels before
+    5.13), the file also sets `mount_program = fuse-overlayfs`, and `install.sh` asks for the
+    package `fuse-overlayfs`.
   - An existing `storage.conf` is never changed. If it puts the storage on NFS, `install.sh` and
     `cwrap doctor` say so; the user (or IT) sets `graphroot` to a local disk.
   - The file is in the shared home, so it applies on every computer: each needs that local

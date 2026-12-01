@@ -876,6 +876,13 @@ class PodmanStorageTest(Base):
         def fs_type(self, path):
             return "nfs4" if os.path.realpath(path).startswith(self.home) else "ext4"
 
+    def setUp(self):
+        super().setUp()
+        # a recent podman, whatever this computer has (podman 3 always takes fuse-overlayfs)
+        patcher = unittest.mock.patch.object(cw, "expected_podman_version", lambda c: "4.9.3")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def sctx(self, ini="", env=None, files=None):
         host = self.NfsHomeHost(self.tmp, files=files)
         host.env.update(env or {})
@@ -918,6 +925,10 @@ class PodmanStorageTest(Base):
             self.assertTrue(cw.storage_needs_fuse(ctx, g))
         with unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: True):
             self.assertFalse(cw.storage_needs_fuse(ctx, g))
+        # podman 3 (Ubuntu 22.04): fuse-overlayfs, whatever the probe says
+        with unittest.mock.patch.object(cw, "expected_podman_version", lambda c: "3.4.4"), \
+                unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: True):
+            self.assertTrue(cw.storage_needs_fuse(ctx, g))
         text = cw.storage_conf_content(g, "/usr/bin/fuse-overlayfs")
         self.assertEqual((cw.toml_value(text, "graphroot"), cw.toml_value(text, "mount_program")),
                          (g, "/usr/bin/fuse-overlayfs"))
@@ -942,6 +953,34 @@ class PodmanStorageTest(Base):
         with unittest.mock.patch.object(cw, "native_overlay_works", lambda c, d: False):
             with self.assertRaisesRegex(cw.CwrapError, "fuse-overlayfs"):
                 cw.cmd_storage(ctx2)
+
+
+class OsReleaseTest(Base):
+    """Decisions made before podman is installed come from /etc/os-release."""
+
+    RELEASES = {
+        "jammy": ('NAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\nID_LIKE=debian\nUBUNTU_CODENAME=jammy\n', "3.4.4"),
+        "noble": ('NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nID_LIKE=debian\nUBUNTU_CODENAME=noble\n', None),
+        "mint21": ('NAME="Linux Mint"\nVERSION_ID="21.3"\nID=linuxmint\nID_LIKE="ubuntu debian"\n'
+                   'UBUNTU_CODENAME=jammy\n', "3.4.4"),
+        "debian12": ('NAME="Debian GNU/Linux"\nVERSION_ID="12"\nID=debian\n', "4.3.1"),
+        "rocky9": ('NAME="Rocky Linux"\nVERSION_ID="9.5"\nID="rocky"\nID_LIKE="rhel centos fedora"\n', None),
+        "empty": ("", None),
+    }
+
+    def test_podman_version_of_the_release(self):
+        for name, (text, want) in self.RELEASES.items():
+            host = FakeHost(self.tmp, files={"/etc/os-release": text})
+            self.assertEqual(cw.os_podman_version(host), want, name)
+            self.assertEqual(cw.os_rpm(host), name == "rocky9", name)
+
+    def test_expected_version_prefers_the_installed_podman(self):
+        ctx = self.ctx(files={"/etc/os-release": self.RELEASES["jammy"][0]})
+        ctx.host.which = lambda name: None
+        self.assertEqual(cw.expected_podman_version(ctx), "3.4.4")
+        ctx.host.which = lambda name: "/usr/bin/" + name
+        ctx.host.run = lambda argv, timeout=60, input_text=None: (0, "podman version 5.7.0\n", "")
+        self.assertEqual(cw.expected_podman_version(ctx), "5.7.0")
 
 
 class ProfileTest(Base):

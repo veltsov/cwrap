@@ -31,7 +31,8 @@
 #
 # Test hooks: CWRAP_INSTALL_DRY_RUN=1 prints the package install command instead of running it;
 # CWRAP_TEST_MISSING="cmd ..." pretends those commands are not installed; CWRAP_TEST_OS_RELEASE=FILE
-# reads FILE instead of /etc/os-release.
+# reads FILE instead of /etc/os-release (cwrap too); CWRAP_INSTALL_CHECK_ONLY=1 only lists the
+# missing packages.
 
 set -euo pipefail
 
@@ -91,8 +92,10 @@ pyhas() {  # pyhas NAME PYTHON-CODE: the host python3 can run the code
     python3 -c "$2" >/dev/null 2>&1
 }
 
+os_release="${CWRAP_TEST_OS_RELEASE:-/etc/os-release}"
+os_field() { sed -n "s/^$1=//p" "${os_release}" 2>/dev/null | tr -d "\"'" | head -n 1; }
 rpm_names=no     # Fedora, RHEL and its clones name the packages differently
-if grep -qsE '^(ID|ID_LIKE)=.*(rhel|fedora|centos)' "${CWRAP_TEST_OS_RELEASE:-/etc/os-release}"; then rpm_names=yes; fi
+if grep -qsE '^(ID|ID_LIKE)=.*(rhel|fedora|centos)' "${os_release}"; then rpm_names=yes; fi
 pkg() {  # pkg DEBIAN-NAME: the package name on this distribution
     if [ "${rpm_names}" = yes ]; then
         case "$1" in
@@ -105,10 +108,20 @@ pkg() {  # pkg DEBIAN-NAME: the package name on this distribution
         echo "$1"
     fi
 }
-podman_new() {  # podman 4.4 or newer (pasta)
+podman_version() {  # the installed podman's version, else the one this release ships (empty: recent)
+    if have podman; then podman --version 2>/dev/null | awk '{print $NF}'; return; fi
+    local vid
+    vid="$(os_field VERSION_ID)"
+    case "$(os_field ID):$(os_field UBUNTU_CODENAME)" in
+        ubuntu:*) case "${vid}" in 1[0-9].*|2[0-2].*) echo 3.4.4 ;; 23.*) echo 4.3.1 ;; esac ;;
+        debian:*) case "${vid}" in 11) echo 3.0.1 ;; 12) echo 4.3.1 ;; esac ;;
+        *:focal|*:jammy) echo 3.4.4 ;;          # Ubuntu derivatives (Mint, ...)
+    esac
+}
+podman_new() {  # podman 4.4 or newer (pasta); Ubuntu 22.04 has 3.4 (and no passt package)
     local v
-    v="$(podman --version 2>/dev/null | awk '{print $NF}')"
-    [ -n "$v" ] && [ "$(printf '%s\n4.4\n' "$v" | sort -V | head -1)" = 4.4 ]
+    v="$(podman_version)"
+    [ -z "$v" ] || [ "$(printf '%s\n4.4\n' "$v" | sort -V | head -1)" = 4.4 ]
 }
 
 required=()      # "package:reason"
@@ -119,8 +132,8 @@ check_packages() {
     required=(); recommended=()
     have podman   || need podman "runs the sandboxes (rootless containers)"
     if ! have pasta && ! have slirp4netns; then
-        if have podman && ! podman_new; then
-            need slirp4netns "the sandboxes' isolated network (podman older than 4.4)"
+        if ! podman_new; then
+            need slirp4netns "the sandboxes' isolated network (podman $(podman_version), older than 4.4)"
         else
             need passt "the sandboxes' isolated network (pasta)"
         fi
@@ -131,7 +144,7 @@ check_packages() {
     storage_plan="$("${here}/bin/cwrap" _storage plan 2>/dev/null || true)"
     case "${storage_plan}" in
         *fuse=yes*) have fuse-overlayfs ||
-            need fuse-overlayfs "podman's storage (the kernel refuses overlay mounts of normal users on the local disk)" ;;
+            need fuse-overlayfs "podman's storage on the local disk (podman before 4, or a kernel that refuses overlay mounts of normal users)" ;;
     esac
     # the apps come as squashfs images; with [apps] prefer = dir only where the install has no
     # unpacked versions (cwrap admin fetch --format both)
@@ -189,6 +202,11 @@ install_packages() {  # install_packages PKG...
 }
 
 check_packages
+if [ "${CWRAP_INSTALL_CHECK_ONLY:-0}" = 1 ]; then     # test hook: the package check only
+    echo "required: $(names ${required[@]+"${required[@]}"})"
+    echo "recommended: $(names ${recommended[@]+"${recommended[@]}"})"
+    exit 0
+fi
 if [ ${#required[@]} -gt 0 ] || [ ${#recommended[@]} -gt 0 ]; then
     if [ ${#required[@]} -gt 0 ]; then
         echo "Missing packages that cwrap needs:"
