@@ -5,8 +5,8 @@ Run `cwrap help` for usage. Python 3.8+ standard library only.
 
 Design notes (see docs/ADMIN.md and docs/SECURITY.md; ideas for later in docs/FUTURE.md):
   * The sandbox is the host system itself: /usr and /etc are bound read-only, there is no OS image
-    (podman runs it with an empty skeleton as its root). GUI apps get Xvfb and xpra from the GUI tree,
-    a separate Debian tree in <install>/apps/gui.
+    (podman runs it with an empty skeleton as its root). GUI apps get xpra and its X server from the
+    GUI tree, a separate Debian tree in <install>/apps/gui.
   * It has its own persistent home (mounted at the same path as the real $HOME), its own /tmp
     (persistent on disk by default), and a private /run.
   * Host directories are only visible when listed in the config ([mounts]) or on the command line,
@@ -2380,7 +2380,7 @@ def cmd_unbind(ctx):
 
 # ---------------------------------------------------------------------------------------------------
 # GUI: three containers per profile, started by the instance supervisor:
-#  - the GUI helper: Xvfb and the xpra server from the GUI tree <install>/apps/gui (Debian + xpra,
+#  - the GUI helper: the X server and xpra from the GUI tree <install>/apps/gui (Debian + xpra,
 #    built by `cwrap admin fetch gui`); no network, no sandbox home, no host display
 #  - the xpra client, from the same tree, in the host's IPC namespace (MIT-SHM with the host X
 #    server); the only part that can reach the host's display. Restarted after a disconnect.
@@ -2513,7 +2513,7 @@ def gui_tree_ops(ctx, gui):
 
 
 def build_helper_argv(ctx, tree, name, root, disp):
-    """`podman run` of the GUI helper (Xvfb and the xpra server; no network, no host display).
+    """`podman run` of the GUI helper (the X server and xpra; no network, no host display).
     disp: the sandbox display number."""
     caps = podman_caps(ctx)
     dirs = gui_host_dirs(ctx)
@@ -3351,7 +3351,7 @@ def cmd_doctor(ctx):
                 prog, pkg_names(host, pkg), "GUI apps cannot start" if level == "FAIL" else "no sandbox keyring password store"))
     tree = gui_tree(ctx)
     if tree:
-        res("OK", "GUI tree %s%s (Xvfb and xpra for the GUI helper container)" % (tree.ver, tree.form()))
+        res("OK", "GUI tree %s%s (xpra and its X server for the GUI helper container)" % (tree.ver, tree.form()))
     else:
         res("FAIL", "the GUI tree is missing in %s: GUI apps cannot start (admin: cwrap admin fetch gui)"
             % os.path.join(ctx.apps, "gui"))
@@ -4036,7 +4036,8 @@ def build_gui_tree(ctx, dest, version, xpra_version, build=True):
             raise CwrapError("podman export failed: %s" % err.strip())
         info("unpacking the GUI tree into %s" % dest)
         extract_rootfs_tar(tar, dest, label="cwrap: unpacking")
-        for need in ("usr/bin/xpra", "usr/bin/Xvfb", "usr/bin/xauth", "bin/bash"):
+        for need in ("usr/bin/xpra", "usr/lib/xorg/Xorg", "usr/lib/xorg/modules/drivers/dummy_drv.so",
+                     "etc/xpra/xorg.conf", "usr/bin/xauth", "bin/bash"):
             if not os.path.lexists(os.path.join(dest, need)):
                 raise CwrapError("the GUI tree from %s has no %s" % (ref, need))
     finally:

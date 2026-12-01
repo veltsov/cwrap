@@ -1,6 +1,6 @@
 #!/bin/bash
 # cwrap: main program of a profile's GUI instance: the desktop sandbox (run by entry.sh as the
-# sandbox's first process). Xvfb and the xpra server run in the separate GUI helper container, whose
+# sandbox's first process). The X server and xpra run in the separate GUI helper container, whose
 # X socket and cookie are mounted read-only here.
 #
 # Starts, in this order:

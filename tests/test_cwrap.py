@@ -96,6 +96,7 @@ class Base(unittest.TestCase):
         cfg = cw.load_config(host, args)
         ctx = cw.Context(host, cfg, args)
         ctx._podman_caps = dict(self.CAPS)
+        ctx.apps = os.path.join(self.tmp, "apps")   # not the install's apps/ (whatever is fetched there)
         return ctx
 
     def mkdir(self, *parts):
@@ -1438,7 +1439,7 @@ class SystemdTest(Base):
     def test_instance_starts_as_transient_service(self):
         ctx = self.gui_ctx("[systemd]\nMemoryMax = 8G\nRuntimeMaxSec = 12h\n")
         ctx.host.systemd = {"systemd-run --user --quiet": (1, "", "boom")}
-        with unittest.mock.patch.object(cw, "gui_tree", lambda c: ("1", "/tree")), \
+        with unittest.mock.patch.object(cw, "gui_root", lambda c: (None, "/tree")), \
                 unittest.mock.patch.object(cw, "host_x_display", lambda env: {}):
             with self.assertRaisesRegex(cw.CwrapError, "did not start \\(boom"):
                 cw.ensure_instance(ctx, quiet=True)

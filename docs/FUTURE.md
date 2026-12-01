@@ -66,7 +66,7 @@ that owner and in the caller's own user namespace. The fix: open the helper's us
 its parent with the `NS_GET_PARENT` ioctl, `setns` into that outer user namespace, then into the
 IPC namespace, then exec bwrap. cwrap 0.2 does this (`enter_outer_argv`) when joining a running
 instance, so that code can be taken from v0.2. Consequence: the app sandbox's user namespace sits
-inside the helper's, so the helper's processes (cwrap's own Xvfb and xpra) have power over the app's
+inside the helper's, so the helper's processes (cwrap's own X server and xpra) have power over the app's
 namespaces, not the other way round; apps get nothing over the helper or the host.
 
 **What implementation would take** (the larger option): a bwrap version of the podman runtime's

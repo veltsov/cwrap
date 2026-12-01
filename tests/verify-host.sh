@@ -508,6 +508,19 @@ if [ "${gui}" = yes ]; then
         else
             ok "xpra client log has no mmap errors"
         fi
+        xlog="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/xpra.log"
+        hsize="$(xdpyinfo 2>/dev/null | sed -n 's/^ *dimensions: *\([0-9]*x[0-9]*\) pixels.*/\1/p' | head -1)"
+        if [ ! -s "${xlog}" ]; then
+            bad "no GUI helper log ${xlog}"
+        elif [ -n "${hsize}" ] && ! grep -qE " ${hsize} [0-9.]+Hz|display now set to ${hsize}" "${xlog}"; then
+            bad "the sandbox display was not resized to your screen (${hsize}), see ${xlog}"
+        elif grep -q "DPI Issue" "${xlog}" 2>/dev/null; then
+            bad "xpra reported a DPI issue after resizing to your screen, see ${xlog}"
+        elif grep -q "no Xorg dummy driver" "${xlog}" 2>/dev/null; then
+            warn "the GUI tree has no Xorg dummy driver: its display is Xvfb (admin: cwrap admin fetch gui)"
+        else
+            ok "the sandbox display is Xdummy, and xpra reports no DPI issue"
+        fi
         ctr() { podman ps --filter label=cwrap.instance=verify --filter "label=cwrap.kind=$1" --format '{{.Names}}'; }
         ipc() { readlink "/proc/$(podman inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)/ns/ipc" 2>/dev/null; }
         helper="$(ctr xpra)"; client="$(ctr xpra-client)"

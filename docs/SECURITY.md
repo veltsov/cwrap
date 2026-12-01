@@ -36,7 +36,7 @@ network. What it should not reach is everything else:
 | network | Its own network stack (see [the network](#the-network)) |
 | environment | Cleared. Only a fixed list (locale, time zone, terminal type, git name and email) and `[env]` are passed. No `SSH_AUTH_SOCK`, no tokens, and not your `DBUS_SESSION_BUS_ADDRESS` |
 | session bus | A private D-Bus. The host's session and system buses are not reachable: no desktop services, no secret service of yours |
-| display | GUI programs draw on a private X server (Xvfb), and xpra shows their windows on your desktop. They cannot read your other windows, take screenshots of your desktop, or see keystrokes in other windows. With `--net host`, see the X11 gap below |
+| display | GUI programs draw on a private X server (Xorg's dummy driver, no hardware), and xpra shows their windows on your desktop. They cannot read your other windows, take screenshots of your desktop, or see keystrokes in other windows. With `--net host`, see the X11 gap below |
 | keyring | A gnome-keyring inside the sandbox, unlocked automatically, holds the apps' logins |
 | system | No privileges are gained. cwrap uses unprivileged user namespaces, with `no_new_privs` set, so set-id programs and file capabilities do not apply. The sandbox user cannot unmount or remount the read-only parts |
 
@@ -131,7 +131,7 @@ a keyring. It is three containers. Only the xpra client can reach your display.
 | container | runs | sees |
 |---|---|---|
 | desktop sandbox | the apps, the session bus, the keyring | an ordinary sandbox of the profile, plus the X socket and cookie of the private display (read-only). It shares an IPC namespace with the helper (for MIT-SHM with the private display), not the host's |
-| GUI helper | Xvfb and the xpra server, from the GUI tree `apps/gui` (an image) | the tree, the private display's directory, its own socket directory. No network, no sandbox home, not your display |
+| GUI helper | the private X server and the xpra server, from the GUI tree `apps/gui` (an image) | the tree, the private display's directory, its own socket directory. No network, no sandbox home, not your display |
 | xpra client | the xpra client, from the same tree | your display's socket and a copy of its cookie, and the helper's socket directory. No network (with a TCP display such as `ssh -X`: the host's) |
 
 - **The client container uses the host's IPC namespace.** GTK hands images to your X server in

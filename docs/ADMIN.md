@@ -19,7 +19,7 @@ downloaded applications:
     claude-desktop/VERSION.sqfs  current
     vscode/VERSION.sqfs          current
     firefox/VERSION.sqfs         current
-    gui/VERSION.sqfs             current   (the GUI tree: Debian with Xvfb and xpra)
+    gui/VERSION.sqfs             current   (the GUI tree: Debian with xpra and Xdummy)
 ```
 
 - `current` is a small text file naming the version in use (the share has no symlinks).
@@ -183,8 +183,8 @@ so slirp4netns and, on NFS homes, fuse-overlayfs).
 | xclip (recommended) | `cwrap browser --clipboard` |
 | curl (recommended) | Claude Code installs itself into each sandbox home with it |
 
-Xvfb and xpra are not needed on the computer: they come with the GUI tree. The computer that
-fetches the apps also needs `squashfs-tools` (`mksquashfs`). Ubuntu 22.04 has squashfuse 0.1.103
+xpra and its X server are not needed on the computer: they come with the GUI tree. The computer
+that fetches the apps also needs `squashfs-tools` (`mksquashfs`). Ubuntu 22.04 has squashfuse 0.1.103
 (no `squashfuse_ll`, the faster variant of newer versions); it works.
 
 The computer must run systemd with a user session (every Ubuntu and RHEL desktop does): each GUI
@@ -214,11 +214,14 @@ there):
   listed in its record, `$XDG_RUNTIME_DIR/cwrap/PROFILE/sessions/NAME.json`, and end with it.
   Needs kernel 5.2 or newer, and 5.12 or newer for read-only binds.
 
-- **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, Xvfb or xauth on the host.
+- **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, X server or xauth on the host.
   Each GUI instance is three containers, all from the same profile:
-  - **The GUI helper** runs Xvfb and the xpra server. It has no network, no sandbox home and no
-    way to the host display. Its root is the **GUI tree** `apps/gui/VERSION.sqfs`: Debian with
-    xpra.org's xpra, the same on every host distribution.
+  - **The GUI helper** runs the sandbox display (Xorg with xpra.org's dummy driver, "Xdummy") and
+    the xpra server. It has no network, no sandbox home and no way to the host display. Its root
+    is the **GUI tree** `apps/gui/VERSION.sqfs`: Debian with xpra.org's xpra, the same on every
+    host distribution. The display follows the desktop's monitors (layout and size in mm). GUI
+    trees from before Xdummy fall back to Xvfb, which can show a false "DPI Issue" notification:
+    `cwrap admin fetch gui` makes a new one.
   - **The xpra client** runs from the same tree in a container of its own, restarted after the
     tray's Disconnect. It sees only the host display's socket, a copy of its cookie and the
     helper's xpra socket. It is in the host's IPC namespace: GTK uses MIT-SHM with the host X
@@ -365,7 +368,7 @@ no sandbox at all.
 - `cwrap doctor` and `cwrap status` on their computer, with their `--profile`.
 - Logs in `$XDG_RUNTIME_DIR/cwrap/PROFILE/`: `instance.log` (the instance's manager and its
   sandbox), `client.log` (the xpra client on the desktop, appended at each reconnect) and, under
-  podman, `xpra.log` (Xvfb and the xpra server, cleared at the next start). They stay until logout.
+  podman, `xpra.log` (the GUI helper: the X server and xpra, cleared at the next start). They stay until logout.
   The apps log to `~/.cache/cwrap/` in the sandbox home. `journalctl --user -u cwrap-PROFILE`
   shows the service and podman's container events.
 - Containers: `podman ps --filter label=cwrap.instance=PROFILE` (helper and client) and
