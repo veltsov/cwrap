@@ -2585,7 +2585,8 @@ def build_client_argv(ctx, tree, name, root, hx):
     BadValue, or the image of another program). It sees nothing of the sandboxes: only the
     helper's own dir (xpra.sock, the host cookie, its mmap file) and the host X socket."""
     caps = podman_caps(ctx)
-    ops = gui_tree_ops(ctx, tree)
+    ops = gui_tree_ops(ctx, tree) + [
+        Op("ro-bind", SANDBOX_LIB + "/xpra-attach.py", os.path.join(ctx.repo, "lib", "sandbox", "xpra-attach.py"))]
     if hx["socket"]:
         ops.append(Op("bind", "%s/X%d" % (X11_DIR, hx["number"]), hx["socket"]))
     margs, skel = podman_mount_plan(ctx, ops, {})
@@ -2599,11 +2600,20 @@ def build_client_argv(ctx, tree, name, root, hx):
     env = {"DISPLAY": hx["display"], "XAUTHORITY": priv + "/host.xauth", "HOME": "/tmp/xpra-home",
            "XDG_RUNTIME_DIR": "/tmp/xpra-run", "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin",
            "GDK_BACKEND": "x11"}
+    if host_is_wayland(ctx.host.env):
+        env["CWRAP_XWAYLAND"] = "1"        # xpra-attach.py: keyboard layouts from the host keymap
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
     # --mmap=DIR: the client creates its mmap file there (random name), the server opens it there
-    return argv + [root, "/bin/sh", "-c", 'mkdir -p -m 0700 "$HOME" "$XDG_RUNTIME_DIR" && exec xpra "$@"',
-                   "xpra", "attach", "socket://%s/xpra.sock" % priv, "--mmap=" + priv], skel
+    return argv + [root, "/bin/sh", "-c",
+                   'mkdir -p -m 0700 "$HOME" "$XDG_RUNTIME_DIR" && exec /usr/bin/python3 -I "$0" "$@"',
+                   SANDBOX_LIB + "/xpra-attach.py", "attach", "socket://%s/xpra.sock" % priv,
+                   "--mmap=" + priv], skel
+
+
+def host_is_wayland(env):
+    """The host display is Xwayland: a Wayland desktop session, with a local X display."""
+    return bool(env.get("WAYLAND_DISPLAY") or (env.get("XDG_SESSION_TYPE") or "").lower() == "wayland")
 
 
 def gui_display_number(ctx):

@@ -360,6 +360,11 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   "Authorization required" in `client.log`, or cwrap saying your display refuses its GUI helper:
   cwrap takes your display's cookie from `$XAUTHORITY` (`xauth list` shows it); start cwrap from a
   terminal of your desktop session.
+- **Wrong keys in the apps** (AltGr characters, another layout): on a Wayland desktop cwrap gives
+  xpra the layouts of your desktop's keymap, in its order (`client.log` shows them on the line
+  `cwrap: keyboard of ...`), and the layout you switch to applies in the apps as well. Layouts
+  added or reordered later take effect at the next start (`cwrap stop`). To set them yourself:
+  `[gui] client_args = --keyboard-raw=yes --keyboard-layout=fi` (and `--keyboard-variant=...`).
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
   `cwrap keyring status`; `cwrap keyring reset` starts a new, empty keyring (sign in again).
