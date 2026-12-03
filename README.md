@@ -357,6 +357,9 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   `cwrap stop --force` removes them; the next start does as well.
 - **No window appears, but the app runs, or windows flicker** (`cwrap status` shows it): look for
   errors in `client.log` and `xpra.log` (see above). `cwrap stop`, then start the app again.
+  "Authorization required" in `client.log`, or cwrap saying your display refuses its GUI helper:
+  cwrap takes your display's cookie from `$XAUTHORITY` (`xauth list` shows it); start cwrap from a
+  terminal of your desktop session.
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
   `cwrap keyring status`; `cwrap keyring reset` starts a new, empty keyring (sign in again).

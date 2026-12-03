@@ -450,6 +450,49 @@ class PodmanGuiTest(PodmanTest):
         self.assertEqual(cw.xauth_wildcard(cw.xauth_entries(data), 7, "myhost"), b"")
         self.assertEqual(cw.xauth_entries(data[:-3]), cw.xauth_entries(data)[:2])     # truncated file
 
+    def test_xauth_without_display_number(self):
+        # GNOME's Xwayland (mutter): FamilyLocal and FamilyWild entries without a display number
+        data = self.xauth(256, b"myhost", b"", b"D" * 16) + self.xauth(0xffff, b"myhost", b"", b"D" * 16)
+        out = cw.xauth_wildcard(cw.xauth_entries(data), 0, "myhost")
+        self.assertEqual(cw.xauth_entries(out), [(0xffff, b"", "0", "MIT-MAGIC-COOKIE-1", b"D" * 16)])
+        # an entry for exactly this display wins
+        data += self.xauth(256, b"myhost", b"0", b"E" * 16)
+        out = cw.xauth_wildcard(cw.xauth_entries(data), 0, "myhost")
+        self.assertEqual(cw.xauth_entries(out)[0][4], b"E" * 16)
+
+    def test_x_refusal(self):
+        # a fake X server: refuses with a reason unless it gets the right cookie
+        import threading
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "X9")
+        srv = cw.socket.socket(cw.socket.AF_UNIX, cw.socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+        got = []
+
+        def serve(n):
+            for _ in range(n):
+                c, _ = srv.accept()
+                req = c.recv(1024)
+                nlen, dlen = cw.struct.unpack("<HH", req[6:10])
+                cookie = req[12 + nlen + (-nlen % 4):][:dlen]
+                got.append(cookie)
+                if cookie == b"K" * 16:
+                    c.sendall(b"\1" + b"\0" * 7)
+                else:
+                    why = b"Authorization required"
+                    c.sendall(cw.struct.pack("<BBHHH", 0, len(why), 11, 0, 0) + why)
+                c.close()
+        t = threading.Thread(target=serve, args=(2,))
+        t.start()
+        good = cw.xauth_wildcard(cw.xauth_entries(self.xauth(256, b"h", b"", b"K" * 16)), 9, "h")
+        self.assertIsNone(cw.x_refusal(path, good))
+        self.assertEqual(cw.x_refusal(path, b""), "Authorization required")
+        t.join()
+        srv.close()
+        self.assertEqual(got, [b"K" * 16, b""])
+        self.assertIsNone(cw.x_refusal(os.path.join(d, "none"), good))     # no server: not our call
+
     def test_helper_argv(self):
         ctx = self.pctx(ini="[gui]\nclipboard = to-sandbox\n")
         tree = self.tree()

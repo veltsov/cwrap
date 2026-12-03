@@ -2450,13 +2450,16 @@ def xauth_entries(data):
 
 def xauth_wildcard(entries, number, hostname):
     """Contents of an Xauthority file with the host display's cookie under the wildcard family (it then
-    matches whatever hostname the container has); b"" when there is none (no cookie needed)."""
+    matches whatever hostname the container has); b"" when there is none (no cookie needed).
+    An entry without a display number is for every display, as libXau reads it: GNOME's Xwayland
+    (mutter) writes only such entries."""
     best = None
     for fam, addr, num, name, cookie in entries:
-        if num != str(number) or name != "MIT-MAGIC-COOKIE-1":
+        if num not in (str(number), "") or name != "MIT-MAGIC-COOKIE-1":
             continue
         rank = 0 if (fam == XAUTH_LOCAL and addr.decode("latin-1", "replace") == hostname) else \
             1 if fam == XAUTH_WILD else 2
+        rank += 3 if num == "" else 0
         if best is None or rank < best[0]:
             best = (rank, cookie)
     if best is None:
@@ -2466,6 +2469,42 @@ def xauth_wildcard(entries, number, hostname):
         return struct.pack(">H", len(b)) + b
     return (struct.pack(">H", XAUTH_WILD) + field(b"") + field(str(number).encode()) +
             field(b"MIT-MAGIC-COOKIE-1") + field(best[1]))
+
+
+def x_refusal(sock_path, xauth):
+    """Why the X server at sock_path refuses a client with the cookie of the Xauthority data xauth
+    (as made by xauth_wildcard; b"": none), or None (accepted, or the check itself failed: the
+    client then reports it). The connection setup of the X protocol, nothing more."""
+    entries = xauth_entries(xauth)
+    name, data = (b"MIT-MAGIC-COOKIE-1", entries[0][4]) if entries else (b"", b"")
+
+    def padded(b):
+        return b + b"\0" * (-len(b) % 4)
+    req = struct.pack("<BxHHHHxx", 0x6c, 11, 0, len(name), len(data)) + padded(name) + padded(data)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    try:
+        sock.connect(sock_path)
+        sock.sendall(req)
+        head = b""
+        while len(head) < 8:
+            chunk = sock.recv(8 - len(head))
+            if not chunk:
+                return None
+            head += chunk
+        if head[0] != 0:                    # 1: accepted, 2: further authentication (not refused)
+            return None
+        reason = b""
+        while len(reason) < head[1]:
+            chunk = sock.recv(head[1] - len(reason))
+            if not chunk:
+                break
+            reason += chunk
+        return reason.decode("latin-1", "replace").strip() or "refused"
+    except OSError:
+        return None
+    finally:
+        sock.close()
 
 
 def gui_host_dirs(ctx):
@@ -2643,6 +2682,13 @@ class PodmanInstance:
                      os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(cookie)
+        refused = x_refusal(hx["socket"], cookie) if hx["socket"] else None
+        if refused:
+            raise CwrapError("your display %s refuses cwrap's GUI helper: %s. cwrap took the cookie for "
+                             "display %d from %s (%s); check that XAUTHORITY is the one of your desktop "
+                             "session (xauth list)"
+                             % (hx["display"], refused, hx["number"], xa,
+                                "found" if cookie else "none found" if data else "missing or empty"))
         try:
             os.unlink(os.path.join(ctx.sbx.run, "xpra.log"))     # podman appends to it otherwise
         except OSError:

@@ -509,6 +509,13 @@ if [ "${gui}" = yes ]; then
             last_attach | tail -n +2 | grep -qi "mmap\|desktop size" && break
             sleep 0.5
         done
+        if last_attach | grep -qi "failed to initialize Gtk\|Authorization required\|Invalid MIT-MAGIC-COOKIE\|cannot open display"; then
+            bad "the xpra client cannot open your display ${DISPLAY}: $(last_attach | grep -v "^===" | grep -i -m1 "Authorization\|MIT-MAGIC\|display")"
+        elif last_attach | tail -n +2 | grep -qi "mmap\|desktop size"; then
+            ok "xpra client attached to your display ${DISPLAY}"
+        else
+            bad "the xpra client did not attach, see ${clog}"
+        fi
         if last_attach | tail -n +2 | grep -i "mmap" | grep -qi "error\|fail\|not in an allowed"; then
             warn "xpra's mmap transfer failed (slower windows), see ${clog}"
         else
