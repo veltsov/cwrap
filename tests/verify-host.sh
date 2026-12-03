@@ -521,6 +521,19 @@ if [ "${gui}" = yes ]; then
         else
             ok "xpra client log has no mmap errors"
         fi
+        # the mmap area is a file on the runtime tmpfs: one larger than its free space ends the
+        # xpra server with SIGBUS once xpra has written that much (xpra's own minimum: 2GB)
+        msize="$(last_attach | head -1 | grep -o "XPRA_MMAP_MAX_SIZE=[0-9]*" | cut -d= -f2)"
+        tsize="$(df -B1 --output=size "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>/dev/null | tail -1 | tr -d ' ')"
+        if last_attach | head -1 | grep -q -- "--mmap=no"; then
+            warn "no room for xpra's mmap area on the runtime tmpfs ($((tsize >> 20))MB): slower windows"
+        elif [ -z "${msize}" ]; then
+            bad "the xpra client has xpra's own mmap size (2GB), not one fitting the runtime tmpfs ($((tsize >> 20))MB)"
+        elif [ $((msize * 4)) -gt "${tsize}" ]; then
+            bad "xpra's mmap area ($((msize >> 20))MB) is more than a quarter of the runtime tmpfs ($((tsize >> 20))MB)"
+        else
+            ok "xpra's mmap area ($((msize >> 20))MB) fits the runtime tmpfs ($((tsize >> 20))MB)"
+        fi
         xlog="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/xpra.log"
         hsize="$(xdpyinfo 2>/dev/null | sed -n 's/^ *dimensions: *\([0-9]*x[0-9]*\) pixels.*/\1/p' | head -1)"
         if [ ! -s "${xlog}" ]; then

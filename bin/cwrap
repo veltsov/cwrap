@@ -2602,13 +2602,37 @@ def build_client_argv(ctx, tree, name, root, hx):
            "GDK_BACKEND": "x11"}
     if host_is_wayland(ctx.host.env):
         env["CWRAP_XWAYLAND"] = "1"        # xpra-attach.py: keyboard layouts from the host keymap
+    # --mmap=DIR: the client creates its mmap file there (random name), the server opens it there.
+    # Its size (xpra's own minimum: 2GB) fits the free space of the run dir's tmpfs (see mmap_size).
+    size = mmap_size(gui_host_dirs(ctx)["priv"])
+    if size:
+        env["XPRA_MMAP_MIN_SIZE"] = env["XPRA_MMAP_MAX_SIZE"] = str(size)
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
-    # --mmap=DIR: the client creates its mmap file there (random name), the server opens it there
     return argv + [root, "/bin/sh", "-c",
                    'mkdir -p -m 0700 "$HOME" "$XDG_RUNTIME_DIR" && exec /usr/bin/python3 -I "$0" "$@"',
                    SANDBOX_LIB + "/xpra-attach.py", "attach", "socket://%s/xpra.sock" % priv,
-                   "--mmap=" + priv], skel
+                   "--mmap=" + priv if size else "--mmap=no"], skel
+
+
+MMAP_WANT = 512 << 20          # the xpra client's mmap area: about 50 full frames of a 1920x1200 display
+MMAP_LEAST = 64 << 20          # xpra refuses smaller areas
+
+
+def mmap_size(path):
+    """Size of the xpra client's mmap area in path, or 0: none (xpra sends over its socket).
+
+    The area is a sparse file in the user's runtime dir, a tmpfs of 10% of the RAM (Ubuntu's
+    default). xpra writes the windows' pixels into it round and round, so in time all of it takes
+    space there; when the tmpfs is full, the next write ends the xpra server with SIGBUS (and the GUI
+    instance with it). At most a quarter of the free space: other instances, and a new client's area
+    while the server still holds the last one."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return 0
+    size = min(MMAP_WANT, st.f_bavail * st.f_frsize // 4) & ~((1 << 20) - 1)
+    return size if size >= MMAP_LEAST else 0
 
 
 def host_is_wayland(env):

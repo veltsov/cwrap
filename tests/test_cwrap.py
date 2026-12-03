@@ -549,6 +549,9 @@ class PodmanGuiTest(PodmanTest):
         self.assertIn("XAUTHORITY=/run/cwrap-default/host.xauth", env)
         self.assertIn("GDK_BACKEND=x11", env)          # not Wayland on Xwayland: only the X socket is there
         self.assertEqual(argv[-3:], ["attach", "socket:///run/cwrap-default/xpra.sock", "--mmap=/run/cwrap-default"])
+        size = cw.mmap_size(dirs["priv"])
+        self.assertIn("XPRA_MMAP_MIN_SIZE=%d" % size, env)  # not xpra's 2GB minimum
+        self.assertIn("XPRA_MMAP_MAX_SIZE=%d" % size, env)
         self.assertEqual(argv[-4], cw.SANDBOX_LIB + "/xpra-attach.py")
         self.assertFalse([e for e in env if e.startswith("CWRAP_XWAYLAND=")])
         ctx.host.env["WAYLAND_DISPLAY"] = "wayland-0"            # GNOME on Wayland: Xwayland
@@ -560,6 +563,29 @@ class PodmanGuiTest(PodmanTest):
                                                                  "socket": None})
         self.assertEqual(self.opt_values(argv, "--network"), ["host"])
         self.assertNotIn("X10", " ".join(self.opt_values(argv, "--mount")))
+
+    def test_mmap_size(self):
+        """The xpra mmap area: at most a quarter of the tmpfs's free space, none below xpra's minimum."""
+        def fs(free):
+            return unittest.mock.patch.object(cw.os, "statvfs", return_value=unittest.mock.Mock(f_bavail=free // 4096, f_frsize=4096))
+        with fs(16 << 30):
+            self.assertEqual(cw.mmap_size("/x"), cw.MMAP_WANT)
+        with fs(1900 << 20):                                     # 16GB of RAM: a 1.6-1.9GB tmpfs
+            self.assertEqual(cw.mmap_size("/x"), 475 << 20)
+        with fs((300 << 20) + 12345):
+            self.assertEqual(cw.mmap_size("/x"), 75 << 20)
+        with fs(200 << 20):
+            self.assertEqual(cw.mmap_size("/x"), 0)
+        with unittest.mock.patch.object(cw.os, "statvfs", side_effect=OSError(2, "gone")):
+            self.assertEqual(cw.mmap_size("/x"), 0)
+        ctx = self.pctx()
+        for d in cw.gui_host_dirs(ctx).values():
+            os.makedirs(d)
+        hx = {"display": ":1.0", "number": 1, "socket": "/tmp/.X11-unix/X1"}
+        with fs(100 << 20):                                      # no room: no mmap
+            argv, _ = cw.build_client_argv(ctx, self.tree(), "c", "CROOT", hx)
+        self.assertEqual(argv[-1], "--mmap=no")
+        self.assertFalse([e for e in self.opt_values(argv, "-e") if e.startswith("XPRA_MMAP")])
 
     def test_xpra_attach_layouts(self):
         """xpra-attach.py: the host keymap's groups from its symbols name."""
