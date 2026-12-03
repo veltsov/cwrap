@@ -485,6 +485,12 @@ if [ "${gui}" = yes ]; then
         else
             bad "session bus: ${theirs:-not reachable} (yours: ${mine:-?})"
         fi
+        # no desktop portal: Electron would use it for its file dialogs, and it does not work there
+        v="$(cw --gui run sh -c 'timeout 10 busctl --user call org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.DBus.Peer Ping 2>&1 || echo no-portal' 2>/dev/null)"
+        case "${v}" in
+            *no-portal*) ok "no desktop portal on the private bus (apps use their own file dialog)" ;;
+            *) bad "a desktop portal answers on the private bus: ${v}" ;;
+        esac
         v="$(cw --gui run sh -c 'echo verify-secret | timeout 20 secret-tool store --label=cwrap-verify cwrap-verify 1 && timeout 20 secret-tool lookup cwrap-verify 1' 2>/dev/null)"
         [ "${v}" = verify-secret ] && ok "sandbox keyring stores and returns a secret without asking" || warn "sandbox keyring did not answer (secret-tool missing, or keyring off?)"
         rl="$(cw --gui run sh -c 'ls -A /run/cwrap' 2>/dev/null | tr '\n' ' ')"
