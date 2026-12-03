@@ -1,3 +1,7 @@
+> **Disclaimer:** cwrap is an independent project. It is not affiliated with, endorsed by or
+> supported by Anthropic. Claude, Claude Code and Claude Desktop are products of Anthropic; cwrap
+> only runs them in a sandbox.
+
 # cwrap: Claude Desktop, Claude Code and VS Code in a sandbox
 
 cwrap runs Claude Desktop, Claude Code, VS Code, Firefox and any command-line tool in a
@@ -42,10 +46,10 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the details and the limits.
 You need a graphical session (Ubuntu, or RHEL 9 and its clones) and the cwrap installation,
 either on the group's network share or as a copy on your laptop.
 
-**On a computer with the share mounted** (here: `/m/phys/rota/software/cwrap`):
+**On a computer with the share mounted** (here: `/net/group/software/cwrap`):
 
 ```bash
-/m/phys/rota/software/cwrap/install.sh
+/net/group/software/cwrap/install.sh
 ```
 
 The installer
@@ -59,7 +63,7 @@ The installer
    local disk (`~/.config/containers/storage.conf`),
 3. links the `cwrap` command into `~/.local/bin` (or `~/bin`),
 4. writes where your sandboxes are stored to your configuration file (`~/cwrap`, or a local disk
-   such as `/l/$USER/cwrap` when your home is on NFS; `--cwrap-base` to choose), so they stay there,
+   such as `/var/tmp/$USER/cwrap` when your home is on NFS; `--cwrap-base` to choose), so they stay there,
 5. runs `cwrap init`: creates the sandbox home, generates an SSH key for the sandbox and installs
    Claude Code into the sandbox home,
 6. adds **Claude (cwrap)**, **VS Code (cwrap)** and **Firefox (cwrap)** to your application menu.
@@ -78,8 +82,8 @@ Options (all can be changed later with `cwrap config set`, see [Configuration](#
 server you can `ssh` to):
 
 ```bash
-rsync SERVER:/m/phys/rota/software/cwrap/install.sh /tmp/
-bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
+rsync SERVER:/net/group/software/cwrap/install.sh /tmp/
+bash /tmp/install.sh --local --from SERVER:/net/group/software/cwrap
 ```
 
 This copies cwrap and the current app versions (about 1.3 GB) to `~/.local/opt/claude-wrap` and
@@ -170,7 +174,7 @@ Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu ru
   sandbox's own directory of that name.
 - More directories, always available: `[mounts]` in the configuration (or `[bind]`, for
   `/wrk/NAME`), or for one command `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
-- Group directories such as `/m/phys/rota/programs` are usually already configured by the group
+- Group directories such as `/net/group/programs` are usually already configured by the group
   (`cwrap config show` lists them).
 
 ### Adding a directory to a running sandbox
@@ -294,13 +298,13 @@ home = home             ; the profile's sandbox home: relative to <base>/<profil
 
 [mounts]
 ~/projects/thesis = rw  ; always visible: DST = [SRC] ro|rw
-/data = /m/phys/rota/data/2026 ro
+/data = /net/group/data/2026 ro
 
 [bind]
 papers = ~/Documents/papers ro   ; always visible as /wrk/papers: NAME = DIR [ro]
 
 [links]
-/rota = /m/phys/rota    ; a symlink inside the sandbox
+/group = /net/group   ; a symlink inside the sandbox
 
 [copy_from_host]
 items = .config/mc .vimrc .tmux.conf   ; copied once from your real home (again: cwrap sync-config)
@@ -363,3 +367,26 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   instance (`cwrap stop`).
 - **`--dry-run`** shows what a command would do without doing it (for `shell`/`run`/`claude`:
   the full podman command line).
+
+## License and other software
+
+cwrap itself is released under the [MIT License](LICENSE). It contains no code of the programs
+below; it downloads them at installation or `cwrap admin fetch` time, from their publishers, and
+runs them. Each comes under its own license:
+
+| software | license | where it comes from |
+|---|---|---|
+| [Debian](https://www.debian.org) (trixie) | mostly free software licenses (DFSG), per package | base of the GUI tree (`image/gui/Containerfile`): xpra and its X server are installed into it with apt |
+| [xpra](https://xpra.org) | GPL-2.0-or-later | GUI tree (server) and the host's xpra client, from xpra.org's packages |
+| Xorg server and its dummy video driver | MIT/X11 | GUI tree, from Debian and xpra.org |
+| [podman](https://podman.io), passt/slirp4netns, catatonit | Apache-2.0, GPL-2.0-or-later | the host's own packages |
+| [squashfuse](https://github.com/vasi/squashfuse), squashfs-tools | BSD-2-Clause, GPL-2.0-or-later | the host's own packages |
+| Claude Desktop, Claude Code | proprietary (Anthropic's terms) | Anthropic's download servers |
+| Visual Studio Code | proprietary (Microsoft's license for the binary build) | Microsoft's update server |
+| Firefox | MPL-2.0 (with Mozilla's trademark terms) | Mozilla's release server |
+
+The GUI trees and app versions that `cwrap admin fetch` puts into an installation contain this
+software. Passing the trees or images of installed applications on to others is not needed for
+running this software and best avoided. Otherwise, such distribution must follow those licenses (for
+xpra and the Debian packages under the GPL, that includes offering their source code; Claude Desktop
+and VS Code may not be redistributed at all without their publishers' permission).

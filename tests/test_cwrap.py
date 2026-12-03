@@ -141,8 +141,8 @@ class MountOrderTest(Base):
         self.assertEqual(cw.hidden_ops(cw.order_ops(ops)), [])
 
     def test_link_resolution_in_order(self):
-        links = [("/rota", "/m/phys/rota")]
-        ops = [cw.Op("ro-bind", "/rota/x", "/src/x"), cw.Op("bind", "/m/phys/rota", "/src")]
+        links = [("/group", "/net/group")]
+        ops = [cw.Op("ro-bind", "/group/x", "/src/x"), cw.Op("bind", "/net/group", "/src")]
         self.assertEqual(len(cw.hidden_ops(ops, links)), 1)
         self.assertEqual(cw.hidden_ops(cw.order_ops(ops, links), links), [])
 

@@ -3,15 +3,15 @@
 
 [sandbox]
 # local disks for the whole sandbox base when home directories are on NFS (first usable one wins)
-local_candidates = /l/$USER /var/tmp/$USER
+local_candidates = /local/$USER /var/tmp/$USER
 
 [links]
-/rota = /m/phys/rota
+/group = /net/group
 
 [mounts]
-/m/phys/rota/programs = ro
-/m/phys/rota/software = ro
-/m/scicomp            = ro
+/net/group/programs   = ro
+/net/group/software   = ro
+/net/apps             = ro
 
 [copy_from_host]
 # files from the real home copied once into each new sandbox home (users change the list in cwrap.ini)

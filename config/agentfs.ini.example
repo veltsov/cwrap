@@ -17,14 +17,14 @@ var  = ~/agentfs/root/var     ; keep agrun's /var (texmf cache, var/tmp)
 password_store = basic
 
 [links]
-/rota = /m/phys/rota
+/group = /net/group
 
 [mounts]
 # DST = [SRC] ro|rw   (SRC defaults to DST)
-/m/phys/rota          = ~/agentfs/rota rw
-/m/phys/rota/programs = ro
-/m/phys/rota/software = ro
-/m/scicomp            = ro
+/net/group            = ~/agentfs/group rw
+/net/group/programs   = ro
+/net/group/software   = ro
+/net/apps             = ro
 /opt/matlab-R2022b    = ro
 /opt/OpenCode         = ~/agentfs/root/opt/OpenCode ro
 /var/lib/texmf        = ro
@@ -33,4 +33,4 @@ password_store = basic
 
 [bind]
 # bound automatically when a sandbox starts; shown as /wrk/NAME
-# Documents = /u/92/veltsov/data/Documents rw
+# Documents = /srv/data/$USER/Documents rw

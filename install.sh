@@ -25,9 +25,9 @@
 #                        from-sandbox or off; in cwrap.ini
 #   (all three can be changed later: cwrap [--profile NAME] config set SECTION.KEY VALUE)
 #
-# Packages are installed with aptdcon (aptdaemon) or pkcon (PackageKit). On Aalto workstations and
-# laptops these work without root for the computer's primary user; everyone else asks IT. Package
-# names are Debian/Ubuntu's, or Fedora/RHEL's where /etc/os-release says so.
+# Packages are installed with aptdcon (aptdaemon) or pkcon (PackageKit). Where the system policy
+# allows it (as on many managed workstations), these work without root for the primary user; others
+# ask IT. Package names are Debian/Ubuntu's, or Fedora/RHEL's where /etc/os-release says so.
 #
 # Test hooks: CWRAP_INSTALL_DRY_RUN=1 prints the package install command instead of running it;
 # CWRAP_TEST_MISSING="cmd ..." pretends those commands are not installed; CWRAP_TEST_OS_RELEASE=FILE

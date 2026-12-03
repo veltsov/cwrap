@@ -103,7 +103,7 @@ ask_keyring_password = no
 base = auto
 # local disks for the whole sandbox base when the home is on NFS (first usable one wins); FUSE
 # mounts and podman storage must not be on NFS
-local_candidates = /l/$USER /var/tmp/$USER
+local_candidates = /var/tmp/$USER
 # sandbox home, /tmp and /var: a path relative to <base>/<profile>, an absolute path, or tmpfs
 # (tmp and var only). Two running profiles may never share them.
 home = home
@@ -971,7 +971,7 @@ def collect_mounts(ctx, use_cwd=True):
 
 
 def parse_links(ctx):
-    """[links] /rota = /m/phys/rota  ->  [(link, target)]"""
+    """[links] /group = /net/group  ->  [(link, target)]"""
     res = []
     for key, value in ctx.cfg.items("links"):
         link = os.path.normpath(expand_value(key, ctx.host))

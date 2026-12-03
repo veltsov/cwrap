@@ -35,13 +35,13 @@
 # idle_stop = 15m      ; end the GUI instance after this long without apps: 30m, 2h, never
 
 [links]
-# /rota = /m/phys/rota
+# /group = /net/group
 
 [mounts]
 # Host directories visible in the sandbox:  DST = [SRC] ro|rw
 # ~/projects/thesis = rw
-# /m/phys/rota/programs = ro
-# /data = /m/phys/rota/data/2026 ro
+# /net/group/programs   = ro
+# /data = /net/group/data/2026 ro
 
 [bind]
 # directories at /wrk/NAME in every sandbox of the profile (one running sandbox: cwrap bind)

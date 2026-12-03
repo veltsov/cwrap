@@ -10,7 +10,7 @@ One installation serves everybody. It is a git checkout of the cwrap repository 
 downloaded applications:
 
 ```
-/m/phys/rota/software/cwrap/        the installation (here: the group share)
+/net/group/software/cwrap/          the installation (here: the group share)
   bin/cwrap                         the command (Python 3, standard library only)
   lib/                              scripts used on the host and inside the sandbox
   install.sh                        per-user installer
@@ -45,19 +45,19 @@ downloaded applications:
 
 ## Setting up the share
 
-On a computer where the share is writable (for the rota share: rota3, where it is a local disk):
+On a computer where the share is writable (ideally the file server, where it is a local disk):
 
 ```bash
-git clone /path/to/claude-wrap /m/phys/rota/software/cwrap
-cp /m/phys/rota/software/cwrap/config/group.ini.example /m/phys/rota/software/cwrap/group.ini
+git clone /path/to/claude-wrap /net/group/software/cwrap
+cp /net/group/software/cwrap/config/group.ini.example /net/group/software/cwrap/group.ini
 ```
 
 Edit `group.ini` (see [group.ini](#groupini) below), then download the applications and check:
 
 ```bash
-/m/phys/rota/software/cwrap/bin/cwrap admin fetch all
-/m/phys/rota/software/cwrap/bin/cwrap admin
-/m/phys/rota/software/cwrap/bin/cwrap doctor
+/net/group/software/cwrap/bin/cwrap admin fetch all
+/net/group/software/cwrap/bin/cwrap admin
+/net/group/software/cwrap/bin/cwrap doctor
 ```
 
 `admin fetch` downloads about 450 MB and builds the GUI tree (see
@@ -80,9 +80,9 @@ Files are written readable for everybody (umask 022) and owned by the person who
 ## Updating
 
 ```bash
-cd /m/phys/rota/software/cwrap && git pull                   # cwrap itself
-/m/phys/rota/software/cwrap/bin/cwrap admin fetch --check    # what is newer
-/m/phys/rota/software/cwrap/bin/cwrap admin fetch all        # get it
+cd /net/group/software/cwrap && git pull                     # cwrap itself
+/net/group/software/cwrap/bin/cwrap admin fetch --check      # what is newer
+/net/group/software/cwrap/bin/cwrap admin fetch all          # get it
 ```
 
 `admin fetch APP...` updates single apps (`claude-desktop`, `vscode`, `firefox`, `gui`). A
@@ -96,7 +96,7 @@ that is there in one form gets the other one made from it (nothing is downloaded
 An installation with unpacked versions is converted in place:
 
 ```bash
-/m/phys/rota/software/cwrap/bin/cwrap admin squash all      # images of the current versions
+/net/group/software/cwrap/bin/cwrap admin squash all        # images of the current versions
 ```
 
 The directories stay until `cwrap admin prune` removes them: running instances may use them, and
@@ -106,8 +106,8 @@ computers without squashfuse use them meanwhile (with a warning). So: squash, le
 Old versions stay until you remove them:
 
 ```bash
-/m/phys/rota/software/cwrap/bin/cwrap admin prune            # keep the newest 3 ([admin] keep)
-/m/phys/rota/software/cwrap/bin/cwrap admin prune --keep 2
+/net/group/software/cwrap/bin/cwrap admin prune              # keep the newest 3 ([admin] keep)
+/net/group/software/cwrap/bin/cwrap admin prune --keep 2
 ```
 
 Prune never removes the current version or the versions used by *your own* running sandboxes;
@@ -130,15 +130,15 @@ settings and their meaning are listed with comments in `config/cwrap.ini.example
 
 ```ini
 [sandbox]
-local_candidates = /l/$USER /var/tmp/$USER   ; local disks for the sandbox base when homes are on NFS
+local_candidates = /local/$USER /var/tmp/$USER  ; local disks for the sandbox base (NFS homes)
 
 [links]
-/rota = /m/phys/rota                         ; symlinks inside every sandbox
+/group = /net/group                             ; symlinks inside every sandbox
 
 [mounts]
-/m/phys/rota/programs = ro                   ; group directories visible in every sandbox
-/m/phys/rota/software = ro
-/m/scicomp            = ro
+/net/group/programs   = ro                      ; group directories visible in every sandbox
+/net/group/software   = ro
+/net/apps             = ro
 
 [copy_from_host]
 items = .config/mc .vimrc .tmux.conf .inputrc   ; copied once into each new sandbox home
@@ -165,7 +165,7 @@ compression = lz4                            ; of the images: lz4 (fastest to re
 ## Host requirements
 
 `install.sh` checks the packages cwrap needs and offers to install the missing ones with
-`aptdcon` or `pkcon` (on Aalto computers the primary user may do this without root). On RHEL and
+`aptdcon` or `pkcon` (where the system allows it, the primary user may do this without root). On RHEL and
 its clones it uses their package names and suggests `dnf`. Before podman is installed, it takes
 podman's version from the release in `/etc/os-release` (Ubuntu 22.04 and its derivatives: 3.4,
 so slirp4netns and, on NFS homes, fuse-overlayfs).
@@ -285,13 +285,13 @@ shows what the computer offers.
   podman's single-id mode; nothing needs to be configured.
 - **Homes on NFS:**
   - The whole sandbox base moves to the first usable local directory of `[sandbox]
-    local_candidates` (`/l/$USER /var/tmp/$USER` by default). Live binds mount nothing on the host,
+    local_candidates` (`/var/tmp/$USER` by default). Live binds mount nothing on the host,
     so nothing gets stuck on NFS.
   - **podman's own storage** must not be on NFS either: podman sets it up for every command, even
     without images, and fails there. By default it is in `~/.local/share/containers`. When a user
     has no `~/.config/containers/storage.conf` and that place is on a network filesystem,
     `install.sh` writes one with `graphroot = <first usable local_candidates>/containers/storage`
-    (e.g. `/l/$USER/containers/storage`).
+    (e.g. `/var/tmp/$USER/containers/storage`).
   - With podman older than 4 (Ubuntu 22.04's 3.4), or where the kernel does not let normal users
     make overlay mounts on that disk (tried with `podman unshare`; without podman, kernels before
     5.13), the file also sets `mount_program = fuse-overlayfs`, and `install.sh` asks for the
@@ -313,8 +313,8 @@ A laptop gets its own copy, made and updated with rsync over ssh from a computer
 share mounted:
 
 ```bash
-rsync SERVER:/m/phys/rota/software/cwrap/install.sh /tmp/
-bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
+rsync SERVER:/net/group/software/cwrap/install.sh /tmp/
+bash /tmp/install.sh --local --from SERVER:/net/group/software/cwrap
 ```
 
 - The copy goes to `~/.local/opt/claude-wrap` (`--local DIR` for another place). Only the
