@@ -2594,8 +2594,11 @@ def build_client_argv(ctx, tree, name, root, hx):
             "--label", "cwrap.kind=xpra-client", "--log-driver", "none", "--ipc", "host"]
     argv += podman_common_args(ctx, caps, net, host_network=not hx["socket"]) + margs
     priv = gui_priv(ctx)
+    # GDK_BACKEND=x11: the client gets only the X socket; xpra would choose GTK's Wayland backend
+    # on Xwayland (GNOME on Wayland), and fail with "no display"
     env = {"DISPLAY": hx["display"], "XAUTHORITY": priv + "/host.xauth", "HOME": "/tmp/xpra-home",
-           "XDG_RUNTIME_DIR": "/tmp/xpra-run", "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+           "XDG_RUNTIME_DIR": "/tmp/xpra-run", "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin",
+           "GDK_BACKEND": "x11"}
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
     # --mmap=DIR: the client creates its mmap file there (random name), the server opens it there

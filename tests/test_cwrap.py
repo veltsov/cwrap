@@ -545,6 +545,7 @@ class PodmanGuiTest(PodmanTest):
         env = self.opt_values(argv, "-e")
         self.assertIn("DISPLAY=:1.0", env)
         self.assertIn("XAUTHORITY=/run/cwrap-default/host.xauth", env)
+        self.assertIn("GDK_BACKEND=x11", env)          # not Wayland on Xwayland: only the X socket is there
         self.assertEqual(argv[-3:], ["attach", "socket:///run/cwrap-default/xpra.sock", "--mmap=/run/cwrap-default"])
         # a TCP display (ssh -X): the host network, no socket
         argv, _ = cw.build_client_argv(ctx, tree, "c", "CROOT", {"display": "localhost:10", "number": 10,
