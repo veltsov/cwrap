@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -541,9 +542,7 @@ class PodmanGuiTest(PodmanTest):
         self.assertIn("source=%s,destination=/run/cwrap-default" % dirs["priv"], mounts)
         self.assertNotIn(dirs["x11"], mounts)                    # nothing of the sandbox display
         self.assertNotIn(dirs["auth"], mounts)
-        libs = [m for m in self.opt_values(argv, "--mount") if "destination=" + cw.SANDBOX_LIB in m]
-        self.assertEqual(len(libs), 1)                           # of the sandbox lib only its own script
-        self.assertIn("destination=%s/xpra-attach.py,ro=true" % cw.SANDBOX_LIB, libs[0])
+        self.assertNotIn(cw.SANDBOX_LIB, mounts)
         env = self.opt_values(argv, "-e")
         self.assertIn("DISPLAY=:1.0", env)
         self.assertIn("XAUTHORITY=/run/cwrap-default/host.xauth", env)
@@ -552,17 +551,30 @@ class PodmanGuiTest(PodmanTest):
         size = cw.mmap_size(dirs["priv"])
         self.assertIn("XPRA_MMAP_MIN_SIZE=%d" % size, env)  # not xpra's 2GB minimum
         self.assertIn("XPRA_MMAP_MAX_SIZE=%d" % size, env)
-        self.assertEqual(argv[-4], cw.SANDBOX_LIB + "/xpra-attach.py")
-        self.assertFalse([e for e in env if e.startswith("CWRAP_XWAYLAND=")])
-        ctx.host.env["WAYLAND_DISPLAY"] = "wayland-0"            # GNOME on Wayland: Xwayland
+        self.assertFalse([e for e in env if e.startswith("WAYLAND_DISPLAY=")])
+        # a Wayland desktop: xpra as a Wayland client, with the host's Wayland socket
+        wsock = os.path.join(self.tmp, "run-user", "wayland-1")
+        os.makedirs(os.path.dirname(wsock))
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(wsock)
+        self.addCleanup(srv.close)
+        ctx.host.env.update(WAYLAND_DISPLAY="wayland-1", XDG_RUNTIME_DIR=os.path.dirname(wsock))
         argv, _ = cw.build_client_argv(ctx, tree, "c", "CROOT", hx)
-        self.assertIn("CWRAP_XWAYLAND=1", self.opt_values(argv, "-e"))
-        del ctx.host.env["WAYLAND_DISPLAY"]
+        env = self.opt_values(argv, "-e")
+        self.assertIn("WAYLAND_DISPLAY=" + cw.CLIENT_WAYLAND, env)
+        self.assertNotIn("GDK_BACKEND=x11", env)
+        self.assertIn("source=%s,destination=%s" % (wsock, cw.CLIENT_WAYLAND), " ".join(self.opt_values(argv, "--mount")))
+        ctx.host.env["WAYLAND_DISPLAY"] = "wayland-9"            # no such socket: Xwayland, as before
+        argv, _ = cw.build_client_argv(ctx, tree, "c", "CROOT", hx)
+        self.assertIn("GDK_BACKEND=x11", self.opt_values(argv, "-e"))
+        self.assertNotIn(cw.CLIENT_WAYLAND, " ".join(argv))
+        ctx.host.env["WAYLAND_DISPLAY"] = "wayland-1"
         # a TCP display (ssh -X): the host network, no socket
         argv, _ = cw.build_client_argv(ctx, tree, "c", "CROOT", {"display": "localhost:10", "number": 10,
                                                                  "socket": None})
         self.assertEqual(self.opt_values(argv, "--network"), ["host"])
         self.assertNotIn("X10", " ".join(self.opt_values(argv, "--mount")))
+        self.assertNotIn(cw.CLIENT_WAYLAND, " ".join(argv))     # nor the local Wayland socket
 
     def test_mmap_size(self):
         """The xpra mmap area: at most a quarter of the tmpfs's free space, none below xpra's minimum."""
@@ -586,21 +598,6 @@ class PodmanGuiTest(PodmanTest):
             argv, _ = cw.build_client_argv(ctx, self.tree(), "c", "CROOT", hx)
         self.assertEqual(argv[-1], "--mmap=no")
         self.assertFalse([e for e in self.opt_values(argv, "-e") if e.startswith("XPRA_MMAP")])
-
-    def test_xpra_attach_layouts(self):
-        """xpra-attach.py: the host keymap's groups from its symbols name."""
-        loader = importlib.machinery.SourceFileLoader(
-            "xpra_attach", os.path.join(HERE, "..", "lib", "sandbox", "xpra-attach.py"))
-        xa = importlib.util.module_from_spec(importlib.util.spec_from_loader("xpra_attach", loader))
-        loader.exec_module(xa)
-        # GNOME (mutter) on Ubuntu 26.04 with the input sources us+euro and fi+nodeadkeys
-        self.assertEqual(xa.groups("pc_us(euro)_fi(nodeadkeys)_2_us_3_inet(evdev)"),
-                         [("us", "euro"), ("fi", "nodeadkeys"), ("us", "")])
-        self.assertEqual(xa.groups("pc+fi+inet(evdev)".replace("+", "_")), [("fi", "")])
-        self.assertEqual(xa.groups("pc_fr(oss_nodeadkeys)_inet(evdev)"), [("fr", "oss_nodeadkeys")])
-        self.assertEqual(xa.groups("pc_de_us_2_inet(evdev)_level3(ralt_switch)"), [("de", ""), ("us", "")])
-        self.assertEqual(xa.groups(""), [])
-        self.assertEqual(xa.groups("pc_us_fi_3_inet(evdev)"), [])           # a gap: do not guess
 
     def test_helper_single_id_no_network(self):
         ctx = self.pctx(files={"/etc/subuid": "", "/etc/subgid": ""})

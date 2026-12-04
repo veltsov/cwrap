@@ -224,7 +224,9 @@ there):
     `cwrap admin fetch gui` makes a new one.
   - **The xpra client** runs from the same tree in a container of its own, restarted after the
     tray's Disconnect. It sees only the host display's socket, a copy of its cookie and the
-    helper's xpra socket. It is in the host's IPC namespace: GTK uses MIT-SHM with the host X
+    helper's xpra socket, and on a Wayland desktop the desktop's Wayland socket: xpra then runs as
+    a Wayland client, which handles the keyboard layouts (through Xwayland xpra sees only "us"),
+    but has no tray icon. It is in the host's IPC namespace: GTK uses MIT-SHM with the host X
     server, which looks the shared-memory segments up by number in the host's namespace (from any
     other namespace the numbers name other programs' segments, and the client crashes). It has no
     network, except with a TCP display such as `ssh -X`, which needs the host network.

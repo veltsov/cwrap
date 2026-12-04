@@ -516,6 +516,17 @@ if [ "${gui}" = yes ]; then
         else
             bad "the xpra client did not attach, see ${clog}"
         fi
+        # a Wayland desktop: xpra as a Wayland client (it then handles the keyboard layouts)
+        wsock="${WAYLAND_DISPLAY:-}"
+        [ -n "${wsock}" ] && [ "${wsock#/}" = "${wsock}" ] && wsock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${wsock}"
+        if [ -n "${wsock}" ] && [ -S "${wsock}" ]; then
+            if last_attach | grep -q "GTK3 Wayland client"; then ok "xpra client runs as a Wayland client (Wayland desktop)"
+            else bad "Wayland desktop, but the xpra client is not a Wayland client, see ${clog}"; fi
+        elif last_attach | grep -q "GTK3 X11 client"; then
+            ok "xpra client runs as an X11 client"
+        else
+            bad "the xpra client is not an X11 client, see ${clog}"
+        fi
         if last_attach | tail -n +2 | grep -i "mmap" | grep -qi "error\|fail\|not in an allowed"; then
             warn "xpra's mmap transfer failed (slower windows), see ${clog}"
         else

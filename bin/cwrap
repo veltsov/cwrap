@@ -2583,25 +2583,33 @@ def build_client_argv(ctx, tree, name, root, hx):
     MIT-SHM with the host X server, which attaches the client's SysV segments by id in the host's
     namespace. From the helper's namespace those ids name other segments on the host (a crash with
     BadValue, or the image of another program). It sees nothing of the sandboxes: only the
-    helper's own dir (xpra.sock, the host cookie, its mmap file) and the host X socket."""
+    helper's own dir (xpra.sock, the host cookie, its mmap file), the host X socket and on a Wayland
+    desktop its Wayland socket."""
     caps = podman_caps(ctx)
-    ops = gui_tree_ops(ctx, tree) + [
-        Op("ro-bind", SANDBOX_LIB + "/xpra-attach.py", os.path.join(ctx.repo, "lib", "sandbox", "xpra-attach.py"))]
+    ops = gui_tree_ops(ctx, tree)
     if hx["socket"]:
         ops.append(Op("bind", "%s/X%d" % (X11_DIR, hx["number"]), hx["socket"]))
+    # A Wayland desktop: xpra runs as a Wayland client (GTK's Wayland backend), and its own Wayland
+    # support handles the keyboard (the desktop's layouts and switching between them). Through
+    # Xwayland it cannot: Xwayland's keymap names no layouts (on some versions none at all), and xpra
+    # sets "us" on the sandbox display. Wayland has no tray for it (that needs the session bus).
+    wl = host_wayland_socket(ctx.host.env) if hx["socket"] else None
+    if wl:
+        ops.append(Op("bind", CLIENT_WAYLAND, wl))
     margs, skel = podman_mount_plan(ctx, ops, {})
     net = ["--network", "none"] if hx["socket"] else ["--network", "host"]
     argv = ["podman", "run", "--rm", "--name", name, "--label", "cwrap.instance=" + ctx.profile,
             "--label", "cwrap.kind=xpra-client", "--log-driver", "none", "--ipc", "host"]
     argv += podman_common_args(ctx, caps, net, host_network=not hx["socket"]) + margs
     priv = gui_priv(ctx)
-    # GDK_BACKEND=x11: the client gets only the X socket; xpra would choose GTK's Wayland backend
-    # on Xwayland (GNOME on Wayland), and fail with "no display"
+    # without the Wayland socket GDK_BACKEND=x11: xpra would choose GTK's Wayland backend on Xwayland,
+    # and fail with "no display"
     env = {"DISPLAY": hx["display"], "XAUTHORITY": priv + "/host.xauth", "HOME": "/tmp/xpra-home",
-           "XDG_RUNTIME_DIR": "/tmp/xpra-run", "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin",
-           "GDK_BACKEND": "x11"}
-    if host_is_wayland(ctx.host.env):
-        env["CWRAP_XWAYLAND"] = "1"        # xpra-attach.py: keyboard layouts from the host keymap
+           "XDG_RUNTIME_DIR": "/tmp/xpra-run", "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    if wl:
+        env["WAYLAND_DISPLAY"] = CLIENT_WAYLAND
+    else:
+        env["GDK_BACKEND"] = "x11"
     # --mmap=DIR: the client creates its mmap file there (random name), the server opens it there.
     # Its size (xpra's own minimum: 2GB) fits the free space of the run dir's tmpfs (see mmap_size).
     size = mmap_size(gui_host_dirs(ctx)["priv"])
@@ -2609,9 +2617,8 @@ def build_client_argv(ctx, tree, name, root, hx):
         env["XPRA_MMAP_MIN_SIZE"] = env["XPRA_MMAP_MAX_SIZE"] = str(size)
     for k in sorted(env):
         argv += ["-e", "%s=%s" % (k, env[k])]
-    return argv + [root, "/bin/sh", "-c",
-                   'mkdir -p -m 0700 "$HOME" "$XDG_RUNTIME_DIR" && exec /usr/bin/python3 -I "$0" "$@"',
-                   SANDBOX_LIB + "/xpra-attach.py", "attach", "socket://%s/xpra.sock" % priv,
+    return argv + [root, "/bin/sh", "-c", 'mkdir -p -m 0700 "$HOME" "$XDG_RUNTIME_DIR" && exec xpra "$@"',
+                   "xpra", "attach", "socket://%s/xpra.sock" % priv,
                    "--mmap=" + priv if size else "--mmap=no"], skel
 
 
@@ -2635,9 +2642,33 @@ def mmap_size(path):
     return size if size >= MMAP_LEAST else 0
 
 
-def host_is_wayland(env):
-    """The host display is Xwayland: a Wayland desktop session, with a local X display."""
-    return bool(env.get("WAYLAND_DISPLAY") or (env.get("XDG_SESSION_TYPE") or "").lower() == "wayland")
+CLIENT_WAYLAND = "/run/wayland-0"   # the host's Wayland socket in the xpra client container
+
+
+def host_wayland_socket(env):
+    """The socket of the host's Wayland display (WAYLAND_DISPLAY: a name in XDG_RUNTIME_DIR, or a
+    path), or None: no Wayland desktop session."""
+    name = env.get("WAYLAND_DISPLAY") or ""
+    if not name:
+        return None
+    path = name if name.startswith("/") else os.path.join(env.get("XDG_RUNTIME_DIR") or "", name)
+    try:
+        return path if os.path.isabs(path) and stat.S_ISSOCK(os.stat(path).st_mode) else None
+    except OSError:
+        return None
+
+
+WAYLAND_NOTE = ("Wayland desktop: xpra shows the apps as a Wayland client, without its tray icon (menu), and "
+                "its keyboard support there is incomplete; if keys or windows misbehave, log in to an X11 "
+                "session (e.g. 'Ubuntu on Xorg' at the login screen)")
+
+
+def host_x_display_or_none(env):
+    """host_x_display, or None when DISPLAY is unusable."""
+    try:
+        return host_x_display(env) if env.get("DISPLAY") else None
+    except CwrapError:
+        return None
 
 
 def gui_display_number(ctx):
@@ -3446,6 +3477,9 @@ def cmd_doctor(ctx):
                                           "over TCP (the xpra client container uses the host network)"))
         except CwrapError as exc:
             res("WARN", str(exc))
+        else:
+            if hx["socket"] and host_wayland_socket(host.env):
+                res("WARN", WAYLAND_NOTE)
     for app, found in (("claude-desktop", desktop_bin(ctx)), ("vscode", code_dir(ctx))):
         cur = app_current(ctx, app)
         if found:
@@ -5107,6 +5141,8 @@ def ensure_instance(ctx, quiet=False):
         log_start = log.tell()
     if not quiet:
         info("starting the GUI instance of profile %s ..." % ctx.profile)
+        if host_wayland_socket(host.env) and (host_x_display_or_none(host.env) or {}).get("socket"):
+            info(WAYLAND_NOTE)
     argv = ["systemd-run", "--user", "--quiet", "--collect", "--unit=" + svc, "--slice=" + slc,
             "--description=cwrap GUI instance of profile %s" % ctx.profile,
             "--working-directory=" + ctx.sbx.home, "--setenv=CWRAP_ENV_FILE=" + envfile,
