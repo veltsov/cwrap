@@ -72,7 +72,11 @@ GUI apps get the GPU devices only with `--gpu` or `[gpu] mode = on`.
   can use that service, with whatever rights it gives (local MCP servers usually ask for no
   password). Only the listed ports are opened, each to its configured address; the sandbox
   chooses nothing else.
-- **Desktop notifications** from the sandbox are shown on your desktop.
+- **Desktop notifications** do not reach your desktop's notification service. If your system has
+  a notification server with a D-Bus service file (xfce4-notifyd, for example), it is started
+  from your `/usr` inside the GUI instance, on its private bus, and its pop-ups are sandbox windows
+  that xpra shows like any other. Without one (a plain GNOME desktop), nothing shows the sandbox's
+  notifications.
 - **Configured group directories** (`[mounts]` in `group.ini`), usually read-only.
 
 ### The network
