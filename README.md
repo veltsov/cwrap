@@ -172,8 +172,8 @@ Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu ru
   read-only, `--no-cwd` for none). Your home itself and the directories that hold credentials
   (`~/.ssh`, `~/.gnupg`, `~/.config`, ...) are never mounted; started from there, cwrap uses the
   sandbox's own directory of that name.
-- More directories, always available: `[mounts]` in the configuration (or `[bind]`, for
-  `/wrk/NAME`), or for one command `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
+- More directories, always available: `[mounts]` or `[bind]` in the configuration (see below),
+  or for one command `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
 - Group directories such as `/net/group/programs` are usually already configured by the group
   (`cwrap config show` lists them).
 
@@ -188,6 +188,8 @@ cwrap bind ~/projects/other               # add to the GUI instance
 cwrap bind --to shell-1a2b3c ~/data --ro  # add to another running sandbox, read-only
 cwrap bind                                # list, per sandbox
 cwrap unbind                              # take the latest one off again
+cwrap bind -p ~/projects/thesis           # add now, and to [bind] for later sandboxes
+cwrap bind --sync                         # running sandboxes follow changes of [bind]
 ```
 
 - **Where it appears:** at its own path. System directories such as `/tmp` or `/opt` appear as
@@ -198,6 +200,16 @@ cwrap unbind                              # take the latest one off again
   it; one started in that directory has it anyway.
 - **How long:** until `cwrap unbind` or the end of that sandbox (`cwrap stop` for the GUI
   instance).
+- **Keeping it:** the `[bind]` entries of the configuration are binds made at the start of every
+  sandbox of the profile: `cwrap bind` lists them (marked `config`) and `cwrap unbind` takes them
+  off like any other. `-p` (`--persistent`) writes a bind into `[bind]` of the profile file
+  (`~/.config/cwrap/profiles/PROFILE.ini`; `default.ini` is created if needed): `cwrap bind -p DIR`
+  adds `DIR = rw` (or `ro`), `cwrap bind -p DIR NAME` adds `NAME = DIR`. With no GUI instance
+  running it only writes the file. `cwrap unbind -p ...` takes the bind off and removes its line
+  from the profile file, with a warning if it is not there (lines in `cwrap.ini` or `group.ini`
+  stay as they are). After editing `[bind]` by hand, `cwrap bind --sync` brings the running
+  sandboxes in line (`--to` for one of them): it unbinds what is no longer configured and binds
+  what is new. Live binds of your own stay.
 - **Stacked:** each bind lies on top of what is there, also on earlier binds. A parent directory
   bound by mistake over `~/projects/thesis/task1` is undone with `cwrap unbind`, and the earlier
   bind is visible again unchanged. `cwrap bind` numbers the binds of each sandbox;
@@ -301,7 +313,8 @@ home = home             ; the profile's sandbox home: relative to <base>/<profil
 /data = /net/group/data/2026 ro
 
 [bind]
-papers = ~/Documents/papers ro   ; always visible as /wrk/papers: NAME = DIR [ro]
+papers = ~/Documents/papers ro   ; bound at every start, as /wrk/papers: NAME = DIR [ro]
+~/projects/other = rw            ; at its own path, as cwrap bind DIR puts it: DIR = rw|ro
 
 [links]
 /group = /net/group   ; a symlink inside the sandbox

@@ -859,6 +859,139 @@ class PodmanLiveBindTest(PodmanTest):
         self.assertEqual([(j["op"], j["dst"]) for j in ctx.jobs[0]], [("unbind", a), ("unbind", c)])
         self.assertEqual(self.stack(ctx, w), [])
 
+    def run_cmd(self, ctx, *argv):
+        ctx.args = cw.parse_args(list(argv))
+        return cw.cmd_bind(ctx) if ctx.args.cmd == "bind" else cw.cmd_unbind(ctx)
+
+    def fake_find_worker(self, holder):
+        def find_worker(c, to=None):
+            if not holder.get("w"):
+                raise cw.CwrapError("no GUI instance")
+            return holder["w"][0], cw.read_worker(c, holder["w"][0])
+        patcher = unittest.mock.patch.object(cw, "find_worker", find_worker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_bind_entries(self):
+        a = self.mkdir("realhome", "a")
+        ctx = self.pctx()
+        self.assertEqual(cw.parse_bind_entry(ctx, "n", "~/a ro"), (a, "/wrk/n", True))
+        self.assertEqual(cw.parse_bind_entry(ctx, "n", "~/a"), (a, "/wrk/n", False))
+        self.assertEqual(cw.parse_bind_entry(ctx, "~/a", "rw"), (a, a, False))
+        self.assertEqual(cw.parse_bind_entry(ctx, a, "ro"), (a, a, True))
+        self.assertEqual(cw.parse_bind_entry(ctx, "/usr/share", "ro"), ("/usr/share", "/wrk/usr/share", True))
+        self.assertIsNone(cw.parse_bind_entry(ctx, "n", ""))
+        for key, value in (("bad name", "/x"), ("~/a", "maybe"), ("n", "~/a ro x"), ("n", "~/missing"), ("/", "ro")):
+            with self.assertRaises(cw.CwrapError, msg=key):
+                cw.parse_bind_entry(ctx, key, value)
+
+    def test_config_binds_are_recorded_as_binds(self):
+        a = self.mkdir("work", "a")
+        sub = self.mkdir("work", "a", "sub")
+        d = self.mkdir("work", "d")
+        ctx = self.pctx(ini="[bind]\nn = %s ro\n%s = rw\n[mounts]\n%s = rw\n/wrk/m = %s ro\n" % (d, a, sub, d))
+        argv, info = self.build(ctx)
+        mounts = " ".join(self.opt_values(argv, "--mount"))
+        self.assertIn("source=%s,destination=/wrk/n,ro=true" % d, mounts)
+        self.assertIn("source=%s,destination=/wrk/m,ro=true" % d, mounts)     # [mounts] /wrk/NAME
+        self.assertIn("source=%s,destination=%s" % (a, a), mounts)
+        os.makedirs(cw.podman_sessions_dir(ctx), exist_ok=True)
+        cw.write_session_record(ctx, "cwrap-default-shell-abc123", "shell", info)
+        rec = cw.read_worker(ctx, "cwrap-default-shell-abc123")
+        self.assertEqual([(b["dst"], b["src"], b["ro"], b["by"]) for b in rec["binds"]],
+                         [("/wrk/n", d, True, "config"), (a, a, False, "config")])     # in mount order
+        self.assertEqual(sorted(x[1] for x in rec["dirs"]), sorted(["/wrk/m", sub]))
+        # unbinding the config bind a takes its own mount sub along: it is put back
+        w = ("cwrap-default-shell-abc123", rec)
+        self.assertTrue(cw.worker_unbind(ctx, w, [1]))
+        self.assertEqual([(j["op"], j["dst"]) for j in ctx.jobs[0]], [("unbind", a), ("bind", sub)])
+        self.assertEqual(self.stack(ctx, w), [("/wrk/n", d, True)])
+        # --sync binds it again: sub goes back on top of it (not covered: no question asked)
+        ctx.jobs.clear()
+        with unittest.mock.patch.object(cw, "ask_yes", lambda q: self.fail(q)):
+            self.assertTrue(cw.sync_worker(ctx, w))
+        self.assertEqual([(j["op"], j["dst"], j["ro"]) for j in ctx.jobs[0]], [("bind", a, False), ("bind", sub, False)])
+
+    def test_persistent_bind_and_unbind(self):
+        proj = self.mkdir("realhome", "proj")
+        data = self.mkdir("work", "data")
+        ctx = self.pctx()
+        ctx.host.env["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "xdg")
+        path = cw.profile_config_path(ctx.host, "default")
+        holder = {"w": self.worker(ctx)}
+        w = holder["w"]
+        self.fake_find_worker(holder)
+
+        def text():
+            with open(path) as fh:
+                return fh.read()
+        self.run_cmd(ctx, "bind", proj, "-p")                      # default.ini is created
+        self.assertEqual(self.stack(ctx, w), [(proj, proj, False)])
+        self.assertEqual(cw.worker_binds(cw.read_worker(ctx, w[0]))[0]["by"], "config")
+        self.assertIn("# cwrap profile default", text())
+        self.assertIn("[bind]\n~/proj = rw\n", text())
+        self.run_cmd(ctx, "bind", proj, "--ro", "--persistent")    # the same place: replaced
+        self.assertEqual(text().count("~/proj"), 1)
+        self.assertIn("~/proj = ro\n", text())
+        self.run_cmd(ctx, "bind", data, "d", "--ro", "-p")
+        self.assertIn("d = %s ro\n" % data, text())
+        self.assertEqual(self.stack(ctx, w)[-1], ("/wrk/d", data, True))
+        self.run_cmd(ctx, "bind", "/usr/share", "-p", "--ro")      # a system directory: /wrk/usr/share
+        self.assertIn("/usr/share = ro\n", text())
+        ctx2 = cw.Context(ctx.host, cw.load_config(ctx.host, cw.parse_args(["shell"])), cw.parse_args(["shell"]))
+        mounts = {m.dst: (m.src, m.mode) for m in cw.collect_mounts(ctx2, use_cwd=False)[0]}
+        self.assertEqual(mounts[proj], (proj, "ro"))
+        self.assertEqual(mounts["/wrk/d"], (data, "ro"))
+        self.assertEqual(mounts["/wrk/usr/share"], ("/usr/share", "ro"))
+        self.run_cmd(ctx, "unbind", "-p")                          # the latest: /usr/share
+        self.run_cmd(ctx, "unbind", "d", "-p")
+        self.assertNotIn("/usr/share =", text())
+        self.assertNotIn("d = ", text())
+        self.assertEqual(self.stack(ctx, w), [(proj, proj, False), (proj, proj, True)])
+        holder["w"] = None                                         # nothing runs: only the file
+        self.run_cmd(ctx, "bind", data, "d2", "-p")
+        self.assertIn("d2 = %s\n" % data, text())
+        self.run_cmd(ctx, "unbind", "/wrk/d2", "-p")
+        self.run_cmd(ctx, "unbind", proj, "-p")
+        self.assertNotIn("d2 =", text())
+        self.assertNotIn("~/proj =", text())
+        with unittest.mock.patch.object(cw, "warn") as warn:
+            self.run_cmd(ctx, "unbind", "nothere", "-p")
+        self.assertIn("not in [bind] of the profile file", warn.call_args[0][0])
+        with self.assertRaises(cw.CwrapError):                     # without -p a sandbox is needed
+            self.run_cmd(ctx, "bind", data)
+
+    def test_sync(self):
+        a = self.mkdir("work", "a")
+        b = self.mkdir("work", "b")
+        c = self.mkdir("work", "c")
+        ctx = self.pctx(ini="[bind]\n%s = rw\nold = %s\n" % (a, b))
+        argv, info = self.build(ctx)
+        os.makedirs(cw.podman_sessions_dir(ctx), exist_ok=True)
+        name = "cwrap-default-shell-abc123"
+        cw.write_session_record(ctx, name, "shell", info)
+        w = (name, cw.read_worker(ctx, name))
+        cw.worker_bind(ctx, w, c)                                  # a live bind of its own: stays
+        ctx.jobs.clear()
+        with open(os.path.join(self.tmp, "cwrap.ini"), "a") as fh:     # the configuration changes
+            fh.write("[bind]\nold =\nnew = %s ro\n" % b)
+        ctx.cfg = cw.load_config(ctx.host, ctx.args)
+        self.assertTrue(cw.sync_worker(ctx, w))
+        self.assertEqual(self.stack(ctx, w), [(a, a, False), (c, c, False), ("/wrk/new", b, True)])
+        self.assertEqual([[(j["op"], j["dst"]) for j in jobs] for jobs in ctx.jobs],
+                         [[("unbind", "/wrk/old")], [("bind", "/wrk/new")]])
+        ctx.jobs.clear()
+        self.assertTrue(cw.sync_worker(ctx, w))                    # nothing to do now
+        self.assertEqual(ctx.jobs, [])
+
+    def test_ini_remove_text(self):
+        t = "[mounts]\n# ~/x = rw\n~/x = ro\n~/X = rw\n[wrkbind]\nd = /a\n[env]\nd = 1\n"
+        self.assertEqual(cw.ini_remove_text(t, "mounts", "~/x"),
+                         ("[mounts]\n# ~/x = rw\n~/X = rw\n[wrkbind]\nd = /a\n[env]\nd = 1\n", 1))
+        self.assertEqual(cw.ini_remove_text(t, "bind", "d")[0].count("d = "), 1)    # [env] d stays
+        t = cw.ini_set_text("[env]\nEDITOR = vi\n", "env", "editor", "nano")      # case kept in [env]
+        self.assertIn("EDITOR = vi\neditor = nano\n", t)
+
     def test_find_binds(self):
         a = self.mkdir("work", "a")
         binds = [{"src": a, "dst": a}, {"src": a, "dst": "/wrk/named"}, {"src": "/usr/share", "dst": "/wrk/usr/share"}]
@@ -1227,7 +1360,9 @@ class MountParseTest(Base):
                cw.Mount(ssh, "/x", "ro", "t"),
                cw.Mount(data, "/usr", "ro", "t"),
                cw.Mount(data, "/usr/does-not-exist-cwrap", "ro", "t"),
-               cw.Mount(data, "/wrk/x", "ro", "t"),
+               cw.Mount(data, "/wrk", "ro", "t"),
+               cw.Mount(data, "/wrk/x/y", "ro", "t"),
+               cw.Mount(data, "/wrk/..", "ro", "t"),
                cw.Mount(data, "/run/cwrap/x", "ro", "t"),
                cw.Mount(data, home, "ro", "t"),
                cw.Mount(os.path.join(self.tmp, "missing"), "/x", "ro", "t"),
@@ -1237,6 +1372,7 @@ class MountParseTest(Base):
                 cw.check_mount(m, ctx)
         cw.check_mount(cw.Mount(data, "/data", "rw", "t"), ctx)
         cw.check_mount(cw.Mount(data, "/usr/share", "ro", "t"), ctx)    # exists on the host
+        cw.check_mount(cw.Mount(data, "/wrk/x", "ro", "t"), ctx)        # [mounts] /wrk/NAME = DIR
 
 
 class CwdTest(Base):
@@ -1704,6 +1840,12 @@ class ArgParseTest(unittest.TestCase):
         self.assertEqual((a.name, a.to), ("2", "abc"))
         a = cw.parse_args(["--ro", "/data", "shell"])
         self.assertEqual(a.ro, ["/data"])
+        a = cw.parse_args(["bind", "/x", "-p"])
+        self.assertEqual((a.src, a.persistent, a.profile), ("/x", True, None))
+        a = cw.parse_args(["unbind", "--persistent", "name"])
+        self.assertEqual((a.name, a.persistent), ("name", True))
+        a = cw.parse_args(["bind", "--sync", "--to", "x"])
+        self.assertEqual((a.sync, a.src, a.to), (True, None, "x"))
 
 
 class AdminTest(Base):

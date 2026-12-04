@@ -38,14 +38,17 @@
 # /group = /net/group
 
 [mounts]
-# Host directories visible in the sandbox:  DST = [SRC] ro|rw
+# Host directories visible in the sandbox:  DST = [SRC] ro|rw   (DST may be /wrk/NAME)
 # ~/projects/thesis = rw
 # /net/group/programs   = ro
 # /data = /net/group/data/2026 ro
 
 [bind]
-# directories at /wrk/NAME in every sandbox of the profile (one running sandbox: cwrap bind)
+# binds made at the start of every sandbox of the profile, as `cwrap bind` makes them (cwrap unbind
+# takes them off; cwrap bind -p / unbind -p edit them; cwrap bind --sync applies changes to running
+# sandboxes). NAME = DIR [ro]: at /wrk/NAME.  DIR = rw|ro: at its own path (system dirs: /wrk/DIR)
 # docs = ~/Documents/papers ro
+# ~/projects/other = rw
 
 [copy_from_host]
 # Files and directories copied from your real home into the sandbox home, once (only what the

@@ -218,7 +218,9 @@ giving the sandbox influence over where things are mounted on the host.
 Nothing is mounted on the host.
 
 - The bind is added to one running container: the GUI instance's, or the one named. Other
-  sandboxes of the profile, running or started later, do not get it. cwrap runs `lib/host/nsmount.py`
+  sandboxes of the profile, running or started later, do not get it. (The `[bind]` entries of the
+  configuration, also those written by `cwrap bind -p`, are ordinary podman mounts made at the
+  start; only `cwrap unbind` and `cwrap bind --sync` go through the helper for them.) cwrap runs `lib/host/nsmount.py`
   through `podman unshare`, as root of podman's rootless user namespace. That namespace owns the
   containers' namespaces, so it may mount in them, and nowhere on the host.
 - The helper takes a detached copy of the host directory with `open_tree` before it enters any

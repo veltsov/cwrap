@@ -32,5 +32,5 @@ password_store = basic
 ~/.fonts              = ro
 
 [bind]
-# bound automatically when a sandbox starts; shown as /wrk/NAME
+# bound automatically when a sandbox starts (NAME = DIR: as /wrk/NAME; DIR = rw|ro: at its own path)
 # Documents = /srv/data/$USER/Documents rw

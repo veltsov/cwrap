@@ -204,7 +204,8 @@ overwrite = no
 [mounts]
 
 [bind]
-# NAME = DIR [ro]: DIR as /wrk/NAME in every sandbox of the profile
+# binds made at the start of every sandbox of the profile (cwrap unbind takes them off):
+# NAME = DIR [ro]: DIR as /wrk/NAME.  DIR = rw|ro: at its own path (system directories: /wrk/DIR)
 
 [env]
 
@@ -840,7 +841,9 @@ def check_mount(m, ctx, check_dst=True):
         dst = "/nonexistent"
     if dst in FORBIDDEN_TARGETS or dst == host.home:
         raise CwrapError("refusing to mount over %s inside the sandbox (%s)" % (dst, m.origin))
-    if is_under(dst, "/run/cwrap") or is_under(dst, WRK_DIR):
+    wrk_name = os.path.dirname(dst) == WRK_DIR and BIND_NAME.match(os.path.basename(dst)) \
+        and os.path.basename(dst) not in (".", "..")              # [mounts] /wrk/NAME = DIR
+    if is_under(dst, "/run/cwrap") or (is_under(dst, WRK_DIR) and not wrk_name):
         raise CwrapError("refusing to mount over cwrap's own %s (%s)" % (dst, m.origin))
     if is_under(dst, host.home + "/.cwrap"):
         raise CwrapError("refusing to mount over the sandbox state dir %s" % dst)
@@ -922,6 +925,33 @@ def cwd_plan(ctx, mounts):
     return Mount(cwd, dst, mode, "current directory"), dst, None
 
 
+def parse_bind_entry(ctx, key, value, check_dir=True):
+    """(src, dst, ro) of a [bind] entry, None for an empty one; CwrapError when it is invalid.
+    [bind] NAME = DIR [ro]: DIR at /wrk/NAME. [bind] DIR = rw|ro: DIR where `cwrap bind DIR` puts it
+    (its own path; system directories: /wrk/<full path>). A key that is a valid NAME is a NAME."""
+    words = value.split()
+    if BIND_NAME.match(key) and key not in (".", ".."):
+        if not words:
+            return None
+        if len(words) > 2 or (len(words) == 2 and words[1].lower() not in ("ro", "rw")):
+            raise CwrapError("use NAME = DIR [ro] (no blanks in DIR)")
+        src = os.path.realpath(expand_value(words[0], ctx.host))
+        dst, ro = WRK_DIR + "/" + key, len(words) == 2 and words[1].lower() == "ro"
+    elif "/" in key or key.startswith(("~", "$")):
+        mode = value.strip().lower() or "rw"
+        if mode not in ("ro", "rw"):
+            raise CwrapError("use DIR = rw|ro")
+        src = os.path.realpath(expand_value(key, ctx.host))
+        if src == "/":
+            raise CwrapError("refusing to bind /")
+        dst, ro = bind_target(ctx, src), mode == "ro"
+    else:
+        raise CwrapError("invalid name (letters, digits and _ . + - only; or a directory)")
+    if check_dir and not os.path.isdir(src):
+        raise CwrapError("%s is not a directory" % src)
+    return src, dst, ro
+
+
 def collect_mounts(ctx, use_cwd=True):
     host, args = ctx.host, ctx.args
     mounts = []
@@ -939,19 +969,8 @@ def collect_mounts(ctx, use_cwd=True):
                 mounts.append(Mount(p, p, "ro", "[gpu] mounts"))
             else:
                 once(warn, "[gpu] mounts: %s does not exist, skipped" % p)
-    for name, value in ctx.cfg.items("bind"):
-        # [bind] NAME = DIR [ro]: DIR at /wrk/NAME in every sandbox of the profile
-        words = value.split()
-        if not words:
-            continue
-        src = os.path.realpath(expand_value(words[0], host))
-        if not BIND_NAME.match(name) or name in (".", ".."):
-            once(warn, "[bind] %s: invalid name (letters, digits and _ . + - only), skipped" % name)
-        elif not os.path.isdir(src):
-            once(warn, "[bind] %s: %s is not a directory, skipped" % (name, src))
-        else:
-            mounts.append(Mount(src, WRK_DIR + "/" + name, "ro" if words[-1].lower() == "ro" and len(words) > 1
-                                else "rw", "[bind] " + ctx.cfg.origin.get(("bind", name), "config")))
+    for key, src, dst, ro in config_binds(ctx):       # recorded as the sandbox's first live binds
+        mounts.append(Mount(src, dst, "ro" if ro else "rw", "[bind] " + ctx.cfg.origin.get(("bind", key), "config")))
     for p in getattr(args, "ro", None) or []:
         mounts.append(parse_volume_spec(p, host, "--ro", "ro"))
     for p in getattr(args, "rw", None) or []:
@@ -1986,12 +2005,18 @@ def podman_make_skeleton(ctx, skel, root):
 
 def write_session_record(ctx, name, kind, info):
     """The session's record: its own mounts (`cwrap status` lists them, `cwrap bind` warns before
-    covering them) and, added later, its live binds."""
+    covering them) and its live binds. The [bind] entries of the configuration are mounted at the
+    start, but recorded as the first live binds ("by": "config"), in the order they were mounted:
+    `cwrap unbind` can take them off, and `cwrap bind --sync` follows changes of the configuration."""
+    own = [m for m in info["own_mounts"] if not m.origin.startswith("[bind]")]
+    cfg_binds = [m for m in info["own_mounts"] if m.origin.startswith("[bind]")]
+    cfg_binds.sort(key=lambda m: path_depth(resolve_through_links(m.dst, info["links"])))
+    now = int(time.time())
     write_state(os.path.join(podman_sessions_dir(ctx), name + ".json"), json.dumps({
         "kind": kind,
-        "dirs": [[m.src, resolve_through_links(m.dst, info["links"]), m.mode, m.origin]
-                 for m in info["own_mounts"]],
-        "binds": [],
+        "dirs": [[m.src, resolve_through_links(m.dst, info["links"]), m.mode, m.origin] for m in own],
+        "binds": [{"src": os.path.realpath(m.src), "dst": resolve_through_links(m.dst, info["links"]),
+                   "ro": m.mode == "ro", "by": "config", "time": now} for m in cfg_binds],
         # app versions it uses (cwrap admin prune spares them)
         "apps": {a: v[0].ver for a, v in ctx.__dict__.get("_app_roots", {}).items() if v}}))
 
@@ -2183,13 +2208,17 @@ def bind_label(b, n=None):
     return "%s%s%s" % ("#%d " % n if n else "", where, " (read-only)" if b.get("ro") else "")
 
 
+def own_dir_label(d):
+    return "%s (its own: %s)" % (d[1], d[3])
+
+
 def covered_by(rec, dst):
     """What a new bind at dst would cover: [(label, read-only)] of the worker's own directories
     and earlier binds at dst or below it."""
     res = []
     for d in rec.get("dirs", []):
         if isinstance(d, list) and len(d) >= 4 and is_under(d[1], dst):
-            res.append(("%s (its own: %s)" % (d[1], d[3]), d[2] == "ro"))
+            res.append((own_dir_label(d), d[2] == "ro"))
     for n, b in enumerate(worker_binds(rec), 1):
         if is_under(b["dst"], dst):
             res.append((bind_label(b, n), bool(b.get("ro"))))
@@ -2232,7 +2261,10 @@ def worker_bind(ctx, worker, src, name=None, ro=False, by="bind"):
             if (b["src"], b["dst"], bool(b.get("ro"))) == (new["src"], new["dst"], new["ro"]):
                 info("%s is bound already (#%d)" % (bind_label(b), n))
                 return None
-        cov = covered_by(rec, new["dst"])
+        # a bind as made at the start ([bind], bind -p) keeps the own directories below it on top
+        # of it, as podman stacked them there: they are put back over it, not covered
+        restack = own_dirs_below(rec, [new]) if by == "config" else []
+        cov = [c for c in covered_by(rec, new["dst"]) if c[0] not in [own_dir_label(d) for d in restack]]
         ro_cov = [c for c, cro in cov if cro]
         if ro_cov and not ro:
             what = "read-write %s covers read-only %s" % (new["dst"], ", ".join(ro_cov))
@@ -2255,9 +2287,15 @@ def worker_bind(ctx, worker, src, name=None, ro=False, by="bind"):
         pid = container_pid(ctx, wname)
         if not pid:
             raise CwrapError("the sandbox %s is not running" % short_worker_name(ctx, wname))
-        res = run_nsmount(ctx, [{"op": "bind", "pid": pid, "src": src, "dst": new["dst"], "ro": new["ro"]}])[0]
+        results = run_nsmount(ctx, [{"op": "bind", "pid": pid, "src": src, "dst": new["dst"], "ro": new["ro"]}] +
+                              [{"op": "bind", "pid": pid, "src": d[0], "dst": d[1], "ro": d[2] == "ro"}
+                               for d in restack])
+        res = results[0]
         if not res.get("ok"):
             raise CwrapError("cannot bind %s into %s: %s" % (src, short_worker_name(ctx, wname), res.get("error")))
+        for d, r in zip(restack, results[1:]):
+            if not r.get("ok"):
+                warn("putting back %s in %s: %s" % (d[1], short_worker_name(ctx, wname), r.get("error")))
         binds.append(new)
         write_worker_binds(ctx, wname, binds)
     if cov:
@@ -2278,12 +2316,23 @@ def unbind_plan(binds, k):
     return out
 
 
+def own_dirs_below(rec, taken_off):
+    """The worker's own directories below binds made as at its start ("by": "config"): podman
+    mounted them on top of those binds, so they go along when one comes off (and are put back), and
+    go back on top when one is made live. In mount order."""
+    starts = [b["dst"] for b in taken_off if b.get("by") == "config"]
+    res = [d for d in rec.get("dirs", []) if isinstance(d, list) and len(d) >= 4
+           and any(is_under(d[1], s) and d[1] != s for s in starts)]
+    return sorted(res, key=lambda d: path_depth(d[1]))
+
+
 def worker_unbind(ctx, worker, which):
     """Remove binds of a worker: which = list of 0-based indexes (all of them for --all). True if
     everything worked."""
     wname, _ = worker
     with bind_lock(ctx):
-        binds = worker_binds(read_worker(ctx, wname))
+        rec = read_worker(ctx, wname)
+        binds = worker_binds(rec)
         gone = sorted(set(which))
         off = sorted(set(j for k in gone for j in unbind_plan(binds, k)))
         back = [j for j in off if j not in gone]
@@ -2293,6 +2342,8 @@ def worker_unbind(ctx, worker, which):
             return True
         pid = container_pid(ctx, wname)
         jobs = [{"op": "unbind", "pid": pid, "dst": binds[j]["dst"]} for j in reversed(off)]
+        jobs += [{"op": "bind", "pid": pid, "src": d[0], "dst": d[1], "ro": d[2] == "ro"}
+                 for d in own_dirs_below(rec, [binds[j] for j in off])]
         jobs += [{"op": "bind", "pid": pid, "src": binds[j]["src"], "dst": binds[j]["dst"],
                   "ro": bool(binds[j].get("ro"))} for j in back]
         results = run_nsmount(ctx, jobs) if pid else []
@@ -2334,9 +2385,163 @@ def format_worker_binds(binds, indent=""):
             for n, b in enumerate(binds, 1)]
 
 
+# persistent binds: [bind] entries of the configuration are binds made at the start of every sandbox
+# of the profile (parse_bind_entry, write_session_record). bind/unbind -p add and remove them in the
+# profile file as well: bind -p DIR NAME -> [bind] NAME = DIR [ro]; bind -p DIR -> [bind] DIR = rw|ro.
+# bind --sync makes running sandboxes follow the [bind] entries.
+
+def home_short(ctx, path):
+    home = ctx.host.home.rstrip("/")
+    return "~" + path[len(home):] if path.startswith(home + "/") else path
+
+
+def bind_entry_for(ctx, src, name=None, ro=False):
+    """(key, value) of the [bind] entry for a bind of src; CwrapError when there can be none."""
+    short = home_short(ctx, src)
+    if name:
+        if re.search(r"[\s#;]", src):
+            raise CwrapError("%s cannot be written as [bind] NAME = DIR (blanks, # or ; in it); bind it "
+                             "without NAME, or without --persistent" % src)
+        return name, short + (" ro" if ro else "")
+    if re.search(r"[=#;\[\]]", short) or short != short.strip():
+        raise CwrapError("%s cannot be written into the profile file (one of = # ; [ ] in it, or blanks "
+                         "at the ends); bind it without --persistent" % src)
+    return short, "ro" if ro else "rw"
+
+
+def file_bind_entries(ctx, path, text=None):
+    """[(key, src, dst, ro)] of the [bind] entries of one config file, also those whose directory
+    is gone (invalid ones are left out)."""
+    if text is None:
+        if not path or not os.path.isfile(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    cp = _new_parser()
+    try:
+        cp.read_string(text, source=path)
+    except configparser.Error as exc:
+        raise CwrapError("cannot read config %s: %s" % (path, exc))
+    out = []
+    for sec in cp.sections():
+        if ini_section_name(sec) != "bind":
+            continue
+        for key, value in cp.items(sec, raw=True):
+            try:
+                b = parse_bind_entry(ctx, key.strip(), value.strip(), check_dir=False)
+            except CwrapError:
+                continue
+            if b:
+                out.append((key.strip(),) + b)
+    return out
+
+
+def persist_bind(ctx, src, name=None, ro=False):
+    """Add the [bind] entry for a bind of src to the profile file (default.ini is created)."""
+    key, value = bind_entry_for(ctx, src, name, ro)
+    dst = bind_target(ctx, src, name)
+    path = profile_config_path(ctx.host, ctx.profile)
+    text = open(path, encoding="utf-8").read() if os.path.exists(path) else new_profile_text(ctx.profile)
+    same = [e for e in file_bind_entries(ctx, path, text) if e[2] == dst]
+    if [(e[1], e[3]) for e in same] == [(src, bool(ro))]:
+        info("[bind] %s is in %s already" % (same[0][0], path))
+        return
+    if ctx.dry_run:
+        print("would add [bind] %s = %s to %s" % (key, value, path))
+        return
+    for e in same:                       # the same place, as another line (other source or mode)
+        text = ini_remove_text(text, "bind", e[0])[0]
+        info("replacing [bind] %s in %s" % (e[0], path))
+    write_config_text(path, ini_set_text(text, "bind", key, value))
+    info("[bind] %s = %s in %s: in every sandbox of profile %s started from now on"
+         % (key, value, path, ctx.profile))
+
+
+def unpersist_bind(ctx, dst=None, arg=None):
+    """Remove the [bind] entries of the profile file for the bind at dst, else the ones arg names
+    (NAME, /wrk/PATH or a directory). Warns when there is none. True if one was removed."""
+    path = profile_config_path(ctx.host, ctx.profile)
+    if dst:
+        match = lambda e: e[2] == dst          # noqa: E731
+    else:
+        cands = {arg.rstrip("/") or "/", WRK_DIR + "/" + arg}
+        try:
+            cands.add(os.path.realpath(expand_value(arg, ctx.host)))
+        except CwrapError:
+            pass
+        match = lambda e: e[0] == arg or e[1] in cands or e[2] in cands     # noqa: E731
+    found = [e for e in file_bind_entries(ctx, path) if match(e)]
+    if not found:
+        others = [s for s in ctx.cfg.sources if s != path and any(match(e) for e in file_bind_entries(ctx, s))]
+        warn("%s is not in [bind] of the profile file %s%s" % (dst or arg, path, (
+             " (it is in %s, which --persistent does not change)" % ", ".join(others)) if others else ""))
+        return False
+    text = open(path, encoding="utf-8").read()
+    for e in found:
+        if ctx.dry_run:
+            print("would remove [bind] %s from %s" % (e[0], path))
+        else:
+            text = ini_remove_text(text, "bind", e[0])[0]
+            info("removed [bind] %s from %s" % (e[0], path))
+    if not ctx.dry_run:
+        write_config_text(path, text)
+    return True
+
+
+def config_binds(ctx):
+    """[(key, src, dst, ro)] of the valid [bind] entries of the configuration."""
+    out = []
+    for key, value in ctx.cfg.items("bind"):
+        try:
+            b = parse_bind_entry(ctx, key, value)
+        except CwrapError as exc:
+            once(warn, "[bind] %s: %s, skipped" % (key, exc))
+            continue
+        if b:
+            out.append((key,) + b)
+    return out
+
+
+def sync_worker(ctx, worker):
+    """Bring the config binds of a running worker in line with the [bind] entries: unbind the ones
+    no longer configured, bind the new ones. True if everything worked."""
+    wname = worker[0]
+    want = config_binds(ctx)
+    binds = worker_binds(read_worker(ctx, wname))
+    stale = [j for j, b in enumerate(binds) if b.get("by") == "config" and
+             not any((b["src"], b["dst"], bool(b.get("ro"))) == w[1:] for w in want)]
+    ok = worker_unbind(ctx, worker, stale) if stale else True
+    binds = worker_binds(read_worker(ctx, wname))
+    added = failed = 0
+    for key, src, dst, ro in want:
+        if any((b["src"], b["dst"], bool(b.get("ro"))) == (src, dst, ro) for b in binds):
+            continue
+        try:
+            if worker_bind(ctx, worker, src, key if dst == WRK_DIR + "/" + key else None, ro, by="config"):
+                added += 1
+                if not ctx.dry_run:
+                    info("bound %s into %s" % (dst if dst == src else "%s <- %s" % (dst, src),
+                                               short_worker_name(ctx, wname)))
+        except CwrapError as exc:
+            warn("[bind] %s: %s" % (key, exc))
+            ok, failed = False, failed + 1
+    if not stale and not added and not failed:
+        info("%s: its binds follow [bind] already" % short_worker_name(ctx, wname))
+    return ok
+
+
 def cmd_bind(ctx):
     a = ctx.args
+    if a.sync:
+        if a.src or a.persistent:
+            raise CwrapError("usage: cwrap bind --sync [--to SANDBOX]")
+        workers = [find_worker(ctx, a.to)] if a.to else running_sessions(podman_sessions_dir(ctx))
+        if not workers:
+            info("no sandbox of profile %s is running" % ctx.profile)
+        return 0 if all([sync_worker(ctx, w) for w in workers]) else 1
     if not a.src:
+        if a.persistent:
+            raise CwrapError("usage: cwrap bind --persistent DIR [NAME] [--ro]")
         shown = False
         for n, rec in running_sessions(podman_sessions_dir(ctx)):
             binds = worker_binds(rec)
@@ -2347,35 +2552,70 @@ def cmd_bind(ctx):
         if not shown:
             print("no live binds (add one with: cwrap bind DIR [NAME] [--ro])")
         return 0
-    worker = find_worker(ctx, a.to)
     src = os.path.realpath(expand_value(a.src, ctx.host))
-    b = worker_bind(ctx, worker, src, a.name, a.bind_ro, by="bind")
-    if b and not ctx.dry_run:
-        info("%s is %s in %s (%s) until `cwrap unbind` or the sandbox ends"
-             % (src, "at its own path" if b["dst"] == src else b["dst"], short_worker_name(ctx, worker[0]),
-                "read-only" if b["ro"] else "read-write"))
-        if b["dst"] != src and not a.name:
-            info("not at its own path: %s" % in_place_refusal(ctx, src))
+    worker = None
+    if a.persistent:
+        if not os.path.isdir(src):
+            raise CwrapError("%s is not a directory" % src)
+        if a.name and (not BIND_NAME.match(a.name) or a.name in (".", "..")):
+            raise CwrapError("invalid name '%s' (letters, digits and _ . + - only)" % a.name)
+        if src == "/":
+            raise CwrapError("refusing to bind /")
+        bind_entry_for(ctx, src, a.name, a.bind_ro)          # refusals before anything is done
+        check_mount(Mount(src, src, "ro" if a.bind_ro else "rw", "bind"), ctx, check_dst=False)
+        try:
+            worker = find_worker(ctx, a.to)
+        except CwrapError:
+            if a.to:
+                raise
+            info("no GUI instance of profile %s is running: nothing to bind now" % ctx.profile)
+    else:
+        worker = find_worker(ctx, a.to)
+    if worker:
+        b = worker_bind(ctx, worker, src, a.name, a.bind_ro, by="config" if a.persistent else "bind")
+        if b and not ctx.dry_run:
+            info("%s is %s in %s (%s)%s"
+                 % (src, "at its own path" if b["dst"] == src else b["dst"], short_worker_name(ctx, worker[0]),
+                    "read-only" if b["ro"] else "read-write",
+                    "" if a.persistent else " until `cwrap unbind` or the sandbox ends"))
+            if b["dst"] != src and not a.name:
+                info("not at its own path: %s" % in_place_refusal(ctx, src))
+    if a.persistent:
+        persist_bind(ctx, src, a.name, a.bind_ro)
     return 0
 
 
 def cmd_unbind(ctx):
     a = ctx.args
-    worker = find_worker(ctx, a.to)
-    binds = worker_binds(worker[1])
-    if not binds:
-        info("no live binds in %s" % short_worker_name(ctx, worker[0]))
-        return 0
+    try:
+        worker = find_worker(ctx, a.to)
+    except CwrapError:
+        if not (a.persistent and a.name and not a.to):
+            raise
+        worker = None
+    binds = worker_binds(worker[1]) if worker else []
+    which = []
     if a.all:
         which = list(range(len(binds)))
     elif a.name:
         k = find_binds(ctx, binds, a.name)
-        if k is None:
+        if k is not None:
+            which = [k]
+        elif not a.persistent:
             raise CwrapError("%s is not bound in %s (see: cwrap bind)" % (a.name, short_worker_name(ctx, worker[0])))
-        which = [k]
-    else:
+    elif binds:
         which = [len(binds) - 1]                # the latest one
-    return 0 if worker_unbind(ctx, worker, which) else 1
+    if not which and not (a.persistent and a.name):
+        info("no live binds in %s" % short_worker_name(ctx, worker[0]))
+        return 0
+    ok = worker_unbind(ctx, worker, which) if which else True
+    if a.persistent:
+        if which:
+            for k in which:
+                unpersist_bind(ctx, dst=binds[k]["dst"])
+        elif unpersist_bind(ctx, arg=a.name) and running_sessions(podman_sessions_dir(ctx)):
+            info("running sandboxes keep it; `cwrap bind --sync` takes it off there")
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -3245,6 +3485,44 @@ def ensure_user_config(ctx, cfg_path):
 INI_LINE = re.compile(r"^\s*([#;]\s*)?([^=\[\]#;]+?)\s*=")
 
 
+def ini_section_name(name):
+    s = name.strip().lower()
+    return SECTION_ALIASES.get(s, s)
+
+
+def ini_same_key(section, a, b):
+    """Keys of free-form sections (host paths, variable names) keep their case."""
+    a, b = a.strip(), b.strip()
+    return a == b if section in FREEFORM else a.lower() == b.lower()
+
+
+def ini_remove_text(text, section, key):
+    """(text without the active section.key lines, number removed). Comments stay."""
+    lines, out, cur, n = text.splitlines(), [], None, 0
+    for line in lines:
+        m = re.match(r"^\s*\[([^\]]+)\]", line)
+        if m:
+            cur = ini_section_name(m.group(1))
+        else:
+            m = INI_LINE.match(line)
+            if cur == section and m and not m.group(1) and ini_same_key(section, m.group(2), key):
+                n += 1
+                continue
+        out.append(line)
+    return ("\n".join(out) + "\n" if out else ""), n
+
+
+def write_config_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as fh:
+        fh.write(text)
+    os.replace(path + ".new", path)
+
+
+def new_profile_text(profile):
+    return "# cwrap profile %s (settings for this profile only; see cwrap config show)\n" % profile
+
+
 def ini_set_text(text, section, key, value):
     """text of an INI file with section.key = value: replaces the active line, else adds the line
     below a commented-out example of the key, else at the end of the section (or a new section).
@@ -3257,7 +3535,7 @@ def ini_set_text(text, section, key, value):
         if m:
             if start is not None:
                 break
-            if m.group(1).strip().lower() == section:
+            if ini_section_name(m.group(1)) == section:
                 start = i
     if start is None:
         while lines and not lines[-1].strip():
@@ -3271,7 +3549,7 @@ def ini_set_text(text, section, key, value):
     commented = None
     for i in range(start + 1, end):
         m = INI_LINE.match(lines[i])
-        if m and m.group(2).strip().lower() == key:
+        if m and ini_same_key(section, m.group(2), key):
             if not m.group(1):
                 lines[i] = new
                 return "\n".join(lines) + "\n"
@@ -3323,8 +3601,7 @@ def cmd_config_set(ctx, rest):
     value = check_config_value(ctx, section, key, rest[1].strip())
     if getattr(ctx.args, "profile", None):
         path = profile_config_path(ctx.host, ctx.profile)
-        text = (open(path).read() if os.path.exists(path) else
-                "# cwrap profile %s (settings for this profile only; see cwrap config show)\n" % ctx.profile)
+        text = open(path).read() if os.path.exists(path) else new_profile_text(ctx.profile)
     else:
         path = user_config_path(ctx.host)
         if not ctx.dry_run:
@@ -3334,10 +3611,7 @@ def cmd_config_set(ctx, rest):
     if ctx.dry_run:
         print("would set [%s] %s = %s in %s" % (section, key, value, path))
         return 0
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".new", "w") as fh:
-        fh.write(new)
-    os.replace(path + ".new", path)
+    write_config_text(path, new)
     info("[%s] %s = %s in %s" % (section, key, value, path))
     return 0
 
@@ -5947,14 +6221,19 @@ commands:
                           (the GUI instance is the user service cwrap-PROFILE.service)
   keyring [status|password|reset]
                           the sandbox keyring that holds Claude Desktop's sign-in
-  bind [--to SANDBOX] [DIR [NAME] [--ro]]
+  bind [--to SANDBOX] [DIR [NAME] [--ro] [-p]]
                           show live binds, or make host DIR visible in one running sandbox: the
                           GUI instance, or the one --to names (see cwrap status). At its own path
                           (system directories: /wrk/<full path>; with NAME: /wrk/NAME), on top of
                           what is there; until unbind or the sandbox ends. cwrap code DIR and
-                          shell --gui do this themselves
-  unbind [--to SANDBOX] [N|DIR|NAME|--all]
-                          remove the latest live bind, or the one given (number from cwrap bind)
+                          shell --gui do this themselves. -p, --persistent: also add it to [bind]
+                          of the profile file: bound at the start of every later sandbox
+  bind --sync [--to SANDBOX]
+                          running sandboxes (or the one named) follow the [bind] entries: unbind
+                          what is no longer configured, bind what is new
+  unbind [--to SANDBOX] [N|DIR|NAME|--all] [-p]
+                          remove the latest live bind, or the one given (number from cwrap bind);
+                          -p, --persistent: also remove its [bind] entry from the profile file
   init [--identity]       create config and sandbox home (--identity: regenerate /etc/passwd etc.)
   sync-config             copy the [copy_from_host] files (e.g. ~/.config/mc) from your real home
                           into the sandbox home again, overwriting
@@ -6082,10 +6361,13 @@ def parse_args(argv):
         # after `bind`, --ro is a flag (read-only bind), not the global --ro PATH option
         cmd_opts = ["--bind-ro" if t == "--ro" else t for t in cmd_opts]
         p.add_argument("--bind-ro", dest="bind_ro", action="store_true")
+        p.add_argument("-p", "--persistent", action="store_true")
+        p.add_argument("--sync", action="store_true")
     if cmd == "unbind":
         p.add_argument("name", nargs="?")
         p.add_argument("--to")
         p.add_argument("--all", action="store_true")
+        p.add_argument("-p", "--persistent", action="store_true")
     if cmd == "stop":
         p.add_argument("--all", action="store_true")
     if cmd == "keyring":
