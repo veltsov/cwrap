@@ -1,0 +1,4 @@
+# cwrap: no desktop portal on the GUI instance's private bus (see ../dbus-session.conf)
+[D-BUS Service]
+Name=org.freedesktop.portal.Documents
+Exec=/bin/false

@@ -10,20 +10,32 @@ One installation serves everybody. It is a git checkout of the cwrap repository 
 downloaded applications:
 
 ```
-/m/phys/rota/software/cwrap/        the installation (here: the group share)
+/net/group/software/cwrap/          the installation (here: the group share)
   bin/cwrap                         the command (Python 3, standard library only)
   lib/                              scripts used on the host and inside the sandbox
   install.sh                        per-user installer
   group.ini                         the group's settings (not in git)
   apps/                             downloaded applications (not in git)
-    claude-desktop/VERSION/  current
-    vscode/VERSION/          current
-    firefox/VERSION/         current
-    gui/VERSION/             current       (the GUI tree: Debian with Xvfb and xpra; runtime podman)
-    xpra/CODENAME/VERSION/   current       (runtime bwrap only: one per Ubuntu release)
+    claude-desktop/VERSION.sqfs  current
+    vscode/VERSION.sqfs          current
+    firefox/VERSION.sqfs         current
+    gui/VERSION.sqfs             current   (the GUI tree: Debian with xpra and Xdummy)
 ```
 
 - `current` is a small text file naming the version in use (the share has no symlinks).
+- Each version is one squashfs image `VERSION.sqfs` (with `VERSION.sqfs.json`: the tree's
+  top-level links and the menu icons). On the computers, cwrap mounts the current images with
+  squashfuse, once per user and computer for all profiles, inside podman's own mount namespace:
+  nothing is mounted on the host, and the mount points are in the user's runtime directory, not
+  on NFS. Reading one big file from a network share is much faster than thousands of small ones:
+  on an NFS client a cold `cwrap code` (GUI instance and VS Code) took 13-16 s from unpacked
+  directories and 9 s from images. Every computer needs the package `squashfuse` (`install.sh`
+  asks for it).
+- Versions unpacked into a directory `VERSION/` (installations from before cwrap 0.3, or
+  `[admin] format = dir`) still work. With both forms of a version (`[admin] format = both`, or
+  `cwrap admin fetch --format both`), each user takes the one of their `[apps] prefer`: `auto` (the
+  image when squashfuse is installed, else the directory), `squashfs` or `dir`. cwrap warns only
+  when the preferred form is missing and it uses the other one.
 - Each user's sandboxes, configuration and runtime files live in the user's own home or on the
   local disk; nothing per-user is written to the installation.
 - A running GUI instance keeps the app versions it started with; new versions are used from the
@@ -33,23 +45,24 @@ downloaded applications:
 
 ## Setting up the share
 
-On a computer where the share is writable (for the rota share: rota3, where it is a local disk):
+On a computer where the share is writable (ideally the file server, where it is a local disk):
 
 ```bash
-git clone /path/to/claude-wrap /m/phys/rota/software/cwrap
-cp /m/phys/rota/software/cwrap/config/group.ini.example /m/phys/rota/software/cwrap/group.ini
+git clone /path/to/claude-wrap /net/group/software/cwrap
+cp /net/group/software/cwrap/config/group.ini.example /net/group/software/cwrap/group.ini
 ```
 
 Edit `group.ini` (see [group.ini](#groupini) below), then download the applications and check:
 
 ```bash
-/m/phys/rota/software/cwrap/bin/cwrap admin fetch all
-/m/phys/rota/software/cwrap/bin/cwrap admin
-/m/phys/rota/software/cwrap/bin/cwrap doctor
+/net/group/software/cwrap/bin/cwrap admin fetch all
+/net/group/software/cwrap/bin/cwrap admin
+/net/group/software/cwrap/bin/cwrap doctor
 ```
 
-`admin fetch` downloads about 450 MB (2 GB unpacked), and builds the GUI tree (480 MB, see
-[the podman runtime](#the-podman-runtime)). Every download is checked against the publisher's
+`admin fetch` downloads about 450 MB and builds the GUI tree (see
+[the podman runtime](#the-podman-runtime)); the four images take about 1.3 GB (lz4). Making the
+images needs `mksquashfs` (package `squashfs-tools`) on the computer that fetches. Every download is checked against the publisher's
 SHA-256 checksum:
 
 | app | source |
@@ -58,7 +71,6 @@ SHA-256 checksum:
 | VS Code | Microsoft's update service (`update.code.visualstudio.com`); updates inside are switched off |
 | Firefox ESR | Mozilla (`ftp.mozilla.org`), checked against `SHA256SUMS`; a policy file switches off its own updates. Only used when the computer has no usable Firefox (Ubuntu's is a snap, which cannot run inside the sandbox) |
 | GUI tree | built locally with podman from `image/gui/Containerfile`: Debian's `trixie-slim` image and packages, and xpra from xpra.org's repository (apt checks its packages with xpra.org's signing key, fetched over HTTPS) |
-| xpra | runtime bwrap only: xpra.org's package repository, for each Ubuntu release in `[admin] xpra_codenames`. Only used when the computer's own xpra is missing or older than 5 (Ubuntu 22.04 has 3.1) |
 
 Claude Code is not part of the installation: it installs itself into each sandbox home and
 updates itself there.
@@ -68,26 +80,43 @@ Files are written readable for everybody (umask 022) and owned by the person who
 ## Updating
 
 ```bash
-cd /m/phys/rota/software/cwrap && git pull                   # cwrap itself
-/m/phys/rota/software/cwrap/bin/cwrap admin fetch --check    # what is newer
-/m/phys/rota/software/cwrap/bin/cwrap admin fetch all        # get it
+cd /net/group/software/cwrap && git pull                     # cwrap itself
+/net/group/software/cwrap/bin/cwrap admin fetch --check      # what is newer
+/net/group/software/cwrap/bin/cwrap admin fetch all          # get it
 ```
 
-`admin fetch APP...` updates single apps (`claude-desktop`, `vscode`, `firefox`, `gui`, `xpra`). A
-fetch unpacks into `VERSION.partial`, renames it when complete and only then switches `current`,
-so an interrupted fetch never breaks the installation. Only one fetch or prune runs at a time; a
-second one stops with a message.
+`admin fetch APP...` updates single apps (`claude-desktop`, `vscode`, `firefox`, `gui`). A
+fetch unpacks on the local disk, checks the tree, writes `VERSION.sqfs.partial`, renames it when
+complete and only then switches `current`, so an interrupted fetch never breaks the installation.
+Only one fetch, squash or prune runs at a time; a second one stops with a message.
+
+`--format squashfs|dir|both` overrides `[admin] format` for one fetch. With `both`, a version
+that is there in one form gets the other one made from it (nothing is downloaded again).
+
+An installation with unpacked versions is converted in place:
+
+```bash
+/net/group/software/cwrap/bin/cwrap admin squash all        # images of the current versions
+```
+
+The directories stay until `cwrap admin prune` removes them: running instances may use them, and
+computers without squashfuse use them meanwhile (with a warning). So: squash, let the users run
+`install.sh` again (it asks for squashfuse) or ask IT for the package, and prune only then.
 
 Old versions stay until you remove them:
 
 ```bash
-/m/phys/rota/software/cwrap/bin/cwrap admin prune            # keep the newest 3 ([admin] keep)
-/m/phys/rota/software/cwrap/bin/cwrap admin prune --keep 2
+/net/group/software/cwrap/bin/cwrap admin prune              # keep the newest 3 ([admin] keep)
+/net/group/software/cwrap/bin/cwrap admin prune --keep 2
 ```
 
-Prune never removes the current version or the versions used by *your own* running instances.
-It cannot see other users' instances: someone who has not restarted Claude Desktop since two
-updates ago still uses an older version. Keep at least 2 and prune some days after an update.
+Prune never removes the current version or the versions used by *your own* running sandboxes;
+with `[admin] format = squashfs` it also removes the directories of versions that are images too
+(with `both` it keeps them). It cannot see other users'
+sandboxes: someone who has not restarted Claude Desktop since two updates ago still uses an older
+version, and once its file is gone from the share, that computer can no longer read from it (an
+NFS client keeps only its own open files alive). Keep at least 2 and prune some days after an
+update.
 
 After `git pull`, users' running GUI instances keep the old code until they stop
 (`cwrap stop`, logout or the idle stop). Mention it when an update changes something visible.
@@ -101,15 +130,15 @@ settings and their meaning are listed with comments in `config/cwrap.ini.example
 
 ```ini
 [sandbox]
-local_candidates = /l/$USER /var/tmp/$USER   ; local disks for the sandbox base when homes are on NFS
+local_candidates = /local/$USER /var/tmp/$USER  ; local disks for the sandbox base (NFS homes)
 
 [links]
-/rota = /m/phys/rota                         ; symlinks inside every sandbox
+/group = /net/group                             ; symlinks inside every sandbox
 
 [mounts]
-/m/phys/rota/programs = ro                   ; group directories visible in every sandbox
-/m/phys/rota/software = ro
-/m/scicomp            = ro
+/net/group/programs   = ro                      ; group directories visible in every sandbox
+/net/group/software   = ro
+/net/apps             = ro
 
 [copy_from_host]
 items = .config/mc .vimrc .tmux.conf .inputrc   ; copied once into each new sandbox home
@@ -119,55 +148,56 @@ MemoryMax = 75%                              ; limits per user and profile, e.g.
 TasksMax = 4000
 
 [admin]
-xpra_codenames = jammy noble                 ; runtime bwrap: Ubuntu releases to fetch xpra for
-keep = 3
+keep = 3                                     ; versions of each app kept by cwrap admin prune
+format = squashfs                            ; new versions as images (or: dir, unpacked; both)
+compression = lz4                            ; of the images: lz4 (fastest to read), zstd, gzip, xz
 ```
-
-`[sandbox] runtime` is `podman` unless set. A group that stays on the earlier runtime sets
-`runtime = bwrap` here.
 
 - **`[mounts]`**: `DST = [SRC] ro|rw`. Do not mount whole homes or directories with
   credentials; cwrap refuses the usual ones (`~/.ssh`, `~/.gnupg`, ...).
 - **`[systemd]`**: resource limits (`Memory*`, `Tasks*`, `CPU*`, `IO*`) apply to everything of
   one user's profile together. On Ubuntu 22.04 the user's systemd only controls memory and the
   number of tasks; CPU and IO limits need delegation by the administrator (`cwrap doctor` warns).
-- **`[admin] xpra_codenames`** (runtime bwrap): without it, `admin fetch` gets xpra only for the
-  release of the computer it runs on. `cwrap admin` shows which releases are covered and where the setting comes
-  from.
+- **cwrap 0.2's bwrap settings** (`[admin] xpra_codenames`, `[gui] xpra`, `xpra_min`) are ignored
+  now; `cwrap doctor` notes them. `[sandbox] runtime = bwrap` stops cwrap with a message pointing
+  to v0.2.
 
 ## Host requirements
 
-`install.sh` checks the packages of the runtime in use and offers to install the missing ones with
-`aptdcon` or `pkcon` (on Aalto computers the primary user may do this without root). On RHEL and
-its clones it uses their package names and suggests `dnf`.
+`install.sh` checks the packages cwrap needs and offers to install the missing ones with
+`aptdcon` or `pkcon` (where the system allows it, the primary user may do this without root). On RHEL and
+its clones it uses their package names and suggests `dnf`. Before podman is installed, it takes
+podman's version from the release in `/etc/os-release` (Ubuntu 22.04 and its derivatives: 3.4,
+so slirp4netns and, on NFS homes, fuse-overlayfs).
 
-| package (Ubuntu) | runtime | needed for |
-|------|------|------|
-| podman | podman | the sandbox |
-| passt, or slirp4netns (podman before 4.4) | podman | the isolated network |
-| catatonit (recommended) | podman | an init process in each container (reaps orphans) |
-| bubblewrap | bwrap | the sandbox |
-| xvfb, xauth | bwrap | the sandbox's private display (podman: in the GUI tree) |
-| python3-gi-cairo, python3-cairo, python3-pil | bwrap | xpra's windows (podman: in the GUI tree) |
-| bindfs (recommended) | bwrap | live binds (`cwrap wrkbind`, `cwrap code DIR`) |
-| xpra (RHEL only, from EPEL) | bwrap | sandbox windows on your desktop (Ubuntu: `cwrap admin fetch xpra`) |
-| dbus | both | the sandbox's private session bus |
-| gnome-keyring, libsecret-tools | both | the sandbox keyring (Claude Desktop's sign-in) |
-| python3-gi, gir1.2-gtk-3.0 | both | cwrap's dialogs |
-| rsync (recommended) | both | laptop copies and `cwrap self-update` |
-| xclip (recommended) | both | `cwrap browser --clipboard` |
-| curl (recommended) | both | Claude Code installs itself into each sandbox home with it |
+| package (Ubuntu) | needed for |
+|------|------|
+| podman | the sandbox |
+| passt, or slirp4netns (podman before 4.4) | the isolated network |
+| catatonit (recommended) | an init process in each container (reaps orphans) |
+| squashfuse | mounts the app images (Claude Desktop, VS Code, Firefox, GUI tree); RHEL: from EPEL |
+| dbus | the sandbox's private session bus |
+| gnome-keyring, libsecret-tools | the sandbox keyring (Claude Desktop's sign-in) |
+| python3-gi, gir1.2-gtk-3.0 | cwrap's dialogs |
+| rsync (recommended) | laptop copies and `cwrap self-update` |
+| xclip (recommended) | `cwrap browser --clipboard` |
+| curl (recommended) | Claude Code installs itself into each sandbox home with it |
+
+xpra and its X server are not needed on the computer: they come with the GUI tree. The computer
+that fetches the apps also needs `squashfs-tools` (`mksquashfs`). Ubuntu 22.04 has squashfuse 0.1.103
+(no `squashfuse_ll`, the faster variant of newer versions); it works.
 
 The computer must run systemd with a user session (every Ubuntu and RHEL desktop does): each GUI
 instance is a user service `cwrap-PROFILE.service`.
 
 ### The podman runtime
 
-`[sandbox] runtime = podman`, the default, runs sessions as rootless podman containers:
+cwrap runs sessions as rootless podman containers (cwrap 0.2 also had a bwrap runtime; it ended
+there):
 
 - **No image.** The container's root is an empty skeleton directory made for each session under
-  `$XDG_RUNTIME_DIR/cwrap/PROFILE/sessions/`. The host's `/usr` and `/etc` and the same mounts as
-  with bwrap are bound into it.
+  `$XDG_RUNTIME_DIR/cwrap/PROFILE/sessions/`. The host's `/usr` and `/etc`, the sandbox home and
+  the configured directories are bound into it.
 - **Isolated network by default** (`[network] mode = auto`), through pasta (podman 4.4 or newer) or
   slirp4netns. The host's 127.0.0.1 and its abstract sockets, including the X display, are not
   reachable. Services on the host's LAN addresses still are.
@@ -176,21 +206,27 @@ instance is a user service `cwrap-PROFILE.service`.
 - **No subordinate ids:** without `/etc/subuid` and `/etc/subgid` entries, sandboxes run in
   single-id mode (`[podman] userns`), where only the user's own uid and gid exist.
 
-- **Live binds without bindfs.** `cwrap wrkbind` uses `lib/host/nsmount.py`, run through
-  `podman unshare`. It copies the host directory with `open_tree`, enters each running container's
-  mount namespace, and attaches the copy with `move_mount`. Read-only binds use `mount_setattr`.
-  Nothing is mounted on the host, so there is no FUSE mount to get stuck on NFS. Unbinding is a lazy
-  detach inside the containers. The binds are listed in `$XDG_RUNTIME_DIR/cwrap/PROFILE/binds.json`.
+- **Live binds without host mounts.** `cwrap bind` uses `lib/host/nsmount.py`, run through
+  `podman unshare`. It copies the host directory with `open_tree`, enters the mount namespace of
+  one running container, and attaches the copy with `move_mount` on top of what is there.
+  Read-only binds use `mount_setattr`. Nothing is mounted on the host, so there is no FUSE mount to
+  get stuck on NFS. Unbinding is a lazy detach inside the container. Each container's binds are
+  listed in its record, `$XDG_RUNTIME_DIR/cwrap/PROFILE/sessions/NAME.json`, and end with it.
   Needs kernel 5.2 or newer, and 5.12 or newer for read-only binds.
 
-- **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, Xvfb or xauth on the host.
+- **GUI apps** (`desktop`, `code`, `browser`, `--gui`) need no xpra, X server or xauth on the host.
   Each GUI instance is three containers, all from the same profile:
-  - **The GUI helper** runs Xvfb and the xpra server. It has no network, no sandbox home and no
-    way to the host display. Its root is the **GUI tree** `apps/gui/VERSION`: Debian with
-    xpra.org's xpra, the same on every host distribution.
+  - **The GUI helper** runs the sandbox display (Xorg with xpra.org's dummy driver, "Xdummy") and
+    the xpra server. It has no network, no sandbox home and no way to the host display. Its root
+    is the **GUI tree** `apps/gui/VERSION.sqfs`: Debian with xpra.org's xpra, the same on every
+    host distribution. The display follows the desktop's monitors (layout and size in mm). GUI
+    trees from before Xdummy fall back to Xvfb, which can show a false "DPI Issue" notification:
+    `cwrap admin fetch gui` makes a new one.
   - **The xpra client** runs from the same tree in a container of its own, restarted after the
     tray's Disconnect. It sees only the host display's socket, a copy of its cookie and the
-    helper's xpra socket. It is in the host's IPC namespace: GTK uses MIT-SHM with the host X
+    helper's xpra socket, and on a Wayland desktop the desktop's Wayland socket: xpra then runs as
+    a Wayland client, which handles the keyboard layouts (through Xwayland xpra sees only "us"),
+    but has no tray icon. It is in the host's IPC namespace: GTK uses MIT-SHM with the host X
     server, which looks the shared-memory segments up by number in the host's namespace (from any
     other namespace the numbers name other programs' segments, and the client crashes). It has no
     network, except with a TCP display such as `ssh -X`, which needs the host network.
@@ -200,10 +236,11 @@ instance is a user service `cwrap-PROFILE.service`.
     from it.
 - **Build the GUI tree:** `cwrap admin fetch gui` builds the image `localhost/cwrap-gui` from
   `image/gui/Containerfile` in the admin's podman storage, which takes about 2 minutes. It is tagged
-  with its version and `latest`, and kept there. Its files, about 480 MB, are unpacked into
-  `apps/gui/VERSION`. Using the tree needs no podman image storage, so users' NFS homes are fine.
-  - `cwrap admin fetch gui --no-build` unpacks the image already built on this computer, for
-    example into another install.
+  with its version and `latest`, and kept there. Its files, about 480 MB, become the image
+  `apps/gui/VERSION.sqfs` (230 MB). Using the tree needs no podman images (but podman's storage
+  must still be on a local disk, see "Homes on NFS").
+  - `cwrap admin fetch gui --no-build` uses the image already built on this computer, for
+    example for another install.
   - Building needs podman, subordinate ids and a podman storage on local disk on the admin's
     computer.
   - `cwrap admin fetch all` skips the GUI tree where podman is missing.
@@ -235,22 +272,12 @@ instance is a user service `cwrap-PROFILE.service`.
   - `cwrap doctor` lists each port with its mechanism and whether its target answers;
     `journalctl --user -u cwrap-PROFILE-forward` shows the relay's connections that failed.
 - **`--gpu`** gives the sandboxes the NVIDIA devices and `/dev/dri` (`--device`), with the
-  driver libraries from the host's `/usr`, as with bwrap. CUDA works with and without
+  driver libraries from the host's `/usr`. CUDA works with and without
   subordinate ids. GUI apps still draw in software on the virtual display.
 
 Checked with `tests/verify-host.sh --gui` on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9,
 with and without subordinate ids, and on an IT-managed Ubuntu 22.04 workstation. `cwrap doctor`
 shows what the computer offers.
-
-**Choosing the runtime:** podman is the default. bwrap, the earlier runtime, stays available as a
-fallback:
-- for a whole installation: `[sandbox] runtime = bwrap` in `group.ini`;
-- for one user: `cwrap config set sandbox.runtime bwrap`;
-- at installation: `install.sh --runtime bwrap`.
-
-The bwrap runtime needs its own packages (see above), and xpra from the host or from
-`cwrap admin fetch xpra` (RHEL: EPEL's package, see "Runtime bwrap: RHEL 9"). It shares the
-host's network.
 
 ### IT-managed computers
 
@@ -258,9 +285,23 @@ host's network.
   or `passt`, and `catatonit`; `install.sh` lists what is missing.
 - **Directory-service accounts** (AD/SSSD) usually have no subordinate ids. cwrap then uses
   podman's single-id mode; nothing needs to be configured.
-- **Homes on NFS:** the whole sandbox base moves to the first usable local directory of
-  `[sandbox] local_candidates` (`/l/$USER /var/tmp/$USER` by default). Live binds mount nothing on
-  the host, so nothing gets stuck on NFS.
+- **Homes on NFS:**
+  - The whole sandbox base moves to the first usable local directory of `[sandbox]
+    local_candidates` (`/var/tmp/$USER` by default). Live binds mount nothing on the host,
+    so nothing gets stuck on NFS.
+  - **podman's own storage** must not be on NFS either: podman sets it up for every command, even
+    without images, and fails there. By default it is in `~/.local/share/containers`. When a user
+    has no `~/.config/containers/storage.conf` and that place is on a network filesystem,
+    `install.sh` writes one with `graphroot = <first usable local_candidates>/containers/storage`
+    (e.g. `/var/tmp/$USER/containers/storage`).
+  - With podman older than 4 (Ubuntu 22.04's 3.4), or where the kernel does not let normal users
+    make overlay mounts on that disk (tried with `podman unshare`; without podman, kernels before
+    5.13), the file also sets `mount_program = fuse-overlayfs`, and `install.sh` asks for the
+    package `fuse-overlayfs`.
+  - An existing `storage.conf` is never changed. If it puts the storage on NFS, `install.sh` and
+    `cwrap doctor` say so; the user (or IT) sets `graphroot` to a local disk.
+  - The file is in the shared home, so it applies on every computer: each needs that local
+    directory (or one it can create). `cwrap doctor` shows where the storage is.
 - **No root, no AppArmor profile, no setuid helper** is needed beyond the packages.
 
 **Trying it next to the main installation:** a second checkout of the branch on the share, with
@@ -268,102 +309,21 @@ its own `group.ini` and `apps/`, leaves everybody else on the main one. Testers 
 `install.sh`, which links their `~/.local/bin/cwrap` to it. Running the main one's `install.sh`
 switches them back.
 
-### Runtime bwrap: Ubuntu 24.04 user namespaces
-
-This and the next section apply to the bwrap runtime only. Podman needs nothing of this: Ubuntu's
-own AppArmor profiles for podman and crun allow their user namespaces.
-
-
-Ubuntu 24.04 restricts unprivileged user namespaces with AppArmor
-(`kernel.apparmor_restrict_unprivileged_userns = 1`). A program may create them only if an AppArmor
-profile for its executable allows it, and Ubuntu ships such profiles for Flatpak, Chrome, VS Code
-and others. Without one, bubblewrap fails with "setting up uid map: Permission denied".
-`install.sh` and `cwrap doctor` detect this and print the commands below.
-
-cwrap brings its own profile, `config/apparmor/cwrap`. It confines nothing and only allows user
-namespaces, like Ubuntu's profile for Flatpak. It attaches to the path of the cwrap *script*;
-bwrap and the sandbox inherit it from there. An administrator installs it once per computer:
-
-```bash
-sudo cp /m/phys/rota/software/cwrap/config/apparmor/cwrap /etc/apparmor.d/cwrap
-sudo apparmor_parser -r /etc/apparmor.d/cwrap
-```
-
-- **The paths.** The profile lists the share (`/m/phys/rota/software/cwrap/bin/cwrap`) and laptop
-  copies (`/home/*/.local/opt/claude-wrap/bin/cwrap`). If cwrap is installed elsewhere, adjust the
-  attachment line. AppArmor compares the real path after symlinks, so `~/.local/bin/cwrap` (a link)
-  is fine. `cwrap doctor` shows the profile in use, or the path that must match.
-- **The inherited profile.** Everything started from cwrap runs under the profile `cwrap`:
-  bwrap, the sandbox, and the apps in it (`cat /proc/self/attr/current` inside shows
-  `cwrap (unconfined)`). That is also why Claude Desktop and VS Code keep Chromium's own sandbox:
-  it needs nested user namespaces.
-- **What it opens.** Whoever can change a listed file can create user namespaces through it (on a
-  laptop: the user's own copy), and any program can do so by running `cwrap run ...`. This is the
-  same as what Flatpak's profile allows through `flatpak run`.
-- **Do not use Ubuntu's `bwrap-userns-restrict`** (package `apparmor-profiles`). It attaches to
-  `/usr/bin/bwrap` itself, which takes over Flatpak's sandboxes. Ubuntu enabled it in a 24.04
-  update in July 2024 and reverted it because Flatpak apps could not save files (LP #2072811).
-  Tested on 24.04.4 (2026-11-28): with it loaded, saving through O_TMPFILE + linkat fails inside
-  Flatpak with the same denial. It also takes capabilities away from the sandbox's programs, which
-  switches off Chromium's own sandbox.
-- **Not recommended either:** a profile with `userns` for `/usr/bin/bwrap` (opens the restriction to
-  every program, through bwrap), or switching the restriction off (`sysctl`).
-
-Tested on Ubuntu 24.04.4 with cwrap's profile: all of `tests/verify-host.sh --gui`, Claude
-Desktop with Chromium's sandbox, and Flatpak unaffected.
-
-### Runtime bwrap: Ubuntu 26.04
-
-Ubuntu 26.04 enables `bwrap-userns-restrict` by default. The profile is now shipped in the
-`apparmor` package, with the `mediate_deleted` flag aimed at the 2024 Flatpak breakage. bwrap
-works out of the box, and **no profile needs to be installed** for cwrap. cwrap's own profile
-would not apply here anyway: bwrap's profile takes over when cwrap starts bwrap.
-
-- Programs inside run under `bwrap//&unpriv_bwrap`, which allows no capabilities. They cannot
-  create user namespaces of their own. So Claude Desktop and VS Code run with `--no-sandbox`
-  (cwrap detects this; `cwrap doctor` says so).
-- Apps that join the GUI instance run unconfined, and the instance's session bus runs under bwrap's
-  profile. cwrap therefore starts that bus without dbus's AppArmor checks
-  (`lib/sandbox/dbus-session.conf`).
-- util-linux 2.41 changed how `nsenter` joins namespaces, and cwrap now enters the instance in two
-  steps (see `enter_outer_argv`).
-- `fusermount3` has an AppArmor profile that logs `capable` denials (`setuid`, `dac_override`).
-  Live binds work nevertheless.
-
-Tested on Ubuntu 26.04.1 (2026-11-28): all of `tests/verify-host.sh --gui`, Claude Desktop.
-
-### Runtime bwrap: RHEL 9 and its clones
-
-bwrap needs nothing special: unprivileged user namespaces are allowed, and SELinux does not
-confine bwrap started by a user. The RHEL-specific pieces:
-- **xpra comes from the host package.** `cwrap admin fetch xpra` fetches Debian/Ubuntu packages only,
-  so install EPEL's `xpra` (5.0 in EPEL 9; `install.sh --runtime bwrap` asks for it). It is
-  older than the 7.0 that cwrap uses elsewhere, with these limits:
-  - no mmap transfer: xpra 5 does not take a directory for `--mmap`, so windows are copied over the
-    socket (slower; `verify-host.sh` warns about it);
-  - no h264 decoding in EPEL's FFmpeg build, so xpra uses other picture encodings.
-  The podman runtime does not have these limits, as it brings its own xpra 7 (the GUI tree).
-- `/etc/nsswitch.conf` is a symlink to `/etc/authselect/nsswitch.conf`. cwrap binds its own
-  version over the link's target.
-- `gnome-keyring-daemon` has a file capability, so cwrap starts it through the dynamic loader
-  (as with podman).
-
-Tested on Rocky 9.9 (2026-11-29) as a user with and without subordinate ids: all of
-`tests/verify-host.sh --gui` (warnings: mmap, TIOCSTI), and a GTK window through xpra.
-
 ## Laptops
 
 A laptop gets its own copy, made and updated with rsync over ssh from a computer that has the
 share mounted:
 
 ```bash
-rsync SERVER:/m/phys/rota/software/cwrap/install.sh /tmp/
-bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
+rsync SERVER:/net/group/software/cwrap/install.sh /tmp/
+bash /tmp/install.sh --local --from SERVER:/net/group/software/cwrap
 ```
 
 - The copy goes to `~/.local/opt/claude-wrap` (`--local DIR` for another place). Only the
-  current app versions are copied (about 2.5 GB with the GUI tree), and xpra (runtime bwrap) only
-  for the laptop's Ubuntu release.
+  current app versions are copied (about 1.3 GB as images). A user with `[apps] prefer = dir`
+  gets the unpacked directories (about 2.5 GB) when the share has them: fetch with
+  `--format both` (or `[admin] format = both`) to offer that. Unpacked apps on a laptop's local
+  disk may start faster than through squashfuse.
 - `cwrap self-update` later fetches the new code and the new current versions from the same
   source (it is recorded in `.cwrap-install.json`). Unchanged files are hard-linked, not copied
   again; the switch to new versions happens only after everything has arrived. Two versions of
@@ -384,10 +344,9 @@ profile.
 ## Checking a computer
 
 ```bash
-cwrap doctor                     # host packages, podman or xpra, apps, sandbox start, DNS, identity
+cwrap doctor                     # host packages, podman, GUI tree, apps, sandbox start, DNS, identity
 tests/verify-host.sh             # end-to-end isolation checks in a throwaway profile
 tests/verify-host.sh --gui       # also the GUI instance (an xpra tray icon appears briefly)
-tests/verify-host.sh --runtime bwrap   # the other runtime than the configured one
 ```
 
 `verify-host.sh` uses a scratch profile with a fake home, its own sandbox base and podman's own
@@ -411,7 +370,7 @@ no sandbox at all.
 - `cwrap doctor` and `cwrap status` on their computer, with their `--profile`.
 - Logs in `$XDG_RUNTIME_DIR/cwrap/PROFILE/`: `instance.log` (the instance's manager and its
   sandbox), `client.log` (the xpra client on the desktop, appended at each reconnect) and, under
-  podman, `xpra.log` (Xvfb and the xpra server, cleared at the next start). They stay until logout.
+  podman, `xpra.log` (the GUI helper: the X server and xpra, cleared at the next start). They stay until logout.
   The apps log to `~/.cache/cwrap/` in the sandbox home. `journalctl --user -u cwrap-PROFILE`
   shows the service and podman's container events.
 - Containers: `podman ps --filter label=cwrap.instance=PROFILE` (helper and client) and

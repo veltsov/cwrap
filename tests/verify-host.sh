@@ -2,13 +2,12 @@
 # cwrap end-to-end check on a real computer: does the sandbox isolate what it should, and do the
 # pieces work together? Run it after installing cwrap on a new machine or OS release.
 #
-#   tests/verify-host.sh [--gui] [--keep] [--runtime podman|bwrap] [--scratch DIR] [--allow-nfs]
+#   tests/verify-host.sh [--gui] [--keep] [--scratch DIR] [--allow-nfs]
 #                         [--storage-tmpfs] [--set SECTION.KEY=VALUE]...
 #
 #   --gui        also start a GUI instance (needs a graphical session: an xpra tray icon appears
 #                for a few seconds; no app windows open)
 #   --keep       keep the scratch directory (for debugging)
-#   --runtime    check this runtime (default: the one the installation's configuration chooses)
 #   --scratch DIR  make the scratch directory in DIR (default: ~/.cache, or with ~/.cache on a
 #                network filesystem the first usable [sandbox] local_candidates disk)
 #   --allow-nfs  run on a network filesystem when no local disk is found (slow; podman may time out)
@@ -29,7 +28,6 @@
 set -u
 gui=no
 keep=no
-runtime=""
 scratch=""
 allow_nfs=no
 storage_tmpfs=no
@@ -39,13 +37,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --gui) gui=yes ;;
         --keep) keep=yes ;;
-        --runtime) runtime="${2:-}"; shift
-                   case "${runtime}" in podman|bwrap) ;; *) echo "--runtime: podman or bwrap" >&2; exit 2 ;; esac ;;
         --scratch) scratch="${2:-}"; shift; [ -n "${scratch}" ] || { echo "--scratch DIR" >&2; exit 2; } ;;
         --allow-nfs) allow_nfs=yes ;;
         --storage-tmpfs) storage_tmpfs=yes ;;
         --set) case "${2:-}" in *.*=*) sets+=("$2") ;; *) echo "--set SECTION.KEY=VALUE" >&2; exit 2 ;; esac; shift ;;
-        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -155,9 +151,6 @@ idle_stop = 5m
 [links]
 /cwrap-verify-link = /usr/share
 EOF
-if [ -n "${runtime}" ]; then
-    sed -i "s|^\[sandbox\]\$|[sandbox]\nruntime = ${runtime}|" "${XDG_CONFIG_HOME}/cwrap/profiles/verify.ini"
-fi
 for kv in ${sets[@]+"${sets[@]}"}; do
     "${cwrap}" --profile verify config set "${kv%%=*}" "${kv#*=}" >/dev/null || { echo "--set ${kv}: refused" >&2; exit 2; }
 done
@@ -208,8 +201,9 @@ cleanup() {
     if [ "$(systemctl --user is-active cwrap-verify.service 2>/dev/null)" = active ]; then
         cw stop --force >/dev/null 2>&1
     fi
-    cw wrkunbind --all >/dev/null 2>&1
     systemctl --user stop cwrap-verify-forward.service >/dev/null 2>&1
+    # the mounts of this install's app images: they are in the user's own podman namespace
+    "${cwrap}" _apps release >/dev/null 2>&1
     [ -n "${listeners}" ] && kill ${listeners} 2>/dev/null
     diagnostics "${orig_args[@]+"${orig_args[@]}"}" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' >> "${log}"
     echo "log: ${log}"
@@ -230,26 +224,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rt="$(cw _runtime 2>/dev/null)"
-echo "cwrap: $("${cwrap}" version 2>/dev/null), runtime ${rt:-?}   scratch: ${T} ($(stat -f -c %T "${T}"))"
+echo "cwrap: $("${cwrap}" version 2>/dev/null)   scratch: ${T} ($(stat -f -c %T "${T}"))"
 
 # --- setup ------------------------------------------------------------------------------------------------
 section "setup"
-if [ "${rt}" = podman ]; then
-    # podman sets up the scratch storage at its first command; do it here, timed, and make sure it
-    # is the scratch one before any check runs a container
-    t0=$(date +%s)
-    if timeout 300 podman info >"${T}/podman-init.log" 2>&1 && timeout 120 podman unshare true >>"${T}/podman-init.log" 2>&1; then
-        g="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
-        r="$(podman info --format '{{.Store.RunRoot}}' 2>/dev/null)"
-        case "${g}|${r}" in
-            "${S}|${P_made}/run") ok "podman's scratch storage set up ($(( $(date +%s) - t0 ))s; $(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null))" ;;
-            *) bad "podman would use other storage (${g}, ${r}), not the scratch one: stopping"; exit 1 ;;
-        esac
-    else
-        bad "podman could not set up the scratch storage:"; tail -5 "${T}/podman-init.log" | sed 's/^/        /'
-        exit 1
-    fi
+# podman sets up the scratch storage at its first command; do it here, timed, and make sure it
+# is the scratch one before any check runs a container
+t0=$(date +%s)
+if timeout 300 podman info >"${T}/podman-init.log" 2>&1 && timeout 120 podman unshare true >>"${T}/podman-init.log" 2>&1; then
+    g="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
+    r="$(podman info --format '{{.Store.RunRoot}}' 2>/dev/null)"
+    case "${g}|${r}" in
+        "${S}|${P_made}/run") ok "podman's scratch storage set up ($(( $(date +%s) - t0 ))s; $(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null))" ;;
+        *) bad "podman would use other storage (${g}, ${r}), not the scratch one: stopping"; exit 1 ;;
+    esac
+else
+    bad "podman could not set up the scratch storage:"; tail -5 "${T}/podman-init.log" | sed 's/^/        /'
+    exit 1
 fi
 if cw init >"${T}/init.log" 2>&1; then
     ok "cwrap init (sandbox home, identity files)"
@@ -284,18 +275,31 @@ check "the real home's files are not visible (own sandbox home)" inside sh -c '!
 check "the real ~/.ssh is not visible" inside sh -c '! test -e "$HOME/.ssh/id_verify"'
 if inside env | grep -q '^SSH_AUTH_SOCK='; then bad "host environment leaks (SSH_AUTH_SOCK)"; else ok "host environment is not passed (SSH_AUTH_SOCK)"; fi
 check "/usr is read-only" inside sh -c '! touch /usr/cwrap-verify 2>/dev/null'
-if [ "${rt}" = podman ]; then
-    # the session's own root (on the runtime tmpfs): nothing of the host's /run
-    check "/run is the session's own (no host system bus, no host user runtime dir)" \
-        inside sh -c '! test -e /run/dbus/system_bus_socket && ! test -e /run/user/$(id -u)/bus && ! test -e /run/user/$(id -u)/systemd'
-else
-    [ "$(inside findmnt -n -o FSTYPE /run)" = tmpfs ] && ok "/run is a private tmpfs" || bad "/run is not a tmpfs"
-fi
+# the session's own root (on the runtime tmpfs): nothing of the host's /run
+check "/run is the session's own (no host system bus, no host user runtime dir)" \
+    inside sh -c '! test -e /run/dbus/system_bus_socket && ! test -e /run/user/$(id -u)/bus && ! test -e /run/user/$(id -u)/systemd'
 n="$(inside sh -c 'ls -d /proc/[0-9]* | wc -l')"
 [ -n "${n}" ] && [ "${n}" -lt 20 ] && ok "own PID namespace (${n} processes visible)" || bad "host processes visible (${n:-?})"
 check "[links] symlink exists inside" inside test -L /cwrap-verify-link
 check "cwrap's host-side run directory is not visible (/run/cwrap holds only lib, apps)" \
     inside sh -c '[ -z "$(ls -A /run/cwrap | grep -vx "lib\|apps")" ] && ! ls -A "/run/user/$(id -u)" | grep -qx cwrap'
+
+# --- app images (APP/VERSION.sqfs, mounted with squashfuse in podman's namespace) -----------------------
+inst="$(dirname "$(dirname "${cwrap}")")"
+images=()
+for a in claude-desktop vscode firefox gui; do
+    v="$(cat "${inst}/apps/${a}/current" 2>/dev/null)"
+    [ -n "${v}" ] && [ -f "${inst}/apps/${a}/${v}.sqfs" ] && images+=("${a}")
+done
+if [ ${#images[@]} -gt 0 ]; then
+    section "app images (${images[*]})"
+    for a in "${images[@]}"; do
+        [ "${a}" = gui ] && continue           # the GUI helper's (checked with --gui)
+        check "${a}: its image is in the sandbox (/run/cwrap/apps/${a})" inside sh -c "[ -n \"\$(ls -A /run/cwrap/apps/${a})\" ]"
+        check "${a}: read-only" inside sh -c "! touch /run/cwrap/apps/${a}/cwrap-verify 2>/dev/null"
+    done
+    check "the images are not mounted on the host" sh -c "! grep -q ' ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/.apps/' /proc/self/mountinfo"
+fi
 
 # --- what is shared on purpose ----------------------------------------------------------------------------
 section "sharing"
@@ -323,8 +327,6 @@ for fam,addr,name in ((socket.AF_INET,("127.0.0.1",int(sys.argv[1])),"loopback")
 print(" ".join(r) or "none")' "${port}" "${abs}")"
 if [ "${reach}" = none ]; then
     ok "host 127.0.0.1 and host abstract sockets are not reachable"
-elif [ "${rt}" = bwrap ]; then
-    warn "host services reachable from the sandbox (${reach}): the bwrap runtime shares the host network (docs/SECURITY.md)"
 else
     bad "host services reachable from the sandbox: ${reach:-?}"
 fi
@@ -332,114 +334,131 @@ kill ${listeners} 2>/dev/null; listeners=""
 t="$(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null)"
 case "${t}" in
     0) ok "kernel blocks TIOCSTI terminal injection" ;;
-    1) warn "kernel allows TIOCSTI: interactive sandboxes could inject input into your terminal (see docs/SECURITY.md)" ;;
-    *) warn "kernel has no TIOCSTI switch (older than 6.2): see docs/SECURITY.md" ;;
+    *)  # push "echo cwrap-injected" into the terminal from inside an interactive sandbox, then see
+        # whether the shell around it (in a terminal of its own, made by script) reads it afterwards.
+        # script's input stays open (sleep): an EOF from it would reach that shell before the text
+        inj='import fcntl, termios
+for c in "echo cwrap-injected\n": fcntl.ioctl(0, termios.TIOCSTI, c.encode())
+print("pushed")'
+        out="$(cd "${HOME}" && sleep 15 | timeout 120 script -qec "'${cwrap}' --profile verify --no-cwd run python3 -c '${inj}'; read -t 3 l; echo \"after:\${l}\"" /dev/null 2>&1 | tr -d '\r')"
+        case "${out}" in
+            *pushed*after:echo\ cwrap-injected*) bad "TIOCSTI: input pushed inside the sandbox reached your terminal" ;;
+            *pushed*after:*) ok "kernel allows TIOCSTI, but input pushed inside the sandbox stays there (own terminal)" ;;
+            *) warn "TIOCSTI check inconclusive: $(echo "${out}" | tail -2 | tr '\n' ' ')" ;;
+        esac ;;
 esac
 
 # --- live binds -------------------------------------------------------------------------------------------
 section "live binds"
-if [ "${rt}" = podman ]; then
-    # injected into the running containers: no bindfs, nothing mounted on the host. A directory
-    # gets its own path too unless it is in a system directory (e.g. a scratch dir under /var/tmp)
-    cw --no-cwd run sh -c "for i in \$(seq 50); do [ -e '/wrk${T}/live/hello' ] && break; sleep 0.2; done; sleep 0.5
-        [ -e '/wrk${T}/live/hello' ] || exit 1; [ -e '${T}/live/hello' ] && echo own; exit 0" \
-        >"${T}/waiter.out" 2>/dev/null &
-    waiter=$!
-    sleep 1
-    cw wrkbind "${T}/live" >/dev/null 2>&1
-    own=no
-    cw wrkbind 2>/dev/null | grep -q "\[own+wrk\] ${T}/live\$" && own=yes
-    if wait "${waiter}"; then
-        if [ "${own}" = yes ] && grep -qx own "${T}/waiter.out"; then
-            ok "cwrap wrkbind: a directory appears in an already running sandbox, at /wrk/<path> and its own path"
-        elif [ "${own}" = yes ]; then
-            bad "cwrap wrkbind: the directory appeared under /wrk, but not at its own path"
-        else
-            ok "cwrap wrkbind: a directory appears in an already running sandbox at /wrk/<path> (${T} is in a system directory: no own path)"
-        fi
+# a directory added to one running sandbox (a worker), injected into it: nothing mounted on the
+# host. It is at its own path unless that is in a system directory (e.g. a scratch dir under
+# /var/tmp): then under /wrk
+cw --no-cwd run sleep 600 >/dev/null 2>&1 &
+keeper=$!
+wk=""
+for _ in $(seq 60); do
+    wk="$(cw status 2>/dev/null | sed -n 's/^    \(run-[0-9a-f]*\)\(: none\)\{0,1\}$/\1/p' | head -1)"
+    [ -n "${wk}" ] && break; sleep 0.5
+done
+ctr="cwrap-verify-${wk}"
+pexec() { podman exec "${ctr}" sh -c "$1" >/dev/null 2>&1; }
+topdst() {   # where bind number $1 of the worker is inside
+    cw bind 2>/dev/null | awk -v n="#$1" '$1 == n { print ($2 == "read-only") ? $3 : $2 }'
+}
+mkdir -p "${T}/stack/a/task1"; echo task > "${T}/stack/a/task1/f"
+if [ -z "${wk}" ]; then
+    bad "no running sandbox to bind into (cwrap status shows none)"
+else
+    cw bind --to "${wk}" "${T}/live" </dev/null >/dev/null 2>&1
+    P="$(topdst 1)"; own=no; [ "${P}" = "${T}/live" ] && own=yes
+    if [ -n "${P}" ] && pexec "cat '${P}/hello'"; then
+        ok "cwrap bind: a directory appears in a running sandbox ($([ "${own}" = yes ] && echo "at its own path" || echo "as ${P}: ${T} is in a system directory"))"
     else
-        bad "cwrap wrkbind: the directory did not appear in the running sandbox"
+        bad "cwrap bind: the directory did not appear in the running sandbox (${P:-not listed})"
     fi
     grep -q "${T}/live" /proc/self/mountinfo && bad "a live bind is mounted on the host" || ok "nothing mounted on the host for live binds"
-    label="$([ "${own}" = yes ] && echo "\[own+wrk\] ${T}/live" || echo "\[wrk\] *\/wrk${T}/live")"
-    cw status 2>/dev/null | grep -q "${label}\$" && ok "cwrap status lists it as $(echo "${label}" | cut -d' ' -f1 | tr -d '\\')" ||
-        bad "cwrap status: $(cw status 2>&1 | grep live)"
-    owncheck() { [ "${own}" = yes ] && echo "$1" || echo true; }
-    check "a sandbox started later gets it too" inside sh -c "cat '/wrk${T}/live/hello' && $(owncheck "cat '${T}/live/hello'")"
-    cw wrkbind --ro "${T}/live2" >/dev/null 2>&1
-    check "a --ro live bind is read-only" inside sh -c "test -e '/wrk${T}/live2/hello' && ! touch '/wrk${T}/live2/x' 2>/dev/null && $(owncheck "! touch '${T}/live2/x' 2>/dev/null")"
-    check "/wrk is read-only inside" inside sh -c '! touch /wrk/x 2>/dev/null'
-    cw wrkunbind --all >/dev/null 2>&1
-    [ -z "$(cw wrkbind 2>/dev/null | grep '\[wrk\]\|\[own+wrk\]')" ] && ok "cwrap wrkunbind --all" || bad "binds left after wrkunbind --all"
-elif command -v bindfs >/dev/null; then
-    cw --no-cwd run sh -c "for i in \$(seq 50); do [ -e '/wrk${T}/live/hello' ] && exit 0; sleep 0.2; done; exit 1" \
-        >/dev/null 2>&1 &
-    waiter=$!
-    sleep 1
-    if cw wrkbind "${T}/live" >/dev/null 2>&1 && wait "${waiter}"; then
-        ok "cwrap wrkbind: a directory appears in an already running sandbox as /wrk/<path>"
+    cw status 2>/dev/null | grep -A5 "^    ${wk}\$" | grep -q "#1 .*${T}/live" && ok "cwrap status lists it under that sandbox" ||
+        bad "cwrap status: $(cw status 2>&1 | grep -A5 "${wk}")"
+    check "another sandbox does not get it" inside sh -c "! test -e '${P}/hello'"
+    cw bind --to "${wk}" --ro "${T}/live2" </dev/null >/dev/null 2>&1
+    P2="$(topdst 2)"
+    check "a --ro live bind is read-only" pexec "test -e '${P2}/hello' && ! touch '${P2}/x'"
+    check "/wrk is read-only inside" pexec '! touch /wrk/x'
+    # stacking: a read-write parent over a read-only bind, then taken off again
+    cw bind --to "${wk}" --ro "${T}/stack/a/task1" </dev/null >/dev/null 2>&1
+    T1="$(topdst 3)"
+    out="$(cw bind --to "${wk}" "${T}/stack/a" </dev/null 2>&1)"
+    case "${out}" in *--cover-ro*) ok "read-write over a read-only bind is refused without a terminal" ;;
+                     *) bad "read-write over read-only, no terminal: ${out}" ;; esac
+    cw --cover-ro bind --to "${wk}" "${T}/stack/a" </dev/null >/dev/null 2>&1
+    check "with --cover-ro the parent is stacked on top (task1 writable)" pexec "touch '${T1}/w1'"
+    cw unbind --to "${wk}" </dev/null >/dev/null 2>&1
+    check "cwrap unbind takes the latest off (task1 read-only again)" pexec "test -e '${T1}/f' && ! touch '${T1}/w2'"
+    cw --cover-ro bind --to "${wk}" "${T}/stack/a" </dev/null >/dev/null 2>&1
+    cw unbind --to "${wk}" 3 </dev/null >/dev/null 2>&1
+    if pexec "touch '${T1}/w3'" && [ "$(topdst 3)" = "$(dirname "${T1}")" ]; then
+        ok "unbinding a lower bind keeps the later one over it (#4 became #3)"
     else
-        bad "cwrap wrkbind: the directory did not appear in the running sandbox"
+        bad "after unbinding #3: $(cw bind 2>&1 | tr '\n' ' ')"
     fi
-    check "/wrk is read-only inside" inside sh -c '! touch /wrk/x 2>/dev/null'
-    cw wrkunbind --all >/dev/null 2>&1
-    [ -z "$(cw wrkbind 2>/dev/null | grep '\[wrk\]\|\[own+wrk\]')" ] && ok "cwrap wrkunbind --all" || bad "binds left after wrkunbind --all"
-else
-    warn "bindfs is not installed: live binds not checked"
+    cw unbind --to "${wk}" --all </dev/null >/dev/null 2>&1
+    [ -z "$(cw bind 2>/dev/null | grep '#')" ] && ! pexec "test -e '${P}/hello'" &&
+        ok "cwrap unbind --all" || bad "binds left after unbind --all: $(cw bind 2>&1 | tr '\n' ' ')"
+    out="$(cw wrkbind --to "${wk}" "${T}/live" </dev/null 2>&1; cw wrkunbind --to "${wk}" </dev/null 2>&1)"
+    [ -z "$(cw bind 2>/dev/null | grep '#')" ] && ok "the old names wrkbind and wrkunbind still work" || bad "wrkbind/wrkunbind: ${out}"
 fi
+podman kill "${ctr}" >/dev/null 2>&1; wait "${keeper}" 2>/dev/null
 
-# --- port forwarding ([forward], runtime podman) --------------------------------------------------------------
+# --- port forwarding ([forward]) --------------------------------------------------------------
 fwd=no
-if [ "${rt}" = podman ]; then
-    section "port forwarding"
-    fetch='import sys, urllib.request
+section "port forwarding"
+fetch='import sys, urllib.request
 try: print(urllib.request.urlopen(sys.argv[1], timeout=8).read().decode().strip())
 except Exception as e: print("error: %s" % e)'
-    serve() {   # serve ADDRESS PORT TEXT: a throwaway web server on the host
-        mkdir -p "${T}/www-$2"; echo "$3" > "${T}/www-$2/index.html"
-        python3 -m http.server --bind "$1" --directory "${T}/www-$2" "$2" >/dev/null 2>&1 &
-        listeners="${listeners} $!"
-    }
-    pl=$((20000 + RANDOM % 10000)); pl2=$((pl + 1)); px=$((pl + 2)); pr=$((pl + 3)); pv=$((pl + 4))
-    lan="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
-    serve 127.0.0.1 "${pl}" forwarded-local          # on both loopback addresses: pasta can take it
-    python3 -m http.server --bind ::1 --directory "${T}/www-${pl}" "${pl}" >/dev/null 2>&1 &
+serve() {   # serve ADDRESS PORT TEXT: a throwaway web server on the host
+    mkdir -p "${T}/www-$2"; echo "$3" > "${T}/www-$2/index.html"
+    python3 -m http.server --bind "$1" --directory "${T}/www-$2" "$2" >/dev/null 2>&1 &
     listeners="${listeners} $!"
-    serve 127.0.0.1 "${pv}" forwarded-v4only         # 127.0.0.1 only: cwrap's relay
-    serve 127.0.0.1 "${px}" not-forwarded
-    [ -n "${lan}" ] && serve "${lan}" "${pr}" forwarded-remote
-    sleep 0.5
-    {
-        echo "[forward]"
-        echo "${pl} = ${pl}"
-        echo "${pl2} = 127.0.0.1:${pl}"
-        echo "${pv} = 127.0.0.1:${pv}"
-        [ -n "${lan}" ] && echo "${pr} = ${lan}:${pr}"
-    } >> "${XDG_CONFIG_HOME}/cwrap/profiles/verify.ini"
-    fwd=yes
-    dry="$(cw --dry-run run true 2>/dev/null)"
-    how="$(grep -q -- "-T,${pl}:${pl}" <<<"${dry}" && echo "pasta -T" || echo "cwrap's relay")"
-    howv="$(grep -q -- "-T,${pv}:${pv}" <<<"${dry}" && echo "pasta -T" || echo "cwrap's relay")"
-    out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${pl}/")"
-    [ "${out}" = forwarded-local ] && ok "a host 127.0.0.1 port reaches the sandbox (${how})" || bad "forwarded 127.0.0.1:${pl}: ${out}"
-    out="$(inside python3 -c "${fetch}" "http://localhost:${pl2}/")"
-    [ "${out}" = forwarded-local ] && ok "under another port number, by the name localhost" || bad "forwarded localhost:${pl2} -> ${pl}: ${out}"
-    out="$(inside python3 -c "${fetch}" "http://localhost:${pv}/")"
-    [ "${out}" = forwarded-v4only ] && ok "a service on 127.0.0.1 only, by the name localhost (${howv})" || bad "forwarded localhost:${pv} (127.0.0.1 only): ${out}"
-    out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${px}/")"
-    case "${out}" in error:*) ok "a host port that is not listed stays unreachable" ;; *) bad "unlisted host port ${px} is reachable: ${out}" ;; esac
-    if [ -n "${lan}" ]; then
-        out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${pr}/")"
-        [ "${out}" = forwarded-remote ] && ok "another address (${lan}:${pr}) through cwrap's relay" || bad "forwarded ${lan}:${pr}: ${out}"
-    else
-        warn "no non-loopback address here: forwarding to another address not checked"
-    fi
-    out="$(cd "${HOME}/proj" && cw --net none run python3 -c "${fetch}" "http://127.0.0.1:${pl}/" 2>/dev/null)"
-    [ "${out}" = forwarded-local ] && ok "--net none: the forwarded port still works (relay), nothing else" || bad "--net none forward: ${out}"
-    systemctl --user is-active cwrap-verify-forward.service >/dev/null 2>&1 && ok "the relay runs as cwrap-verify-forward.service" ||
-        bad "the relay service cwrap-verify-forward.service is not running"
-    grep -q "forward: sandbox port ${pl} " <(cw doctor 2>&1) && ok "cwrap doctor lists the forwards" || bad "cwrap doctor does not list the forwards"
+}
+pl=$((20000 + RANDOM % 10000)); pl2=$((pl + 1)); px=$((pl + 2)); pr=$((pl + 3)); pv=$((pl + 4))
+lan="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+serve 127.0.0.1 "${pl}" forwarded-local          # on both loopback addresses: pasta can take it
+python3 -m http.server --bind ::1 --directory "${T}/www-${pl}" "${pl}" >/dev/null 2>&1 &
+listeners="${listeners} $!"
+serve 127.0.0.1 "${pv}" forwarded-v4only         # 127.0.0.1 only: cwrap's relay
+serve 127.0.0.1 "${px}" not-forwarded
+[ -n "${lan}" ] && serve "${lan}" "${pr}" forwarded-remote
+sleep 0.5
+{
+    echo "[forward]"
+    echo "${pl} = ${pl}"
+    echo "${pl2} = 127.0.0.1:${pl}"
+    echo "${pv} = 127.0.0.1:${pv}"
+    [ -n "${lan}" ] && echo "${pr} = ${lan}:${pr}"
+} >> "${XDG_CONFIG_HOME}/cwrap/profiles/verify.ini"
+fwd=yes
+dry="$(cw --dry-run run true 2>/dev/null)"
+how="$(grep -q -- "-T,${pl}:${pl}" <<<"${dry}" && echo "pasta -T" || echo "cwrap's relay")"
+howv="$(grep -q -- "-T,${pv}:${pv}" <<<"${dry}" && echo "pasta -T" || echo "cwrap's relay")"
+out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${pl}/")"
+[ "${out}" = forwarded-local ] && ok "a host 127.0.0.1 port reaches the sandbox (${how})" || bad "forwarded 127.0.0.1:${pl}: ${out}"
+out="$(inside python3 -c "${fetch}" "http://localhost:${pl2}/")"
+[ "${out}" = forwarded-local ] && ok "under another port number, by the name localhost" || bad "forwarded localhost:${pl2} -> ${pl}: ${out}"
+out="$(inside python3 -c "${fetch}" "http://localhost:${pv}/")"
+[ "${out}" = forwarded-v4only ] && ok "a service on 127.0.0.1 only, by the name localhost (${howv})" || bad "forwarded localhost:${pv} (127.0.0.1 only): ${out}"
+out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${px}/")"
+case "${out}" in error:*) ok "a host port that is not listed stays unreachable" ;; *) bad "unlisted host port ${px} is reachable: ${out}" ;; esac
+if [ -n "${lan}" ]; then
+    out="$(inside python3 -c "${fetch}" "http://127.0.0.1:${pr}/")"
+    [ "${out}" = forwarded-remote ] && ok "another address (${lan}:${pr}) through cwrap's relay" || bad "forwarded ${lan}:${pr}: ${out}"
+else
+    warn "no non-loopback address here: forwarding to another address not checked"
 fi
+out="$(cd "${HOME}/proj" && cw --net none run python3 -c "${fetch}" "http://127.0.0.1:${pl}/" 2>/dev/null)"
+[ "${out}" = forwarded-local ] && ok "--net none: the forwarded port still works (relay), nothing else" || bad "--net none forward: ${out}"
+systemctl --user is-active cwrap-verify-forward.service >/dev/null 2>&1 && ok "the relay runs as cwrap-verify-forward.service" ||
+    bad "the relay service cwrap-verify-forward.service is not running"
+grep -q "forward: sandbox port ${pl} " <(cw doctor 2>&1) && ok "cwrap doctor lists the forwards" || bad "cwrap doctor does not list the forwards"
 
 # --- GUI instance -----------------------------------------------------------------------------------------
 if [ "${gui}" = yes ]; then
@@ -466,16 +485,20 @@ if [ "${gui}" = yes ]; then
         else
             bad "session bus: ${theirs:-not reachable} (yours: ${mine:-?})"
         fi
+        # no desktop portal: Electron would use it for its file dialogs, and it does not work there
+        v="$(cw --gui run sh -c 'timeout 10 busctl --user call org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.DBus.Peer Ping 2>&1 || echo no-portal' 2>/dev/null)"
+        case "${v}" in
+            *no-portal*) ok "no desktop portal on the private bus (apps use their own file dialog)" ;;
+            *) bad "a desktop portal answers on the private bus: ${v}" ;;
+        esac
         v="$(cw --gui run sh -c 'echo verify-secret | timeout 20 secret-tool store --label=cwrap-verify cwrap-verify 1 && timeout 20 secret-tool lookup cwrap-verify 1' 2>/dev/null)"
         [ "${v}" = verify-secret ] && ok "sandbox keyring stores and returns a secret without asking" || warn "sandbox keyring did not answer (secret-tool missing, or keyring off?)"
         rl="$(cw --gui run sh -c 'ls -A /run/cwrap' 2>/dev/null | tr '\n' ' ')"
         case " ${rl}" in
             *" instance.json "*|*" instance.log "*|*" client.log "*|*" active.lock "*|*" xpra.log "*|*" host.xauth "*)
                 bad "the instance sees cwrap's host-side state: ${rl}" ;;
-            *" xpra.sock "*) [ "${rt}" = bwrap ] && ok "the instance sees only its shared run files (${rl% })" \
-                                                   || bad "the xpra socket is in the desktop sandbox: ${rl}" ;;
-            *" ready "*) [ "${rt}" = podman ] && ok "the instance sees only its shared run files (${rl% })" \
-                                                || bad "unexpected /run/cwrap in the instance: ${rl}" ;;
+            *" xpra.sock "*) bad "the xpra socket is in the desktop sandbox: ${rl}" ;;
+            *" ready "*) ok "the instance sees only its shared run files (${rl% })" ;;
             *) bad "unexpected /run/cwrap in the instance: ${rl}" ;;
         esac
         clog="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/client.log"
@@ -486,54 +509,98 @@ if [ "${gui}" = yes ]; then
             last_attach | tail -n +2 | grep -qi "mmap\|desktop size" && break
             sleep 0.5
         done
+        if last_attach | grep -qi "failed to initialize Gtk\|Authorization required\|Invalid MIT-MAGIC-COOKIE\|cannot open display"; then
+            bad "the xpra client cannot open your display ${DISPLAY}: $(last_attach | grep -v "^===" | grep -i -m1 "Authorization\|MIT-MAGIC\|display")"
+        elif last_attach | tail -n +2 | grep -qi "mmap\|desktop size"; then
+            ok "xpra client attached to your display ${DISPLAY}"
+        else
+            bad "the xpra client did not attach, see ${clog}"
+        fi
+        # a Wayland desktop: xpra as a Wayland client (it then handles the keyboard layouts)
+        wsock="${WAYLAND_DISPLAY:-}"
+        [ -n "${wsock}" ] && [ "${wsock#/}" = "${wsock}" ] && wsock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${wsock}"
+        if [ -n "${wsock}" ] && [ -S "${wsock}" ]; then
+            if last_attach | grep -q "GTK3 Wayland client"; then ok "xpra client runs as a Wayland client (Wayland desktop)"
+            else bad "Wayland desktop, but the xpra client is not a Wayland client, see ${clog}"; fi
+        elif last_attach | grep -q "GTK3 X11 client"; then
+            ok "xpra client runs as an X11 client"
+        else
+            bad "the xpra client is not an X11 client, see ${clog}"
+        fi
         if last_attach | tail -n +2 | grep -i "mmap" | grep -qi "error\|fail\|not in an allowed"; then
             warn "xpra's mmap transfer failed (slower windows), see ${clog}"
         else
             ok "xpra client log has no mmap errors"
         fi
-        if [ "${rt}" = podman ]; then
-            ctr() { podman ps --filter label=cwrap.instance=verify --filter "label=cwrap.kind=$1" --format '{{.Names}}'; }
-            ipc() { readlink "/proc/$(podman inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)/ns/ipc" 2>/dev/null; }
-            helper="$(ctr xpra)"; client="$(ctr xpra-client)"
-            sandbox="$(podman ps --filter label=cwrap.profile=verify --filter label=cwrap.kind=gui --format '{{.Names}}')"
-            [ -n "${helper}" ] && [ -n "${client}" ] && [ -n "${sandbox}" ] &&
-                ok "three containers: GUI helper, xpra client, desktop sandbox" || bad "containers: helper '${helper}', client '${client}', sandbox '${sandbox}'"
-            self_ipc="$(readlink /proc/self/ns/ipc)"
-            [ "$(ipc "${client}")" = "${self_ipc}" ] && [ -n "$(ipc "${helper}")" ] && [ "$(ipc "${helper}")" != "${self_ipc}" ] &&
-                [ "$(ipc "${sandbox}")" = "$(ipc "${helper}")" ] &&
-                ok "IPC: the client shares the host's (MIT-SHM with your X server), the sandbox the helper's" ||
-                bad "IPC namespaces: client $(ipc "${client}"), helper $(ipc "${helper}"), sandbox $(ipc "${sandbox}"), host ${self_ipc}"
-            [ "$(podman inspect -f '{{.HostConfig.NetworkMode}}' "${helper}" 2>/dev/null)" = none ] &&
-                ok "the GUI helper has no network" || bad "the GUI helper has a network"
-            hx="$(echo "${DISPLAY}" | sed -n 's/^:\([0-9]*\).*/\1/p')"
-            if [ -n "${hx}" ]; then
-                check "your X display is not reachable from the sandbox" \
-                    cw --gui run sh -c "! test -S /tmp/.X11-unix/X${hx} && ! DISPLAY=:${hx} timeout 5 xdpyinfo >/dev/null 2>&1"
-            fi
-            podman kill "${client}" >/dev/null 2>&1
-            new=""
-            for _ in $(seq 40); do new="$(ctr xpra-client)"; [ -n "${new}" ] && [ "${new}" != "${client}" ] && break; sleep 0.5; done
-            [ -n "${new}" ] && [ "${new}" != "${client}" ] && ok "a lost xpra client is restarted (${new})" || bad "the xpra client was not restarted"
+        # the mmap area is a file on the runtime tmpfs: one larger than its free space ends the
+        # xpra server with SIGBUS once xpra has written that much (xpra's own minimum: 2GB)
+        msize="$(last_attach | head -1 | grep -o "XPRA_MMAP_MAX_SIZE=[0-9]*" | cut -d= -f2)"
+        tsize="$(df -B1 --output=size "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>/dev/null | tail -1 | tr -d ' ')"
+        if last_attach | head -1 | grep -q -- "--mmap=no"; then
+            warn "no room for xpra's mmap area on the runtime tmpfs ($((tsize >> 20))MB): slower windows"
+        elif [ -z "${msize}" ]; then
+            bad "the xpra client has xpra's own mmap size (2GB), not one fitting the runtime tmpfs ($((tsize >> 20))MB)"
+        elif [ $((msize * 4)) -gt "${tsize}" ]; then
+            bad "xpra's mmap area ($((msize >> 20))MB) is more than a quarter of the runtime tmpfs ($((tsize >> 20))MB)"
+        else
+            ok "xpra's mmap area ($((msize >> 20))MB) fits the runtime tmpfs ($((tsize >> 20))MB)"
         fi
+        xlog="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cwrap/verify/xpra.log"
+        hsize="$(xdpyinfo 2>/dev/null | sed -n 's/^ *dimensions: *\([0-9]*x[0-9]*\) pixels.*/\1/p' | head -1)"
+        if [ ! -s "${xlog}" ]; then
+            bad "no GUI helper log ${xlog}"
+        elif [ -n "${hsize}" ] && ! grep -qE " ${hsize} [0-9.]+Hz|display now set to ${hsize}" "${xlog}"; then
+            bad "the sandbox display was not resized to your screen (${hsize}), see ${xlog}"
+        elif grep -q "DPI Issue" "${xlog}" 2>/dev/null; then
+            bad "xpra reported a DPI issue after resizing to your screen, see ${xlog}"
+        elif grep -q "no Xorg dummy driver" "${xlog}" 2>/dev/null; then
+            warn "the GUI tree has no Xorg dummy driver: its display is Xvfb (admin: cwrap admin fetch gui)"
+        else
+            ok "the sandbox display is Xdummy, and xpra reports no DPI issue"
+        fi
+        ctr() { podman ps --filter label=cwrap.instance=verify --filter "label=cwrap.kind=$1" --format '{{.Names}}'; }
+        ipc() { readlink "/proc/$(podman inspect -f '{{.State.Pid}}' "$1" 2>/dev/null)/ns/ipc" 2>/dev/null; }
+        helper="$(ctr xpra)"; client="$(ctr xpra-client)"
+        sandbox="$(podman ps --filter label=cwrap.profile=verify --filter label=cwrap.kind=gui --format '{{.Names}}')"
+        [ -n "${helper}" ] && [ -n "${client}" ] && [ -n "${sandbox}" ] &&
+            ok "three containers: GUI helper, xpra client, desktop sandbox" || bad "containers: helper '${helper}', client '${client}', sandbox '${sandbox}'"
+        self_ipc="$(readlink /proc/self/ns/ipc)"
+        [ "$(ipc "${client}")" = "${self_ipc}" ] && [ -n "$(ipc "${helper}")" ] && [ "$(ipc "${helper}")" != "${self_ipc}" ] &&
+            [ "$(ipc "${sandbox}")" = "$(ipc "${helper}")" ] &&
+            ok "IPC: the client shares the host's (MIT-SHM with your X server), the sandbox the helper's" ||
+            bad "IPC namespaces: client $(ipc "${client}"), helper $(ipc "${helper}"), sandbox $(ipc "${sandbox}"), host ${self_ipc}"
+        [ "$(podman inspect -f '{{.HostConfig.NetworkMode}}' "${helper}" 2>/dev/null)" = none ] &&
+            ok "the GUI helper has no network" || bad "the GUI helper has a network"
+        hx="$(echo "${DISPLAY}" | sed -n 's/^:\([0-9]*\).*/\1/p')"
+        if [ -n "${hx}" ]; then
+            check "your X display is not reachable from the sandbox" \
+                cw --gui run sh -c "! test -S /tmp/.X11-unix/X${hx} && ! DISPLAY=:${hx} timeout 5 xdpyinfo >/dev/null 2>&1"
+        fi
+        podman kill "${client}" >/dev/null 2>&1
+        new=""
+        for _ in $(seq 40); do new="$(ctr xpra-client)"; [ -n "${new}" ] && [ "${new}" != "${client}" ] && break; sleep 0.5; done
+        [ -n "${new}" ] && [ "${new}" != "${client}" ] && ok "a lost xpra client is restarted (${new})" || bad "the xpra client was not restarted"
         if [ "${own:-yes}" = no ]; then
             warn "not checked: a directory joining the GUI instance at its own path (${T} is in a system directory)"
-        elif [ "${rt}" = podman ] || command -v bindfs >/dev/null; then
+        else
             out="$(cd "${T}/live2" && cw --gui run sh -c 'pwd; cat hello' 2>/dev/null)"
             [ "${out}" = "$(printf '%s\nlive bind 2' "${T}/live2")" ] &&
                 ok "a directory joins the running GUI instance at its own path" || bad "directory not at its own path in the GUI instance: ${out}"
+            # (earlier --gui runs of this script bound their own current directory before it)
+            cw bind 2>/dev/null | grep -A9 '^gui-' | grep -q "#[0-9]* .*${T}/live2  (run --gui)" &&
+                ok "it is a live bind of the GUI instance's sandbox" || bad "GUI binds: $(cw bind 2>&1 | tr '\n' ' ')"
+            cw unbind </dev/null >/dev/null 2>&1
+            ! cw bind 2>/dev/null | grep -q "${T}/live2" && ok "cwrap unbind (no --to): the GUI instance's latest bind" ||
+                bad "GUI binds after unbind: $(cw bind 2>&1 | tr '\n' ' ')"
         fi
         if cw stop >/dev/null 2>&1 && [ "$(systemctl --user is-active cwrap-verify.service)" != active ]; then
             ok "cwrap stop ends the GUI instance"
         else
             bad "cwrap stop did not end the GUI instance"
         fi
-        if [ "${rt}" = podman ]; then
-            sleep 1
-            left="$(podman ps -a --filter label=cwrap.instance=verify --format '{{.Names}}'; podman ps -a --filter label=cwrap.profile=verify --format '{{.Names}}')"
-            [ -z "${left}" ] && ok "no containers left after stop" || bad "containers left after stop: ${left}"
-        else
-            [ -z "$(grep "cwrap/.wrk/verify/" /proc/self/mountinfo)" ] && ok "live binds removed when the GUI instance stopped" || bad "live binds left after stop"
-        fi
+        sleep 1
+        left="$(podman ps -a --filter label=cwrap.instance=verify --format '{{.Names}}'; podman ps -a --filter label=cwrap.profile=verify --format '{{.Names}}')"
+        [ -z "${left}" ] && ok "no containers left after stop" || bad "containers left after stop: ${left}"
     fi
 fi
 

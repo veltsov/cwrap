@@ -1,3 +1,7 @@
+> **Disclaimer:** cwrap is an independent project. It is not affiliated with, endorsed by or
+> supported by Anthropic. Claude, Claude Code and Claude Desktop are products of Anthropic; cwrap
+> only runs them in a sandbox.
+
 # cwrap: Claude Desktop, Claude Code and VS Code in a sandbox
 
 cwrap runs Claude Desktop, Claude Code, VS Code, Firefox and any command-line tool in a
@@ -7,9 +11,8 @@ on your desktop as usual, with a magenta frame and `[cwrap]` in the title.
 
 It is built on rootless [podman](https://podman.io) and [xpra](https://xpra.org) (for the
 windows). There is no container image for the apps: the sandbox uses your computer's own system,
-read-only, so it starts quickly and needs no extra disk space beyond the sandbox's home. The
-earlier runtime, [bubblewrap](https://github.com/containers/bubblewrap) (the sandbox of Flatpak),
-can still be chosen (`[sandbox] runtime = bwrap`).
+read-only, so it starts quickly and needs no extra disk space beyond the sandbox's home. (cwrap 0.2
+also had a runtime built on [bubblewrap](https://github.com/containers/bubblewrap); it ended there.)
 
 This guide is for users. Maintainers of the shared installation read [docs/ADMIN.md](docs/ADMIN.md);
 what the sandbox protects and what it does not is in [docs/SECURITY.md](docs/SECURITY.md).
@@ -21,7 +24,7 @@ what the sandbox protects and what it does not is in [docs/SECURITY.md](docs/SEC
   SSH keys, browser profiles, mail and documents is not there.
 - **Your project, and nothing else.** The directory you start cwrap in is available at its own
   path, read-write. More directories can be added in the configuration, or live with
-  `cwrap wrkbind`.
+  `cwrap bind`.
 - **The system is read-only.** `/usr` and `/etc` come from your computer; nothing in the sandbox
   can change them. `/tmp` is the sandbox's own.
 - **Separate processes, environment and session bus.** Sandboxed programs cannot see or signal
@@ -43,22 +46,24 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the details and the limits.
 You need a graphical session (Ubuntu, or RHEL 9 and its clones) and the cwrap installation,
 either on the group's network share or as a copy on your laptop.
 
-**On a computer with the share mounted** (here: `/m/phys/rota/software/cwrap`):
+**On a computer with the share mounted** (here: `/net/group/software/cwrap`):
 
 ```bash
-/m/phys/rota/software/cwrap/install.sh
+/net/group/software/cwrap/install.sh
 ```
 
 The installer
 
-1. checks the system packages cwrap needs (podman, passt or slirp4netns, catatonit, dbus,
-   gnome-keyring, ...) and offers to install missing ones. This works without root rights if you
+1. checks the system packages cwrap needs (podman, passt or slirp4netns, catatonit, squashfuse,
+   dbus, gnome-keyring, ...) and offers to install missing ones. This works without root rights if you
    are the computer's primary user; otherwise ask IT to install the listed packages. Your
    computer needs no xpra: it comes with the installation.
-2. checks that the sandbox can run (rootless podman; the message says what is missing),
+2. checks that the sandbox can run (rootless podman; the message says what is missing). When your
+   home is on NFS and podman has no configuration of yours yet, it moves podman's storage to the
+   local disk (`~/.config/containers/storage.conf`),
 3. links the `cwrap` command into `~/.local/bin` (or `~/bin`),
 4. writes where your sandboxes are stored to your configuration file (`~/cwrap`, or a local disk
-   such as `/l/$USER/cwrap` when your home is on NFS; `--cwrap-base` to choose), so they stay there,
+   such as `/var/tmp/$USER/cwrap` when your home is on NFS; `--cwrap-base` to choose), so they stay there,
 5. runs `cwrap init`: creates the sandbox home, generates an SSH key for the sandbox and installs
    Claude Code into the sandbox home,
 6. adds **Claude (cwrap)**, **VS Code (cwrap)** and **Firefox (cwrap)** to your application menu.
@@ -70,7 +75,6 @@ Options (all can be changed later with `cwrap config set`, see [Configuration](#
 | `--cwrap-base DIR` | where cwrap stores the sandboxes, instead of `~/cwrap` (or a local disk when your home is on NFS) |
 | `--default-home DIR` | the sandbox home of the default profile, e.g. one you already have |
 | `--clipboard MODE` | `both` (default), `to-sandbox`, `from-sandbox` or `off` |
-| `--runtime RUNTIME` | `podman` (default) or `bwrap`, the earlier runtime |
 | `--no-menu` | no application menu entries |
 | `--no-packages` | only report missing packages |
 
@@ -78,12 +82,23 @@ Options (all can be changed later with `cwrap config set`, see [Configuration](#
 server you can `ssh` to):
 
 ```bash
-rsync SERVER:/m/phys/rota/software/cwrap/install.sh /tmp/
-bash /tmp/install.sh --local --from SERVER:/m/phys/rota/software/cwrap
+rsync SERVER:/net/group/software/cwrap/install.sh /tmp/
+bash /tmp/install.sh --local --from SERVER:/net/group/software/cwrap
 ```
 
-This copies cwrap and the current app versions (about 2 GB) to `~/.local/opt/claude-wrap` and
+This copies cwrap and the current app versions (about 1.3 GB) to `~/.local/opt/claude-wrap` and
 installs from there. Update it later with `cwrap self-update`.
+
+The apps come as squashfs images, mounted with squashfuse: much faster on a network share. On a
+laptop's local disk the unpacked directories may start a little faster. If the share has them too
+(the admin fetched with `--format both`), choose them before the copy:
+
+```bash
+mkdir -p ~/.config/cwrap && printf '[apps]\nprefer = dir\n' >> ~/.config/cwrap/cwrap.ini
+```
+
+`[apps] prefer` is `auto` (the image when squashfuse is installed, else the directory), `squashfs`
+or `dir`. cwrap warns when the form you prefer is missing and it uses the other one.
 
 Afterwards check that everything is in place:
 
@@ -141,9 +156,9 @@ window's title, so you always know where you are.
 | `cwrap browser [URL]` | the sandbox's Firefox (`--clipboard`: the address you copied) |
 | `cwrap shell` | interactive shell; `cwrap shell -c 'CMD'` runs one command line |
 | `cwrap run CMD [ARGS]` | run a program |
-| `cwrap status` | what runs (each sandbox with its own directories), memory use, live binds |
+| `cwrap status` | what runs (each sandbox with its directories and live binds), memory use |
 | `cwrap stop` | quit the GUI instance (apps may ask to save) |
-| `cwrap wrkbind DIR` | make a directory visible in running sandboxes |
+| `cwrap bind DIR` | make a directory visible in a running sandbox |
 | `cwrap doctor` | check the computer and the sandbox |
 | `cwrap config show` | the effective configuration |
 | `cwrap help` | all commands and options |
@@ -157,36 +172,40 @@ Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu ru
   read-only, `--no-cwd` for none). Your home itself and the directories that hold credentials
   (`~/.ssh`, `~/.gnupg`, `~/.config`, ...) are never mounted; started from there, cwrap uses the
   sandbox's own directory of that name.
-- More directories, always available: `[mounts]` in the configuration, or for one command
-  `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
-- Group directories such as `/m/phys/rota/programs` are usually already configured by the group
+- More directories, always available: `[mounts]` in the configuration (or `[bind]`, for
+  `/wrk/NAME`), or for one command `--ro PATH`, `--rw PATH`, `-v SRC:DST:ro`.
+- Group directories such as `/net/group/programs` are usually already configured by the group
   (`cwrap config show` lists them).
 
 ### Adding a directory to a running sandbox
 
-A running sandbox cannot get ordinary new mounts, so cwrap adds them *live*. `cwrap code DIR` and
-`cwrap shell --gui` do this by themselves when the directory is not visible yet; by hand:
+A running sandbox cannot get ordinary new mounts, so cwrap adds them *live*, into one running
+sandbox. `cwrap code DIR` and `cwrap shell --gui` do this by themselves for the GUI instance when
+the directory is not visible there yet. By hand:
 
 ```bash
-cwrap wrkbind ~/projects/other          # add
-cwrap wrkbind                           # list
-cwrap wrkunbind ~/projects/other        # remove
+cwrap bind ~/projects/other               # add to the GUI instance
+cwrap bind --to shell-1a2b3c ~/data --ro  # add to another running sandbox, read-only
+cwrap bind                                # list, per sandbox
+cwrap unbind                              # take the latest one off again
 ```
 
-The directory then appears in every running sandbox of the profile, and in those started later:
-
-- at its **own path**, and
-- as **`/wrk/<its full path>`**, e.g. `/wrk/home/you/projects/other`.
-
-The list (and `cwrap status`) marks each one `[own+wrk]` or `[wrk]`. System directories such as
-`/tmp` or `/opt` only get the `/wrk` path. `cwrap wrkbind DIR NAME` makes it `/wrk/NAME` instead;
-`--ro` makes it read-only. Nothing is mounted on your computer itself. A sandbox that runs in the
-directory itself keeps its own mount, even after `cwrap wrkunbind`. Live binds stay until
-`cwrap wrkunbind` or logout.
-
-With the bwrap runtime, live binds need bindfs on your computer. The directory appears at its own
-path only in the GUI instance (elsewhere under `/wrk`), and the binds are removed when the GUI
-instance stops.
+- **Where it appears:** at its own path. System directories such as `/tmp` or `/opt` appear as
+  `/wrk/<their full path>` instead; `cwrap bind DIR NAME` makes it `/wrk/NAME`. `--ro` makes it
+  read-only. Nothing is mounted on your computer itself.
+- **Which sandbox:** the GUI instance, or the one `--to` names. `cwrap status` shows the names of
+  the running sandboxes (`shell-1a2b3c`, `run-...`, `gui-...`). Sandboxes started later do not get
+  it; one started in that directory has it anyway.
+- **How long:** until `cwrap unbind` or the end of that sandbox (`cwrap stop` for the GUI
+  instance).
+- **Stacked:** each bind lies on top of what is there, also on earlier binds. A parent directory
+  bound by mistake over `~/projects/thesis/task1` is undone with `cwrap unbind`, and the earlier
+  bind is visible again unchanged. `cwrap bind` numbers the binds of each sandbox;
+  `cwrap unbind N` (or `DIR`, `NAME`) takes out a particular one, and `--all` all of them.
+- **Read-only stays read-only unless you agree.** Binding a directory read-write over read-only
+  ones (configured `[mounts]` or earlier `--ro` binds) asks first, because they become writable in
+  that sandbox. Without a terminal (a menu launch, a script) it is refused; `cwrap --cover-ro bind
+  ...` allows it. Binding read-only over writable directories gives a warning.
 
 ### The GUI instance
 
@@ -229,8 +248,7 @@ with the same command, e.g. `claude mcp add --transport http NAME http://localho
 - Sandboxes started after a change get it; the GUI instance at its next start (`cwrap stop`).
 - `cwrap doctor` lists the forwards and says whether something answers there; it works with
   `--net none` too.
-- Not needed with `[network] mode = host` (and the bwrap runtime), where `localhost` is your
-  computer's anyway.
+- Not needed with `[network] mode = host`, where `localhost` is your computer's anyway.
 
 ### Clipboard
 
@@ -280,10 +298,13 @@ home = home             ; the profile's sandbox home: relative to <base>/<profil
 
 [mounts]
 ~/projects/thesis = rw  ; always visible: DST = [SRC] ro|rw
-/data = /m/phys/rota/data/2026 ro
+/data = /net/group/data/2026 ro
+
+[bind]
+papers = ~/Documents/papers ro   ; always visible as /wrk/papers: NAME = DIR [ro]
 
 [links]
-/rota = /m/phys/rota    ; a symlink inside the sandbox
+/group = /net/group   ; a symlink inside the sandbox
 
 [copy_from_host]
 items = .config/mc .vimrc .tmux.conf   ; copied once from your real home (again: cwrap sync-config)
@@ -330,22 +351,49 @@ sandbox needs access (GitHub, GitLab), and only there.
 Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap status`.
 
 - **podman does not start** (`cwrap doctor`): podman, passt or slirp4netns, and catatonit must be
-  installed. Without subordinate ids (`/etc/subuid`, often missing for directory-service accounts)
+  installed. The apps come as squashfs images and need `squashfuse`. Without subordinate ids (`/etc/subuid`, often missing for directory-service accounts)
   cwrap uses podman's single-id mode, which works too.
 - **`podman ps` shows containers named `cwrap-PROFILE-...`**: they belong to cwrap. After a crash,
   `cwrap stop --force` removes them; the next start does as well.
-- **`bwrap cannot create a user namespace`** (bwrap runtime, Ubuntu 24.04): AppArmor restricts
-  user namespaces; IT must allow them for `/usr/bin/bwrap`. The installer and `cwrap doctor` say
-  so.
 - **No window appears, but the app runs, or windows flicker** (`cwrap status` shows it): look for
   errors in `client.log` and `xpra.log` (see above). `cwrap stop`, then start the app again.
+  "Authorization required" in `client.log`, or cwrap saying your display refuses its GUI helper:
+  cwrap takes your display's cookie from `$XAUTHORITY` (`xauth list` shows it); start cwrap from a
+  terminal of your desktop session.
+- **On a Wayland desktop** (the default of Ubuntu's GNOME) xpra shows the apps as a Wayland client
+  and handles the keyboard itself: your layouts, and switching between them, apply in the apps.
+  There is no xpra tray icon, and xpra's Wayland support is incomplete. If keys or windows
+  misbehave, log in to an X11 session ("Ubuntu on Xorg", from the gear icon at the login screen).
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
   `cwrap keyring status`; `cwrap keyring reset` starts a new, empty keyring (sign in again).
-- **A directory is missing in the sandbox:** `cwrap config show` (`[mounts]`), `cwrap wrkbind`,
+- **A directory is missing in the sandbox:** `cwrap config show` (`[mounts]`), `cwrap bind`,
   or start from that directory.
 - **Settings seem ignored:** `cwrap config show` tells which file a value comes from; warnings
   about unknown keys point to typos. GUI settings take effect at the next start of the GUI
   instance (`cwrap stop`).
 - **`--dry-run`** shows what a command would do without doing it (for `shell`/`run`/`claude`:
-  the full podman or bwrap command line).
+  the full podman command line).
+
+## License and other software
+
+cwrap itself is released under the [MIT License](LICENSE). It contains no code of the programs
+below; it downloads them at installation or `cwrap admin fetch` time, from their publishers, and
+runs them. Each comes under its own license:
+
+| software | license | where it comes from |
+|---|---|---|
+| [Debian](https://www.debian.org) (trixie) | mostly free software licenses (DFSG), per package | base of the GUI tree (`image/gui/Containerfile`): xpra and its X server are installed into it with apt |
+| [xpra](https://xpra.org) | GPL-2.0-or-later | GUI tree (server) and the host's xpra client, from xpra.org's packages |
+| Xorg server and its dummy video driver | MIT/X11 | GUI tree, from Debian and xpra.org |
+| [podman](https://podman.io), passt/slirp4netns, catatonit | Apache-2.0, GPL-2.0-or-later | the host's own packages |
+| [squashfuse](https://github.com/vasi/squashfuse), squashfs-tools | BSD-2-Clause, GPL-2.0-or-later | the host's own packages |
+| Claude Desktop, Claude Code | proprietary (Anthropic's terms) | Anthropic's download servers |
+| Visual Studio Code | proprietary (Microsoft's license for the binary build) | Microsoft's update server |
+| Firefox | MPL-2.0 (with Mozilla's trademark terms) | Mozilla's release server |
+
+The GUI trees and app versions that `cwrap admin fetch` puts into an installation contain this
+software. Passing the trees or images of installed applications on to others is not needed for
+running this software and best avoided. Otherwise, such distribution must follow those licenses (for
+xpra and the Debian packages under the GPL, that includes offering their source code; Claude Desktop
+and VS Code may not be redistributed at all without their publishers' permission).

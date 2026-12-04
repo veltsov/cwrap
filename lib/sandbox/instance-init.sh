@@ -1,22 +1,18 @@
 #!/bin/bash
-# cwrap: main program of a profile's GUI instance (run by entry.sh as the sandbox's first process).
+# cwrap: main program of a profile's GUI instance: the desktop sandbox (run by entry.sh as the
+# sandbox's first process). The X server and xpra run in the separate GUI helper container, whose
+# X socket and cookie are mounted read-only here.
 #
 # Starts, in this order:
 #   1. one private D-Bus session bus on a path socket ($DBUS_SESSION_BUS_ADDRESS, never abstract),
 #   2. the sandbox GNOME keyring, unlocked with the password the launcher put in /run/cwrap,
-#   3. the xpra server with its own Xvfb (display $DISPLAY), listening on /run/cwrap/xpra.sock,
-# then creates /run/cwrap/ready and lives as long as the xpra server. Apps are added later by
-# `cwrap desktop|code|browser`, which join this instance's namespaces.
-#
-# With runtime podman (CWRAP_RUNTIME=podman) this is the desktop sandbox: Xvfb and xpra run in the
-# separate GUI helper container, whose X socket and cookie are mounted read-only here. Steps 4 and 5
-# are skipped; this lives until cwrap ends the container. Apps come with `podman exec`.
+#   3. the handlers for claude:// and web links,
+# then creates /run/cwrap/ready and lives until cwrap ends the container. Apps are added later by
+# `cwrap desktop|code|browser` with `podman exec`.
 #
 # Environment (set by the launcher):
 #   DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS   as described above
-#   CWRAP_XPRA_ROOT      extracted xpra tree inside the sandbox (empty: host xpra from /usr)
-#   CWRAP_CLIPBOARD      off | both | to-sandbox | from-sandbox
-#   CWRAP_XPRA_SERVER_ARGS  extra server options (whitespace separated)
+#   CWRAP_KEYRING        password | ask | off
 
 set -u
 
@@ -24,7 +20,7 @@ RUN=/run/cwrap
 LIB="${CWRAP_LIB:-/run/cwrap/lib}"
 log() { printf 'cwrap-instance: %s\n' "$*" >&2; }
 
-rm -f "${RUN}/ready" "${RUN}/xpra.sock"       # leftovers of an earlier instance
+rm -f "${RUN}/ready"                          # leftover of an earlier instance
 
 # --- leftovers of an earlier instance in the persistent home and /tmp -----------------------------
 # This is a new PID namespace: no Electron app of this profile runs yet, so their single-instance
@@ -33,10 +29,6 @@ for d in "${HOME}/.config/Claude" "${HOME}/.config/Code" "${HOME}/.mozilla/firef
     rm -f "$d"/SingletonLock "$d"/SingletonSocket "$d"/SingletonCookie "$d"/lock "$d"/.parentlock 2>/dev/null
 done
 n="${DISPLAY#:}"
-if [ "${CWRAP_RUNTIME:-}" != podman ]; then
-    rm -f "/tmp/.X${n}-lock" "/tmp/.X11-unix/X${n}"
-    mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null
-fi
 
 # --- 1. private session bus ----------------------------------------------------------------------
 bus_path="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
@@ -102,75 +94,10 @@ if command -v xdg-mime >/dev/null 2>&1; then
     xdg-mime default cwrap-browser.desktop x-scheme-handler/http x-scheme-handler/https 2>/dev/null
 fi
 
-if [ "${CWRAP_RUNTIME:-}" = podman ]; then
-    if [ ! -S "/tmp/.X11-unix/X${n}" ] || [ ! -r "${XAUTHORITY:-}" ]; then
-        log "error: the GUI helper's display ${DISPLAY} is not available"
-        exit 1
-    fi
-    touch "${RUN}/ready"
-    log "ready: display ${DISPLAY} (GUI helper)"
-    while :; do sleep 3600; done
-fi
-
-# --- 4. X cookie: only processes of this instance (they get XAUTHORITY) can use the display --------
-# (XAUTHORITY is the instance's own file in its private /run/user tmpfs, set by the launcher)
-case "${XAUTHORITY:-}" in
-    /run/user/*) ;;
-    *) log "error: unexpected XAUTHORITY '${XAUTHORITY:-}'"; exit 1 ;;
-esac
-rm -f "${XAUTHORITY}"
-cookie="$(mcookie 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-xauth -q -f "${XAUTHORITY}" add "${DISPLAY}" MIT-MAGIC-COOKIE-1 "${cookie}"
-chmod 600 "${XAUTHORITY}"
-
-# --- 5. xpra server ----------------------------------------------------------------------------------
-case "${CWRAP_CLIPBOARD:-both}" in
-    off)          CB=no;  CBDIR=disabled ;;
-    both)         CB=yes; CBDIR=both ;;
-    to-sandbox)   CB=yes; CBDIR=to-server ;;
-    from-sandbox) CB=yes; CBDIR=to-client ;;
-    *) log "unknown clipboard mode '${CWRAP_CLIPBOARD}', using off"; CB=no; CBDIR=disabled ;;
-esac
-
-if [ -n "${CWRAP_XPRA_ROOT:-}" ]; then
-    xpra=(env PYTHONPATH="${CWRAP_XPRA_ROOT}/usr/lib/python3/dist-packages"
-          XDG_CONFIG_DIRS="/etc/xdg:${CWRAP_XPRA_ROOT}/etc"
-          XPRA_INSTALL_PREFIX="${CWRAP_XPRA_ROOT}/usr"
-          python3 "${LIB}/xpra-server.py" "${CWRAP_XPRA_ROOT}/usr/bin/xpra")
-else
-    xpra=(python3 "${LIB}/xpra-server.py" "$(command -v xpra)")
-fi
-# xpra-server.py: plain xpra without the false "DPI Issue" desktop notification after it resizes
-# the screen to the client's size (see the file)
-# -nolisten local: no abstract X socket (it would be visible in the host network namespace)
-# -dpi 96: a sane physical size for the virtual screen (Xvfb's default gives ~51x35 DPI)
-xvfb="Xvfb -screen 0 8192x4096x24 -dpi 96 +extension GLX +extension RANDR +extension RENDER +extension Composite -extension DOUBLE-BUFFER -nolisten tcp -nolisten local -noreset -auth ${XAUTHORITY}"
-# shellcheck disable=SC2086
-# XPRA_CLIENT_CAN_SHUTDOWN=0: the tray's "Shutdown Session" is greyed out (it would kill the apps
-# without letting them save); --start-new-commands=no: no "Run Command"/"Start" menu (programs
-# started there would bypass cwrap's tracking of running apps)
-XPRA_CLIENT_CAN_SHUTDOWN=0 "${xpra[@]}" start "${DISPLAY}" --daemon=no --bind="${RUN}/xpra.sock" --xvfb="${xvfb}" \
-    --mdns=no --pulseaudio=no --speaker=off --microphone=off --webcam=no --printing=no \
-    --file-transfer=no --open-files=no --open-url=no --html=off --systemd-run=no \
-    --start-via-proxy=no --dbus-launch= --notifications=yes --exit-with-children=no --start-new-commands=no \
-    --dpi=96 --ssh-upgrade=no --clipboard="${CB}" --clipboard-direction="${CBDIR}" \
-    ${CWRAP_XPRA_SERVER_ARGS:-} &
-srv=$!
-
-for _ in $(seq 120); do
-    kill -0 "${srv}" 2>/dev/null && [ -S "${RUN}/xpra.sock" ] && [ -S "/tmp/.X11-unix/X${n}" ] && break
-    if ! kill -0 "${srv}" 2>/dev/null; then
-        log "error: the xpra server exited during start-up"
-        exit 1
-    fi
-    sleep 0.25
-done
-if ! kill -0 "${srv}" 2>/dev/null || [ ! -S "${RUN}/xpra.sock" ]; then
-    log "error: the xpra server did not become ready"
+if [ ! -S "/tmp/.X11-unix/X${n}" ] || [ ! -r "${XAUTHORITY:-}" ]; then
+    log "error: the GUI helper's display ${DISPLAY} is not available"
     exit 1
 fi
 touch "${RUN}/ready"
-log "ready: display ${DISPLAY}, clipboard ${CWRAP_CLIPBOARD:-both}"
-wait "${srv}"
-log "xpra server ended (status $?)"
-rm -f "${RUN}/ready"
+log "ready: display ${DISPLAY} (GUI helper)"
+while :; do sleep 3600; done
