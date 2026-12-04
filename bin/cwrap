@@ -39,6 +39,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import textwrap
 import tempfile
 import time
 import urllib.parse
@@ -158,7 +159,8 @@ server_args =
 [desktop]
 # Chromium's own sandbox inside cwrap: auto (if nested user namespaces work) | yes (= --no-sandbox) | no
 no_sandbox = auto
-# sandbox keyring password: auto (host keyring, else a file) | file | off (no keyring, basic store)
+# sandbox keyring password: auto (host keyring; if it is unusable, asks whether to use a file) |
+# file | off (no keyring, basic store)
 keyring = auto
 
 [code]
@@ -4978,11 +4980,20 @@ def show_gui_error(msg):
     """For menu launches (no terminal): the error in a dialog on the desktop."""
     if not os.environ.get("CWRAP_GUI_ERRORS") or sys.stderr.isatty() or not os.environ.get("DISPLAY"):
         return
+    host_dialog("%s: error" % PROG, msg, ["OK"], kind="--error")
+
+
+def host_dialog(title, text, buttons, kind=None):
+    """lib/host/dialog.py, waiting for the answer: the chosen button, or the first one (the safe
+    default) when the dialog cannot be shown or is closed."""
+    argv = [sys.executable, "-I", os.path.join(repo_dir(), "lib", "host", "dialog.py")]
     try:
-        subprocess.run([sys.executable, "-I", os.path.join(repo_dir(), "lib", "host", "dialog.py"),
-                        "--error", "%s: error" % PROG, msg, "OK"], stdout=subprocess.DEVNULL, timeout=600)
+        r = subprocess.run(argv + ([kind] if kind else []) + [title, text] + list(buttons),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=600)
     except (OSError, subprocess.SubprocessError):
-        pass
+        return buttons[0]
+    answer = r.stdout.strip()
+    return answer if answer in buttons else buttons[0]
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -5065,8 +5076,8 @@ def sandbox_keyring_password(ctx, create=True):
     pf = keyring_password_file(ctx)
     if mode == "file" or os.path.exists(pf):
         return _read_or_create_password_file(pf, create and not ctx.dry_run), pf
-    problem = None
     if not host.which("secret-tool"):
+        reason = "missing"
         problem = "secret-tool is not installed (package %s)" % pkg_names(host, "libsecret-tools")
     else:
         attrs = ["service", PROG, "profile", ctx.profile]
@@ -5085,17 +5096,118 @@ def sandbox_keyring_password(ctx, create=True):
             if rc == 0:
                 info("created the sandbox keyring password and stored it in your host keyring")
                 return pw, "host keyring"
-        problem = ((err or "").strip().splitlines()[-1:] or ["secret-tool failed"])[0]
+        reason, problem = keyring_problem(host, err)
         if sandbox_keyring_files(ctx):
             # the sandbox keyring exists, so its password is (probably) in the host keyring, which is
             # just not reachable now (locked, cancelled): do not invent a new password
-            raise CwrapError("cannot read the sandbox keyring password from your host keyring (%s). "
-                             "Unlock your keyring and try again, or see `cwrap keyring`" % problem)
+            if create and sys.stdin.isatty() and sys.stderr.isatty():
+                sys.stderr.write(wrap_bullets(keyring_fix_text(host, reason, problem)) + "\n\n")
+            raise CwrapError("cannot read the sandbox keyring password from your desktop keyring (%s). "
+                             "Unlock your desktop keyring and run cwrap again. If that keyring is lost: "
+                             "`cwrap keyring reset` starts a new, empty sandbox keyring (sign in again)"
+                             % problem)
     if not create or ctx.dry_run:
         return None, "none yet (no usable host keyring: %s; would be kept in %s)" % (problem, pf)
-    once(info, "your host keyring is not usable (%s); the sandbox keyring password is kept in %s"
-         % (problem, pf))
-    return _read_or_create_password_file(pf, True), pf
+    choose_password_file(ctx, reason, problem, pf)
+    pw = _read_or_create_password_file(pf, True)
+    info("the sandbox keyring password is kept in %s" % home_short(ctx, pf))
+    return pw, pf
+
+
+def keyring_problem(host, err):
+    """(reason, text) for a failed secret-tool call: noservice | locked | other."""
+    raw = ((err or "").strip().splitlines()[-1:] or ["secret-tool failed"])[0]
+    low = (err or "").lower()
+    if any(s in low for s in ("org.freedesktop.secrets", "serviceunknown", "not provided by any .service",
+                              "cannot autolaunch", "no such interface")):
+        return "noservice", "no keyring service is running in your desktop session"
+    if any(s in low for s in ("locked", "dismissed", "cancel", "denied")):
+        return "locked", "it is locked, and unlocking it was cancelled or failed"
+    return "other", raw
+
+
+def keyring_fix_text(host, reason, problem):
+    """How to make the host keyring usable (cwrap only explains, it never touches that keyring)."""
+    pkg = pkg_names(host, "libsecret-tools")
+    lines = ["To let cwrap use your desktop keyring:"]
+    if reason == "locked":
+        lines += [
+            '- If it is only locked: open "Passwords and Keys" (seahorse), unlock the "Login" keyring, '
+            "then run cwrap again.",
+            "- If it does not unlock when you log in: its password differs from your login password. "
+            'In "Passwords and Keys", right-click "Login" > Change Password and set it to your login '
+            "password.",
+            "- If you have forgotten its password: it cannot be opened any more. Moving "
+            "~/.local/share/keyrings/login.keyring aside makes your desktop create a new, empty one at "
+            "the next login - you lose the passwords saved in the old one (Wi-Fi, browser, mail)."]
+    elif reason == "noservice":
+        lines += [
+            "- Install gnome-keyring (or enable the Secret Service in KeePassXC) and log out and in again.",
+            "- Over ssh or in a session without a desktop there is usually no keyring; a password file "
+            "is the practical choice there."]
+    elif reason == "missing":
+        lines += ["- Install %s (cwrap doctor shows what else is missing), then run cwrap again." % pkg]
+    else:
+        lines += ['- secret-tool said: %s. Check that "Passwords and Keys" can open your "Login" '
+                  "keyring." % problem]
+    lines += ["Then run cwrap again. Without a desktop keyring: [desktop] keyring = file in "
+              "~/.config/cwrap/cwrap.ini."]
+    return "\n".join(lines)
+
+
+def wrap_bullets(text, width=96):
+    """For the terminal: each line wrapped, continuation lines of "- " bullets indented."""
+    return "\n".join(textwrap.fill(line, width, subsequent_indent="  " if line.startswith("- ") else "")
+                     for line in text.splitlines())
+
+
+KEYRING_INTRO = ("Claude Desktop and VS Code keep their sign-ins in a keyring inside the sandbox. "
+                 "cwrap locks that keyring with a random password and keeps the password in your "
+                 'desktop keyring ("Passwords and Keys"), where your login password protects it.')
+
+
+def choose_password_file(ctx, reason, problem, pf):
+    """The host keyring cannot take the new sandbox keyring password: ask whether to keep it in the
+    file pf instead (terminal, else a desktop dialog for menu launches). Returns when the user
+    agrees; raises CwrapError (after showing how to fix the keyring) otherwise."""
+    host, shown = ctx.host, home_short(ctx, pf)
+    fix = keyring_fix_text(host, reason, problem)
+    if sys.stdin.isatty() and sys.stderr.isatty():
+        sys.stderr.write(
+            "%s %s\n\nYour desktop keyring cannot be used: %s.\n\n"
+            "  1) Cancel, so that you can fix your desktop keyring and run cwrap again\n"
+            "     (cwrap then shows how)\n"
+            "  2) Keep the password in a file: %s\n"
+            "     The file is protected only by its permissions (readable by you and root).\n"
+            "     Anyone who gets a copy of your home folder - a backup, another admin, a\n"
+            "     stolen disk without encryption - can unlock the sandbox keyring and use\n"
+            "     your Claude and VS Code sign-ins. cwrap uses this file from now on; delete\n"
+            "     it (and run `cwrap keyring reset`) to go back to the desktop keyring.\n\n"
+            "Choose 1 or 2 [1]: "
+            % (_c("1;36", PROG + ":"), textwrap.fill(KEYRING_INTRO, 96, initial_indent=" " * (len(PROG) + 1))
+               .lstrip(), problem, shown))
+        sys.stderr.flush()
+        try:
+            answer = sys.stdin.readline().strip()
+        except (OSError, KeyboardInterrupt):
+            answer = ""
+        if answer == "2":
+            return
+        sys.stderr.write("\n" + wrap_bullets(fix) + "\n\n")
+        raise CwrapError("cancelled: the sandbox keyring password was not stored")
+    if os.environ.get("CWRAP_GUI_ERRORS") and host.env.get("DISPLAY"):
+        text = ("%s\n\nYour desktop keyring cannot be used: %s.\n\nYou can keep the password in a file "
+                "instead (%s). The file is protected only by its permissions: anyone who gets a copy of "
+                "your home folder (a backup, another admin, a stolen disk without encryption) can use "
+                "your Claude and VS Code sign-ins." % (KEYRING_INTRO, problem, shown))
+        cancel, use = "Cancel and show me how to fix", "Use a password file"
+        if host_dialog("%s: desktop keyring not usable" % PROG, text, [cancel, use]) == use:
+            return
+        host_dialog("%s: how to fix your desktop keyring" % PROG, fix, ["OK"], kind="--info")
+        raise CwrapError("cancelled: the sandbox keyring password was not stored")
+    raise CwrapError("your desktop keyring cannot be used (%s) and there is no terminal or display to "
+                     "ask whether to keep the sandbox keyring password in a file instead. Fix the "
+                     "keyring, or set [desktop] keyring = file in ~/.config/cwrap/cwrap.ini" % problem)
 
 
 def cmd_keyring(ctx):

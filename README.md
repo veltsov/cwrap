@@ -377,6 +377,10 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   and xpra's Wayland support is work-in-progress. If keys or windows
   misbehave, log in to an X11 session ("Ubuntu on Xorg", from the gear icon at the login screen).
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
+- **cwrap says your desktop keyring cannot be used:** it keeps the sandbox keyring's password
+  there. Cancel shows how to fix the desktop keyring (unlock it, or make its password your login
+  password); or let cwrap keep the password in a file (`[desktop] keyring = file` does that without
+  asking), which a copy of your home folder exposes.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
   `cwrap keyring status`; `cwrap keyring reset` starts a new, empty keyring (sign in again).
 - **A directory is missing in the sandbox:** `cwrap config show` (`[mounts]`), `cwrap bind`,

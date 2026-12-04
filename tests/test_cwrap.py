@@ -1616,6 +1616,75 @@ class GuiTest(Base):
         self.assertEqual(cw.sandbox_keyring_password(ctx)[0], pw)
         self.assertIsNone(cw.sandbox_keyring_password(self.ctx(ini="[desktop]\nkeyring = off\n"))[0])
 
+    def keyring_ctx(self, err="secret-tool: Cannot create an item in a locked collection"):
+        ctx = self.ctx(argv=("shell",))
+        ctx.host.which = lambda name: "/usr/bin/" + name
+        ctx.host.run = lambda argv, timeout=60, input_text=None: (1, "", err)
+        return ctx
+
+    def answer_on_tty(self, answer):
+        stdin = unittest.mock.Mock(isatty=lambda: True, readline=lambda: answer + "\n")
+        stderr = unittest.mock.Mock(isatty=lambda: True)
+        return unittest.mock.patch.multiple(cw.sys, stdin=stdin, stderr=stderr), stderr
+
+    def test_keyring_problem(self):
+        h = FakeHost(self.tmp)
+        self.assertEqual(cw.keyring_problem(h, "The name org.freedesktop.secrets was not provided by "
+                                               "any .service files")[0], "noservice")
+        self.assertEqual(cw.keyring_problem(h, "secret-tool: Cannot create an item in a locked "
+                                               "collection")[0], "locked")
+        self.assertEqual(cw.keyring_problem(h, "x\nweird failure"), ("other", "weird failure"))
+
+    def test_keyring_unusable_asks_before_a_file(self):
+        pf = lambda c: cw.keyring_password_file(c)
+        # no terminal, no menu launch: an error, no file
+        ctx = self.keyring_ctx()
+        with unittest.mock.patch.dict(os.environ, {"CWRAP_GUI_ERRORS": ""}), \
+                unittest.mock.patch.multiple(cw.sys, stdin=unittest.mock.Mock(isatty=lambda: False)):
+            with self.assertRaisesRegex(cw.CwrapError, "no terminal or display"):
+                cw.sandbox_keyring_password(ctx)
+        self.assertFalse(os.path.exists(pf(ctx)))
+        # status and dry runs never ask
+        self.assertIsNone(cw.sandbox_keyring_password(ctx, create=False)[0])
+        # cancel (also the default): how to fix, then an error, no file
+        for answer in ("1", ""):
+            patch, stderr = self.answer_on_tty(answer)
+            with patch, self.assertRaisesRegex(cw.CwrapError, "cancelled"):
+                cw.sandbox_keyring_password(ctx)
+            out = "".join(c.args[0] for c in stderr.write.call_args_list)
+            self.assertIn("Your desktop keyring cannot be used: it is locked", out)
+            self.assertIn("Change Password", out)
+            self.assertFalse(os.path.exists(pf(ctx)))
+        # 2: the file, then used without asking
+        patch, _ = self.answer_on_tty("2")
+        with patch:
+            pw, where = cw.sandbox_keyring_password(ctx)
+        self.assertEqual(where, pf(ctx))
+        self.assertEqual(oct(os.stat(where).st_mode & 0o777), "0o600")
+        with unittest.mock.patch.object(cw, "choose_password_file", lambda *a: self.fail("asked")):
+            self.assertEqual(cw.sandbox_keyring_password(ctx)[0], pw)
+
+    def test_keyring_unusable_menu_dialog(self):
+        ctx = self.keyring_ctx(err="")
+        ctx.host.which = lambda name: None                 # secret-tool missing
+        ctx.host.env["DISPLAY"] = ":0"
+        shown = []
+        def dialog(title, text, buttons, kind=None):
+            shown.append((title, text, buttons))
+            return answers.pop(0)
+        notty = unittest.mock.patch.multiple(cw.sys, stdin=unittest.mock.Mock(isatty=lambda: False))
+        with notty, unittest.mock.patch.dict(os.environ, {"CWRAP_GUI_ERRORS": "1"}), \
+                unittest.mock.patch.object(cw, "host_dialog", dialog):
+            answers = ["Cancel and show me how to fix", "OK"]
+            with self.assertRaisesRegex(cw.CwrapError, "cancelled"):
+                cw.sandbox_keyring_password(ctx)
+            self.assertEqual(shown[0][2], ["Cancel and show me how to fix", "Use a password file"])
+            self.assertIn("secret-tool is not installed", shown[0][1])
+            self.assertIn("Install libsecret-tools", shown[1][1])
+            self.assertFalse(os.path.exists(cw.keyring_password_file(ctx)))
+            answers = ["Use a password file"]
+            self.assertEqual(cw.sandbox_keyring_password(ctx)[1], cw.keyring_password_file(ctx))
+
     def test_no_display_is_an_error(self):
         ctx = self.ctx()
         ctx.dry_run = False

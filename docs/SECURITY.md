@@ -113,8 +113,11 @@ the sandboxes, and connects each connection to the configured address only.
   with limited rights. Register its own SSH key (`~/.ssh/id_ed25519.pub` in the sandbox home) only
   where it is needed, and use tokens with narrow scopes.
 - **The keyring password.** It is generated at the first GUI start and kept in your own desktop
-  keyring (entry "cwrap sandbox keyring"), or in a 0600 file if you have none. It is handed to the
-  sandbox to unlock its keyring.
+  keyring (entry "cwrap sandbox keyring"). If that keyring cannot be used, cwrap asks first and
+  keeps it in a 0600 file only if you agree (or with `[desktop] keyring = file`). Unlike the desktop
+  keyring, the file is not encrypted with your login password: a copy of your home folder (a
+  backup, a stolen disk without encryption) is enough to use the sandbox's sign-ins. It is handed
+  to the sandbox to unlock its keyring.
   - Programs in the sandbox can read it, so it protects only against someone copying the sandbox
     home elsewhere.
   - On shared computers, `[profile] ask_keyring_password = yes` stores nothing and asks at each
