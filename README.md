@@ -360,9 +360,8 @@ Start with `cwrap doctor` (with `--profile` for other profiles) and `cwrap statu
   "Authorization required" in `client.log`, or cwrap saying your display refuses its GUI helper:
   cwrap takes your display's cookie from `$XAUTHORITY` (`xauth list` shows it); start cwrap from a
   terminal of your desktop session.
-- **On a Wayland desktop** (the default of Ubuntu's GNOME) xpra shows the apps as a Wayland client
-  and handles the keyboard itself: your layouts, and switching between them, apply in the apps.
-  There is no xpra tray icon, and xpra's Wayland support is incomplete. If keys or windows
+- **On a Wayland desktop** (the default of Ubuntu's GNOME) xpra shows the apps as a Wayland client. Note that there is no xpra tray icon in this mode,
+  and xpra's Wayland support is work-in-progress. If keys or windows
   misbehave, log in to an X11 session ("Ubuntu on Xorg", from the gear icon at the login screen).
 - **Something hangs or the tray icon is gone:** `cwrap stop --force`, then start again.
 - **Claude Desktop asks to sign in every time, or the keyring asks for a password:**
