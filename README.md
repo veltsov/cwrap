@@ -158,6 +158,7 @@ window's title, so you always know where you are.
 | `cwrap run CMD [ARGS]` | run a program |
 | `cwrap status` | what runs (each sandbox with its directories and live binds), memory use |
 | `cwrap stop` | quit the GUI instance (apps may ask to save) |
+| `cwrap stop NAME` | end one shell or other sandbox, named as in `cwrap status` (e.g. a shell whose terminal you lost) |
 | `cwrap bind DIR` | make a directory visible in a running sandbox |
 | `cwrap doctor` | check the computer and the sandbox |
 | `cwrap config show` | the effective configuration |
@@ -235,6 +236,11 @@ starts with the first of them and keeps running in the background; the xpra tray
 - Shells and commands join it with `--gui`: `cwrap --gui shell` runs in the same environment as
   the apps (display, keyring, `/tmp`). Without `--gui`, `shell`, `run` and `claude` start a
   separate, short-lived sandbox with the same home.
+- **Ending one shell:** `cwrap status` lists every running sandbox of the profile by name
+  (`shell-1a2b3c`), with the time it started; `--gui` sessions are listed under the GUI instance.
+  `cwrap stop shell-1a2b3c` (or just `cwrap stop 1a2b3c`) ends that one: its program gets SIGHUP,
+  as when its terminal window closes, and is killed if it still runs after 10 seconds
+  (`--force`: at once). The GUI instance and the other sandboxes keep running.
 - Behind the scenes the instance is three containers: the desktop sandbox where the apps run, a
   GUI helper with the private display and the xpra server, and the xpra client, which alone can
   reach your display. `cwrap status` shows the instance as one.

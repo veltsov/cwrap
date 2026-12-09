@@ -4,6 +4,7 @@
 The host is faked (FakeHost) where it matters; system paths like /usr, /etc and /run/systemd are
 taken from the machine running the tests (Linux only)."""
 
+import fcntl
 import grp
 import importlib.machinery
 import importlib.util
@@ -11,6 +12,7 @@ import json
 import os
 import pwd
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -1889,6 +1891,115 @@ class SystemdTest(Base):
         pre = cw.scope_argv(ctx, "shell")
         self.assertEqual(pre[:3], ["systemd-run", "--user", "--scope"])
         self.assertIn("--slice=cwrap-default.slice", pre)
+
+
+class StopOneTest(Base):
+    """cwrap stop NAME: one sandbox of the profile."""
+
+    def session(self, ctx, name, kind="shell"):
+        d = cw.podman_sessions_dir(ctx)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name + ".json"), "w") as fh:
+            json.dump({"kind": kind, "started": 1}, fh)
+        fd = os.open(os.path.join(d, name + ".lock"), os.O_RDWR | os.O_CREAT)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def test_parse(self):
+        a = cw.parse_args(["stop", "shell-1a2b3c", "--force"])
+        self.assertEqual((a.name, a.force, a.all), ("shell-1a2b3c", True, False))
+        self.assertIsNone(cw.parse_args(["stop"]).name)
+
+    def test_gui_session_gets_a_named_scope(self):
+        ctx = self.ctx(argv=("--gui", "shell"))
+        argv = cw.scope_argv(ctx, "shell --gui", unit="cwrap-default-shell-abcdef.scope")
+        self.assertIn("--unit=cwrap-default-shell-abcdef.scope", argv)
+        self.assertNotIn("--unit", " ".join(cw.scope_argv(ctx, "x")))
+
+    def test_gui_sessions_listed_by_exact_name(self):
+        ctx = self.ctx(argv=("status",))
+        ctx.host.systemd = {"list-units": (0, "cwrap-default-shell-0a1b2c.scope loaded active running x\n"
+                                              "cwrap-default-shell-zz.scope loaded active running x\n"
+                                              "cwrap-default-x-shell-0a1b2c.scope loaded active running x\n"
+                                              "cwrap-default-run-ffffff.scope loaded active running x\n", "")}
+        self.assertEqual(cw.gui_sessions(ctx, "default"),
+                         [("cwrap-default-run-ffffff.scope", "run-ffffff"),
+                          ("cwrap-default-shell-0a1b2c.scope", "shell-0a1b2c")])
+
+    def test_stop_container_session_sends_hup(self):
+        ctx = self.ctx(argv=("stop", "1a2b3c"))
+        fd = self.session(ctx, "cwrap-default-shell-1a2b3c")
+        calls = []
+
+        def run(argv, timeout=60, input_text=None):
+            calls.append(argv)
+            if argv[:2] == ["podman", "kill"]:
+                os.close(fd)                   # the shell ends on SIGHUP
+            return 0, "", ""
+        ctx.host.run = run
+        with unittest.mock.patch.object(cw, "gui_sessions", lambda c, p: []):
+            self.assertEqual(cw.cmd_stop(ctx), 0)
+        self.assertEqual(calls, [["podman", "kill", "--signal", "HUP", "cwrap-default-shell-1a2b3c"]])
+
+    def test_stop_container_session_force(self):
+        ctx = self.ctx(argv=("stop", "--force", "shell-1a2b3c"))
+        fd = self.session(ctx, "cwrap-default-shell-1a2b3c")
+        calls = []
+
+        def run(argv, timeout=60, input_text=None):
+            calls.append(argv)
+            os.close(fd)
+            return 0, "", ""
+        ctx.host.run = run
+        with unittest.mock.patch.object(cw, "gui_sessions", lambda c, p: []):
+            self.assertEqual(cw.cmd_stop(ctx), 0)
+        self.assertEqual(calls, [["podman", "stop", "-t", "0", "cwrap-default-shell-1a2b3c"]])
+
+    def test_unknown_or_instance_name(self):
+        ctx = self.ctx(argv=("stop", "nope"))
+        fd = self.session(ctx, "cwrap-default-shell-1a2b3c")
+        fd2 = self.session(ctx, "cwrap-default-gui-999999", kind="gui")
+        self.addCleanup(os.close, fd)
+        self.addCleanup(os.close, fd2)
+        with unittest.mock.patch.object(cw, "gui_sessions", lambda c, p: [("u.scope", "run-0a0a0a")]):
+            with self.assertRaisesRegex(cw.CwrapError, "running: run-0a0a0a, shell-1a2b3c"):
+                cw.cmd_stop(ctx)
+            ctx.args.name = "gui-999999"
+            with self.assertRaisesRegex(cw.CwrapError, "is the GUI instance itself"):
+                cw.cmd_stop(ctx)
+
+    def test_stop_gui_session_hups_its_program(self):
+        ctx = self.ctx(argv=("stop", "shell-0a1b2c"))
+        killed = []
+        state = {"active": "active"}
+        ctx.host.systemd = {"is-active": (0, "active", "")}
+        orig_run = ctx.host.run
+
+        def run(argv, timeout=60, input_text=None):
+            if "is-active" in argv:
+                return 0, state["active"], ""
+            return orig_run(argv, timeout, input_text)
+        ctx.host.run = run
+
+        def kill(pid, sig):
+            killed.append((pid, sig))
+            state["active"] = "inactive"
+        with unittest.mock.patch.object(cw, "gui_sessions", lambda c, p: [("cwrap-default-shell-0a1b2c.scope",
+                                                                              "shell-0a1b2c")]), \
+                unittest.mock.patch.object(cw, "scope_exec_pids", lambda c, u: [4242]), \
+                unittest.mock.patch.object(cw.os, "kill", kill):
+            self.assertEqual(cw.cmd_stop(ctx), 0)
+        self.assertEqual(killed, [(4242, signal.SIGHUP)])
+        self.assertFalse(any("stop" in c for c in ctx.host.__dict__.get("calls", [])))
+
+    def test_scope_exec_pids_from_conmon(self):
+        ctx = self.ctx(argv=("stop",))
+        ctx.host.systemd = {"ControlGroup": (0, "/user.slice/x.scope\n", "")}
+        ctx.host._files = {"/sys/fs/cgroup/user.slice/x.scope/cgroup.procs": "10\n11\n",
+                           "/proc/10/cmdline": "/usr/bin/podman\0exec\0-p\0/nope\0",
+                           "/proc/11/cmdline": "/usr/bin/conmon\0-c\0abc\0-p\0/state/exec_pid\0-n\0x\0",
+                           "/state/exec_pid": "777"}
+        self.assertEqual(cw.scope_exec_pids(ctx, "x.scope"), [777])
 
 
 class ArgParseTest(unittest.TestCase):

@@ -2016,6 +2016,7 @@ def write_session_record(ctx, name, kind, info):
     now = int(time.time())
     write_state(os.path.join(podman_sessions_dir(ctx), name + ".json"), json.dumps({
         "kind": kind,
+        "started": now,
         "dirs": [[m.src, resolve_through_links(m.dst, info["links"]), m.mode, m.origin] for m in own],
         "binds": [{"src": os.path.realpath(m.src), "dst": resolve_through_links(m.dst, info["links"]),
                    "ro": m.mode == "ro", "by": "config", "time": now} for m in cfg_binds],
@@ -5379,11 +5380,31 @@ def apply_slice_properties(ctx):
                              % (" ".join(slc_props), err.strip() or "exit %d" % rc))
 
 
-def scope_argv(ctx, what):
+def scope_argv(ctx, what, unit=None):
     """Prefix that runs a command in a scope of the profile's slice. The command stays a child of the
     caller (same terminal, environment and open files); only its cgroup changes."""
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + (["--unit=" + unit] if unit else []) + [
             "--slice=" + unit_names(ctx.profile)[1], "--description=cwrap %s: %s" % (ctx.profile, what)]
+
+
+def gui_session_prefix(prof):
+    return "cwrap-%s-" % prof.lstrip(".")
+
+
+def gui_sessions(ctx, prof):
+    """[(scope unit, short name)] of the shell/run/claude --gui sessions of a profile that run. They
+    run in the GUI instance's desktop sandbox (podman exec), each in its own scope
+    cwrap-PROFILE-KIND-HEX.scope (cmd_gui_session); short name: KIND-HEX, as of other sandboxes."""
+    pre = gui_session_prefix(prof)
+    rc, out, _ = systemctl(ctx, "list-units", "--type=scope", "--state=active", "--plain", "--no-legend",
+                           "--no-pager", pre + "*")
+    pat = re.compile(r"^%s((?:%s)-[0-9a-f]{6})\.scope$" % (re.escape(pre), "|".join(sorted(SESSION_COMMANDS))))
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        m = pat.match((line.split() or [""])[0])
+        if m:
+            res.append((m.group(0), m.group(1)))
+    return sorted(res)
 
 
 _NOTIFY_SOCKET = None
@@ -6123,7 +6144,9 @@ def cmd_gui_session(ctx, kind, prog):
     if ctx.dry_run:
         print(shjoin(argv))
         return 0
-    argv = scope_argv(ctx, kind) + argv
+    # a scope of its own, by name: `cwrap status` lists it, `cwrap stop NAME` ends it
+    unit = "%s%s-%s.scope" % (gui_session_prefix(ctx.profile), kind, os.urandom(3).hex())
+    argv = scope_argv(ctx, kind + " --gui", unit=unit) + argv
     sys.stdout.flush()
     sys.stderr.flush()
     os.execvp(argv[0], argv)
@@ -6189,7 +6212,119 @@ def hard_stop(ctx, prof):
     return 0
 
 
+def wait_until(cond, timeout, step=0.25):
+    deadline = time.time() + timeout
+    while True:
+        if cond():
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(step)
+
+
+def scope_exec_pids(ctx, unit):
+    """Pids (host view) of the programs a `podman exec` scope runs in the container: conmon, in the
+    scope, names the file with that pid (-p FILE)."""
+    rc, out, _ = systemctl(ctx, "show", unit, "-p", "ControlGroup", "--value")
+    cg = out.strip()
+    if rc != 0 or not cg.startswith("/"):
+        return []
+    pids = []
+    for pid in (ctx.host.read_file("/sys/fs/cgroup%s/cgroup.procs" % cg) or "").split():
+        argv = (ctx.host.read_file("/proc/%s/cmdline" % pid) or "").split("\0")
+        if os.path.basename(argv[0]) == "conmon" and "-p" in argv[:-1]:
+            try:
+                pids.append(int((ctx.host.read_file(argv[argv.index("-p") + 1]) or "").strip()))
+            except ValueError:
+                pass
+    return pids
+
+
+def stop_container_session(ctx, name, short):
+    """End a standalone sandbox (shell/run/claude without --gui): SIGHUP to its program, as when its
+    terminal closes; if it still runs after 10 s (or with --force), podman stop."""
+    lock = os.path.join(podman_sessions_dir(ctx), name + ".lock")
+    gone = lambda: not lock_held(lock)                       # noqa: E731
+    if not ctx.force:
+        info("closing sandbox %s as if its terminal was closed" % short)
+        ctx.host.run(["podman", "kill", "--signal", "HUP", name], timeout=30)
+        if wait_until(gone, 10):
+            return 0
+        info("sandbox %s still runs: stopping it (SIGTERM, then SIGKILL after 10 s)" % short)
+    else:
+        info("stopping sandbox %s at once" % short)
+    rc, _, err = ctx.host.run(["podman", "stop", "-t", "0" if ctx.force else "10", name], timeout=60)
+    if wait_until(gone, 10):
+        return 0
+    warn("sandbox %s does not end (%s); see: podman ps --filter name=%s"
+         % (short, err.strip() or "podman stop exit %d" % rc, name))
+    return 1
+
+
+def stop_gui_session(ctx, unit, short):
+    """End a shell/run/claude --gui session (a `podman exec` in the GUI instance): SIGHUP to its
+    program, as when its terminal closes; if it still runs after 10 s (or with --force), SIGKILL to it
+    and systemd's stop of its scope. The GUI instance and its other apps keep running."""
+    active = lambda: systemctl(ctx, "is-active", unit)[1].strip() in ("active", "activating", "deactivating")  # noqa
+    pids = scope_exec_pids(ctx, unit)
+    if not ctx.force and pids:
+        info("closing session %s of the GUI instance as if its terminal was closed" % short)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+        if wait_until(lambda: not active(), 10):
+            return 0
+        info("session %s still runs: killing it" % short)
+    elif ctx.force:
+        info("stopping session %s of the GUI instance at once" % short)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    systemctl(ctx, "stop", unit, timeout=45)
+    if not wait_until(lambda: not active(), 10):
+        systemctl(ctx, "kill", "--signal=SIGKILL", unit)
+    if wait_until(lambda: not active(), 5):
+        return 0
+    warn("session %s does not end; see: systemctl --user status %s" % (short, unit))
+    return 1
+
+
+def stop_one_sandbox(ctx, name):
+    """cwrap stop NAME: one sandbox of the profile, named as `cwrap status` lists it."""
+    hits = []
+    for n, rec in running_sessions(podman_sessions_dir(ctx)):
+        short = short_worker_name(ctx, n)
+        if name in (n, short, n.rsplit("-", 1)[-1]):
+            hits.append(("gui" if rec.get("kind") == "gui" else "container", n, short))
+    for unit, short in gui_sessions(ctx, ctx.profile):
+        if name in (unit, unit[:-len(".scope")], short, short.rsplit("-", 1)[-1]):
+            hits.append(("scope", unit, short))
+    if len(hits) != 1:
+        names = [short_worker_name(ctx, n) for n, rec in running_sessions(podman_sessions_dir(ctx))
+                 if rec.get("kind") != "gui"] + [s for _, s in gui_sessions(ctx, ctx.profile)]
+        raise CwrapError("%s sandbox '%s' in profile %s (running: %s; see cwrap status)"
+                         % ("more than one" if hits else "no running", name, ctx.profile,
+                            ", ".join(sorted(names)) or "none"))
+    how, full, short = hits[0]
+    if how == "gui":
+        raise CwrapError("%s is the GUI instance itself: cwrap%s stop" % (
+            short, "" if ctx.profile == "default" else " --profile " + ctx.profile))
+    if ctx.dry_run:
+        print("would stop %s: %s" % (short, "SIGHUP, then podman stop" if how == "container"
+                                     else "SIGHUP to its program, then systemctl --user stop " + full))
+        return 0
+    return (stop_container_session if how == "container" else stop_gui_session)(ctx, full, short)
+
+
 def cmd_stop(ctx):
+    if ctx.args.name:
+        if ctx.args.all:
+            raise CwrapError("stop: give a sandbox name or --all, not both")
+        return stop_one_sandbox(ctx, ctx.args.name)
     profiles = [ctx.profile]
     if ctx.args.all:
         try:
@@ -6250,6 +6385,16 @@ def slice_usage(ctx, prof):
     return ", ".join(parts)
 
 
+def started_note(t):
+    """' (since 15:36)' or ' (since Dec 03 15:36)' for a start time, or ''."""
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        return ""
+    fmt = "%H:%M" if time.strftime("%Y%m%d", time.localtime(t)) == time.strftime("%Y%m%d") else "%b %d %H:%M"
+    return " (since %s)" % time.strftime(fmt, time.localtime(t))
+
+
 def cmd_status(ctx):
     try:
         profiles = sorted(n for n in os.listdir(ctx.sbx.run_base) if not n.startswith("."))
@@ -6292,10 +6437,23 @@ def cmd_status(ctx):
             for n, rec in sessions:
                 dirs = format_session_dirs(rec)
                 binds = worker_binds(rec)
-                print("    %s%s%s" % (short_worker_name(ctx, n, prof), " (GUI instance)" if rec.get("kind") == "gui"
-                                      else "", "" if dirs or binds else ": none"))
+                print("    %s%s%s%s" % (short_worker_name(ctx, n, prof), " (GUI instance)" if rec.get("kind") == "gui"
+                                        else "", started_note(rec.get("started")), "" if dirs or binds else ": none"))
                 for line in dirs + format_worker_binds(binds):
                     print("      " + line.rstrip())
+        joined = gui_sessions(ctx, prof) if inst else []
+        if joined:
+            print("  sessions in the GUI instance (shell/run/claude --gui):")
+            for unit, short in joined:
+                rc, out, _ = systemctl(ctx, "show", unit, "-p", "ActiveEnterTimestampMonotonic", "--value")
+                try:
+                    since = time.time() - (time.monotonic() - int(out.strip()) / 1e6)
+                except ValueError:
+                    since = None
+                print("    %s%s" % (short, started_note(since)))
+        if joined or any(rec.get("kind") != "gui" for _, rec in sessions):
+            print("  end one (its program gets SIGHUP, as when its terminal closes): cwrap%s stop NAME"
+                  % ("" if prof == "default" else " --profile " + prof))
         if relay:
             try:
                 spec = json.loads(ctx.host.read_file(os.path.join(forward_run_dir(ctx, prof), "spec.json")) or "[]")
@@ -6329,6 +6487,9 @@ commands:
   stop [--all] [--force]  stop the GUI instance: its apps are asked to close, as when you close their
                           windows (they may ask whether to save); --force: at once, without questions
                           (when something is broken; unsaved work is lost)
+  stop NAME [--force]     end one sandbox of the profile, named as in cwrap status (shell-1a2b3c,
+                          or 1a2b3c): a shell whose terminal is lost, a --gui session. Its program
+                          gets SIGHUP, as when its terminal closes; killed if still running after 10 s
   status                  running sandboxes with their directories and live binds, memory use
                           (the GUI instance is the user service cwrap-PROFILE.service)
   keyring [status|password|reset]
@@ -6481,6 +6642,7 @@ def parse_args(argv):
         p.add_argument("--all", action="store_true")
         p.add_argument("-p", "--persistent", action="store_true")
     if cmd == "stop":
+        p.add_argument("name", nargs="?")
         p.add_argument("--all", action="store_true")
     if cmd == "keyring":
         p.add_argument("action", nargs="?")
