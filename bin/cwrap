@@ -45,7 +45,7 @@ import time
 import urllib.parse
 import urllib.request
 
-LAUNCHER_VERSION = "0.3.0-dev"
+LAUNCHER_VERSION = "1.0.0"
 PROG = "cwrap"
 SANDBOX_LIB = "/run/cwrap/lib"         # lib/sandbox inside the sandbox
 SANDBOX_APPS = "/run/cwrap/apps"       # apps/ inside the sandbox
@@ -234,7 +234,7 @@ compression = lz4
 """
 
 FREEFORM = ("links", "mounts", "bind", "env", "systemd", "forward")
-SECTION_ALIASES = {"wrkbind": "bind"}         # the name before cwrap 0.3
+SECTION_ALIASES = {"wrkbind": "bind"}         # the name before cwrap 1.0
 # settings of the bwrap runtime (cwrap 0.2): ignored, with a note
 RETIRED_KEYS = {("gui", "xpra"), ("gui", "xpra_min"), ("admin", "xpra_codenames")}
 KNOWN_KEYS = {}
@@ -3844,7 +3844,7 @@ def cmd_doctor(ctx):
 # ---------------------------------------------------------------------------------------------------
 # apps in <install>/apps. Each version is a squashfs image APP/VERSION.sqfs (with VERSION.sqfs.json:
 # the tree's top-level links and the menu icons), or an unpacked directory APP/VERSION/ (installs
-# from before cwrap 0.3, or [admin] format = dir). An image is mounted with squashfuse in podman's
+# from before cwrap 1.0, or [admin] format = dir). An image is mounted with squashfuse in podman's
 # mount namespace (lib/host/appmount.py), once per user and computer for all profiles: on a network
 # share one big file is read much faster than thousands of small ones. A sandbox sees the current
 # version of each app at /run/cwrap/apps/APP, read-only; a running sandbox keeps the version it
@@ -6691,7 +6691,7 @@ def warn_misplaced_options(cmd, prog_args):
 
 def parse_args(argv):
     pre, cmd, cmd_opts, prog_args = split_argv(argv)
-    cmd = {"wrkbind": "bind", "wrkunbind": "unbind"}.get(cmd, cmd)      # the names before cwrap 0.3
+    cmd = {"wrkbind": "bind", "wrkunbind": "unbind"}.get(cmd, cmd)      # the names before cwrap 1.0
     p = argparse.ArgumentParser(prog=PROG, parents=[common_parser()], add_help=False, allow_abbrev=False)
     p.add_argument("-h", "--help", action="store_true")
     if cmd == "init":

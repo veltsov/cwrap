@@ -31,7 +31,7 @@ downloaded applications:
   on an NFS client a cold `cwrap code` (GUI instance and VS Code) took 13-16 s from unpacked
   directories and 9 s from images. Every computer needs the package `squashfuse` (`install.sh`
   asks for it).
-- Versions unpacked into a directory `VERSION/` (installations from before cwrap 0.3, or
+- Versions unpacked into a directory `VERSION/` (installations from before cwrap 1.0, or
   `[admin] format = dir`) still work. With both forms of a version (`[admin] format = both`, or
   `cwrap admin fetch --format both`), each user takes the one of their `[apps] prefer`: `auto` (the
   image when squashfuse is installed, else the directory), `squashfs` or `dir`. cwrap warns only
