@@ -587,7 +587,7 @@ if [ "${gui}" = yes ]; then
             [ "${out}" = "$(printf '%s\nlive bind 2' "${T}/live2")" ] &&
                 ok "a directory joins the running GUI instance at its own path" || bad "directory not at its own path in the GUI instance: ${out}"
             # (earlier --gui runs of this script bound their own current directory before it)
-            cw bind 2>/dev/null | grep -A9 '^gui-' | grep -q "#[0-9]* .*${T}/live2  (run --gui)" &&
+            cw bind 2>/dev/null | grep -A9 '^gui-' | grep -q "#[0-9]* .*${T}/live2  (--gui run)" &&
                 ok "it is a live bind of the GUI instance's sandbox" || bad "GUI binds: $(cw bind 2>&1 | tr '\n' ' ')"
             cw unbind </dev/null >/dev/null 2>&1
             ! cw bind 2>/dev/null | grep -q "${T}/live2" && ok "cwrap unbind (no --to): the GUI instance's latest bind" ||

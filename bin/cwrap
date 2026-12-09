@@ -83,13 +83,17 @@ TMP_STALE_GLOBS = (".X*-lock", ".X11-unix/*", ".ICE-unix/*", "scoped_dir*", "vsc
 
 COMMANDS = ["shell", "run", "claude", "desktop", "code", "browser", "stop", "status", "keyring", "init", "admin", "self-update", "menu", "sync-config",
             "doctor", "bind", "unbind", "wrkbind", "wrkunbind", "config", "version", "help", "_instance", "_userns", "_base", "_local_candidates", "_storage", "_apps"]
-PASSTHRU_COMMANDS = {"run", "claude", "desktop", "code"}
+# everything after these commands goes to the program: cwrap options only before the command
+PASSTHRU_COMMANDS = {"shell", "run", "claude", "desktop", "code"}
 SESSION_COMMANDS = {"shell", "run", "claude"}
 
 DEFAULT_CONFIG = """
 [general]
 # profile used when neither --profile nor $CWRAP_PROFILE is given (honoured in group.ini and cwrap.ini)
 profile = default
+# no: no warnings about cwrap options after shell/run/claude/desktop/code (they go to the program)
+# or about options that may have no effect because the GUI instance already runs
+option_warnings = yes
 
 [profile]
 # no: this profile does not include ~/.config/cwrap/cwrap.ini (only group.ini and the profile file)
@@ -1247,6 +1251,22 @@ def sandbox_ops(ctx, mounts, links, etc_dir, extra_ops=()):
     return order_ops(ops, links)
 
 
+def sandbox_shell(ctx):
+    """The shell of `cwrap shell`: [shell] program, else the user's login shell, else bash."""
+    sh = ctx.cfg.get("shell", "program", "auto")
+    if sh in ("", "auto"):
+        try:
+            sh = ctx.host.passwd_entry().pw_shell
+        except KeyError:
+            sh = "/bin/bash"
+    return sh if sh and os.path.exists(sh) else "/bin/bash"
+
+
+def shell_prog(ctx, prog_args):
+    """cwrap shell ARGS: the arguments go to the login shell (no arguments: entry.sh starts it)."""
+    return [sandbox_shell(ctx), "-l"] + list(prog_args) if prog_args else []
+
+
 def session_env(ctx, kind):
     host, cfg = ctx.host, ctx.cfg
     lang = host.env.get("LANG") or ""
@@ -1268,14 +1288,7 @@ def session_env(ctx, kind):
     for var in ("TERM", "COLORTERM", "TERM_PROGRAM", "LC_ALL", "LC_CTYPE", "LANGUAGE"):
         if host.env.get(var):
             env[var] = host.env[var]
-    sh = cfg.get("shell", "program", "auto")
-    if sh in ("", "auto"):
-        try:
-            sh = host.passwd_entry().pw_shell
-        except KeyError:
-            sh = "/bin/bash"
-    env["CWRAP_SHELL"] = sh if sh and os.path.exists(sh) else "/bin/bash"
-    env["SHELL"] = env["CWRAP_SHELL"]
+    env["CWRAP_SHELL"] = env["SHELL"] = sandbox_shell(ctx)
     if ctx.network() == "none":
         env["CWRAP_OFFLINE"] = "1"
     if cfg.getbool("git", "copy_identity", True):
@@ -3420,9 +3433,8 @@ def prepare_session(ctx):
 
 
 def cmd_session(ctx, kind, prog_args):
-    args = ctx.args
     if kind == "shell":
-        prog = ["/bin/bash", "-c", args.command] if getattr(args, "command", None) else []
+        prog = shell_prog(ctx, prog_args)
     elif kind == "run":
         if not prog_args:
             raise CwrapError("usage: cwrap run COMMAND [ARGS...]")
@@ -5392,7 +5404,7 @@ def gui_session_prefix(prof):
 
 
 def gui_sessions(ctx, prof):
-    """[(scope unit, short name)] of the shell/run/claude --gui sessions of a profile that run. They
+    """[(scope unit, short name)] of the --gui shell/run/claude sessions of a profile that run. They
     run in the GUI instance's desktop sandbox (podman exec), each in its own scope
     cwrap-PROFILE-KIND-HEX.scope (cmd_gui_session); short name: KIND-HEX, as of other sandboxes."""
     pre = gui_session_prefix(prof)
@@ -5492,21 +5504,47 @@ def write_keyring_password_file(ctx):
         fh.write(pw)
 
 
+def instance_options(args):
+    """The options of this command line that only take effect when the GUI instance starts."""
+    g = lambda name: getattr(args, name, None)  # noqa: E731
+    given = list(getattr(args, "global_argv", None) or [])
+    res = []
+    if g("gpu") is not None:
+        res.append("--gpu" if g("gpu") else "--no-gpu")
+    for name, opt in (("net", "--net"), ("ro", "--ro"), ("rw", "--rw"), ("volume", "-v"),
+                      ("cwd_ro", "--cwd-ro"), ("cover_ro", "--cover-ro")):
+        if g(name):
+            res.append("--volume" if opt == "-v" and "-v" not in given else opt)
+    return res
+
+
+def warn_instance_options(ctx):
+    """Joining the running GUI instance: say that its start options may not be what this command
+    line asks for (not compared: the instance keeps what it was started with)."""
+    opts = instance_options(ctx.args)
+    if not opts or not option_warnings(ctx.cfg):
+        return
+    one = len(opts) == 1
+    hint = "to apply %s: cwrap stop, then start again" % ("it" if one else "them")
+    if set(opts) & {"--ro", "--rw", "-v", "--volume"}:
+        hint += "; to add a directory now: cwrap bind DIR"
+    warn("the GUI instance of profile %s is already running. Option%s %s may have no effect if %s "
+         "the current state (%s)" % (ctx.profile, "" if one else "s", ", ".join(opts),
+                                     "it contradicts" if one else "they contradict", hint))
+
+
 def ensure_instance(ctx, quiet=False):
     """Start the profile's GUI instance unless it runs. Returns its instance dict."""
     if not ctx.dry_run:
         check_running(ctx)
         wait_unit_settled(ctx)
     inst = read_instance(ctx)
-    want_gpu = ctx.gpu()
     if inst and os.path.realpath(inst.get("home", "")) != os.path.realpath(ctx.sbx.home):
         raise CwrapError("the GUI instance of profile %s runs with another sandbox (home %s, not %s); "
                          "stop it first (cwrap stop) or use another --profile"
                          % (ctx.profile, inst.get("home"), ctx.sbx.home))
     if inst:
-        if want_gpu and not inst.get("gpu"):
-            warn("the GUI instance of profile %s runs without the GPU; for GPU apps: cwrap stop, then "
-                 "start again with --gpu" % ctx.profile)
+        warn_instance_options(ctx)
         return inst
     if ctx.dry_run:
         raise CwrapError("--dry-run: the GUI instance of profile %s is not running (nothing to join)" % ctx.profile)
@@ -6138,7 +6176,7 @@ def cmd_gui_session(ctx, kind, prog):
     mounts = [Mount(s, d, "rw", "instance") for s, d in inst.get("mounts", [])]
     m, chdir, start_dir = cwd_plan(ctx, mounts)
     if m is not None:
-        start_dir = make_visible(ctx, inst, m.src, by=kind + " --gui")
+        start_dir = make_visible(ctx, inst, m.src, by="--gui " + kind)
     argv = join_argv(ctx, inst, prog, join_env(ctx), start_dir=start_dir,
                      tty=sys.stdin.isatty() and sys.stdout.isatty())
     if ctx.dry_run:
@@ -6146,7 +6184,7 @@ def cmd_gui_session(ctx, kind, prog):
         return 0
     # a scope of its own, by name: `cwrap status` lists it, `cwrap stop NAME` ends it
     unit = "%s%s-%s.scope" % (gui_session_prefix(ctx.profile), kind, os.urandom(3).hex())
-    argv = scope_argv(ctx, kind + " --gui", unit=unit) + argv
+    argv = scope_argv(ctx, "--gui " + kind, unit=unit) + argv
     sys.stdout.flush()
     sys.stderr.flush()
     os.execvp(argv[0], argv)
@@ -6262,7 +6300,7 @@ def stop_container_session(ctx, name, short):
 
 
 def stop_gui_session(ctx, unit, short):
-    """End a shell/run/claude --gui session (a `podman exec` in the GUI instance): SIGHUP to its
+    """End a --gui shell/run/claude session (a `podman exec` in the GUI instance): SIGHUP to its
     program, as when its terminal closes; if it still runs after 10 s (or with --force), SIGKILL to it
     and systemd's stop of its scope. The GUI instance and its other apps keep running."""
     active = lambda: systemctl(ctx, "is-active", unit)[1].strip() in ("active", "activating", "deactivating")  # noqa
@@ -6443,7 +6481,7 @@ def cmd_status(ctx):
                     print("      " + line.rstrip())
         joined = gui_sessions(ctx, prof) if inst else []
         if joined:
-            print("  sessions in the GUI instance (shell/run/claude --gui):")
+            print("  sessions in the GUI instance (--gui shell/run/claude):")
             for unit, short in joined:
                 rc, out, _ = systemctl(ctx, "show", unit, "-p", "ActiveEnterTimestampMonotonic", "--value")
                 try:
@@ -6476,7 +6514,8 @@ cwrap - run Claude Code, Claude Desktop, VS Code and tools in a sandbox (rootles
 usage: cwrap [OPTIONS] COMMAND [ARGS...]
 
 commands:
-  shell [-c CMD]          interactive shell in the sandbox (or run CMD with bash -c)
+  shell [ARGS...]         interactive login shell in the sandbox; ARGS go to the shell, e.g.
+                          cwrap shell -c 'make && ./test' runs one command line
   run CMD [ARGS...]       run a program in the sandbox
   claude [ARGS...]        Claude Code (installed into the sandbox home on first use)
   desktop [ARGS...]       Claude Desktop (in the profile's GUI instance, started on demand)
@@ -6499,7 +6538,7 @@ commands:
                           GUI instance, or the one --to names (see cwrap status). At its own path
                           (system directories: /wrk/<full path>; with NAME: /wrk/NAME), on top of
                           what is there; until unbind or the sandbox ends. cwrap code DIR and
-                          shell --gui do this themselves. -p, --persistent: also add it to [bind]
+                          cwrap --gui shell do this themselves. -p, --persistent: also add it to [bind]
                           of the profile file: bound at the start of every later sandbox
   bind --sync [--to SANDBOX]
                           running sandboxes (or the one named) follow the [bind] entries: unbind
@@ -6532,19 +6571,24 @@ commands:
                           directories of versions that are images too
   version, help
 
-options (before the command; for run/claude put them before the command or end them with --):
+options go before the command: cwrap --gpu run nvidia-smi. Everything after shell, run, claude,
+desktop and code goes to the program (a cwrap option there gets a warning).
+Options marked * only take effect when the GUI instance starts; desktop, code, browser and --gui
+join a running one as it is (a warning says so; [general] option_warnings = no silences both).
+
+options:
   --profile NAME          use profile NAME (~/.config/cwrap/profiles/NAME.ini: its own sandbox, i.e.
                           home, /tmp, GUI instance, keyring and live binds). Without it: $CWRAP_PROFILE,
                           else [general] profile in cwrap.ini, else "default"
-  --gpu / --no-gpu        give the sandbox the GPU devices
+  --gpu / --no-gpu      * give the sandbox the GPU devices
   --gui                   shell/run/claude inside the GUI instance (its display, bus, keyring)
-  --net host|none         network mode
-  --ro PATH[:DST]         mount a host path read-only     --rw PATH[:DST]   read-write
-  -v SRC[:DST][:ro|rw]    mount a host path
-  --no-cwd                do not mount the current directory   --cwd-ro  mount it read-only
+  --net host|none       * network mode
+  --ro PATH[:DST]       * mount a host path read-only     --rw PATH[:DST] *  read-write
+  -v SRC[:DST][:ro|rw]  * mount a host path
+  --no-cwd                do not mount the current directory   --cwd-ro *  mount it read-only
   --env KEY=VALUE         set a variable in the sandbox
   --force                 allow mounts that are normally refused
-  --cover-ro              bind read-write over read-only directories without asking
+  --cover-ro            * bind read-write over read-only directories without asking
   --dry-run               show what would be done instead of doing it (shell/run/claude: print
                           the podman command)
 
@@ -6559,8 +6603,7 @@ configuration (later wins): built-in < <install>/group.ini < ~/.config/cwrap/cwr
   < ~/.config/cwrap/profiles/NAME.ini < command line.   See it with: cwrap config show
 """
 
-VALUE_OPTIONS = {"--profile", "--ro", "--rw", "-v", "--volume", "--net", "--env", "--config", "--config-layer",
-                 "-c", "--command"}
+VALUE_OPTIONS = {"--profile", "--ro", "--rw", "-v", "--volume", "--net", "--env", "--config", "--config-layer"}
 
 
 def common_parser():
@@ -6601,16 +6644,49 @@ def split_argv(argv):
         return argv, None, [], []
     pre, cmd, post = argv[:i], argv[i], argv[i + 1:]
     if cmd in PASSTHRU_COMMANDS:
-        # cwrap options may follow the command only when terminated by "--":
-        #   cwrap run --gpu -- nvidia-smi      cwrap run make -- -j4 (all args go to make)
-        if post and post[0].startswith("-") and "--" in post:
-            k = post.index("--")
-            return pre, cmd, post[:k], post[k + 1:]
-        return pre, cmd, [], post
-    if "--" in post:
-        k = post.index("--")
-        return pre, cmd, post[:k], post[k + 1:]
+        return pre, cmd, [], post              # all of it goes to the program, "--" included
     return pre, cmd, post, []
+
+
+PROGRAM_OF = {"shell": "the shell", "claude": "Claude Code", "desktop": "Claude Desktop", "code": "VS Code"}
+
+
+def option_warnings(cfg):
+    """[general] option_warnings = no silences the warnings about options in the wrong place or
+    without effect."""
+    return cfg.getbool("general", "option_warnings", True)
+
+
+def misplaced_options(cmd, prog_args):
+    """[(index, token)]: cwrap long options among the leading options of the program arguments
+    (up to the first argument that is not an option), where they go to the program."""
+    if cmd not in PASSTHRU_COMMANDS:
+        return []
+    names = {o for a in common_parser()._actions for o in a.option_strings if o.startswith("--")}
+    res, i = [], 0
+    while i < len(prog_args):
+        tok = prog_args[i]
+        if tok == "--" or not tok.startswith("-"):
+            break
+        name = tok.split("=", 1)[0]
+        if name in names:
+            res.append((i, tok))
+            if "=" not in tok and name in VALUE_OPTIONS:
+                i += 1                         # its value
+        i += 1
+    return res
+
+
+def warn_misplaced_options(cmd, prog_args):
+    for i, tok in misplaced_options(cmd, prog_args):
+        name = tok.split("=", 1)[0]
+        if cmd == "run":
+            what = "taken as the program to run" if i == 0 else "passed to %s" % prog_args[0]
+        else:
+            what = "passed to %s" % PROGRAM_OF[cmd]
+        moved = [tok] + (prog_args[i + 1:i + 2] if "=" not in tok and name in VALUE_OPTIONS else [])
+        warn("%s looks like a cwrap option but will be %s. If it is intended for cwrap, move it "
+             "before '%s': cwrap %s %s ..." % (tok, what, cmd, shjoin(moved), cmd))
 
 
 def parse_args(argv):
@@ -6618,8 +6694,6 @@ def parse_args(argv):
     cmd = {"wrkbind": "bind", "wrkunbind": "unbind"}.get(cmd, cmd)      # the names before cwrap 0.3
     p = argparse.ArgumentParser(prog=PROG, parents=[common_parser()], add_help=False, allow_abbrev=False)
     p.add_argument("-h", "--help", action="store_true")
-    if cmd == "shell":
-        p.add_argument("-c", "--command")
     if cmd == "init":
         p.add_argument("--identity", action="store_true")
     if cmd == "config":
@@ -6690,6 +6764,8 @@ def main(argv=None):
         ctx = Context(host, cfg, args)
         for p in cfg.problems:
             debug(p)
+        if option_warnings(cfg):
+            warn_misplaced_options(args.cmd, args.prog_args)
         c = args.cmd
         if c != "config":
             ctx.check_runtime()
@@ -6717,9 +6793,8 @@ def main(argv=None):
                 return 1
         if c in SESSION_COMMANDS:
             if args.gui:
-                prog = {"shell": [], "run": list(args.prog_args), "claude": ["claude"] + list(args.prog_args)}[c]
-                if c == "shell" and getattr(args, "command", None):
-                    prog = ["/bin/bash", "-c", args.command]
+                prog = {"shell": shell_prog(ctx, args.prog_args), "run": list(args.prog_args),
+                        "claude": ["claude"] + list(args.prog_args)}[c]
                 return cmd_gui_session(ctx, c, prog)
             return cmd_session(ctx, c, args.prog_args)
         if c == "desktop":

@@ -154,7 +154,7 @@ window's title, so you always know where you are.
 | `cwrap desktop` | Claude Desktop |
 | `cwrap code [PATH...]` | VS Code |
 | `cwrap browser [URL]` | the sandbox's Firefox (`--clipboard`: the address you copied) |
-| `cwrap shell` | interactive shell; `cwrap shell -c 'CMD'` runs one command line |
+| `cwrap shell [ARGS]` | interactive login shell; ARGS go to the shell: `cwrap shell -c 'CMD'` runs one command line |
 | `cwrap run CMD [ARGS]` | run a program |
 | `cwrap status` | what runs (each sandbox with its directories and live binds), memory use |
 | `cwrap stop` | quit the GUI instance (apps may ask to save) |
@@ -165,7 +165,9 @@ window's title, so you always know where you are.
 | `cwrap help` | all commands and options |
 
 Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu run nvidia-smi`,
-`cwrap --net none run python3 analyse.py`.
+`cwrap --net none run python3 analyse.py`. Everything after `shell`, `run`, `claude`, `desktop` and
+`code` goes to the program: in `cwrap desktop --gpu`, `--gpu` is an argument of Claude Desktop.
+cwrap warns when such an argument looks like one of its own options.
 
 ### Your directories
 
@@ -181,7 +183,7 @@ Options go before the command, e.g. `cwrap --profile lab shell`, `cwrap --gpu ru
 ### Adding a directory to a running sandbox
 
 A running sandbox cannot get ordinary new mounts, so cwrap adds them *live*, into one running
-sandbox. `cwrap code DIR` and `cwrap shell --gui` do this by themselves for the GUI instance when
+sandbox. `cwrap code DIR` and `cwrap --gui shell` do this by themselves for the GUI instance when
 the directory is not visible there yet. By hand:
 
 ```bash
@@ -236,6 +238,10 @@ starts with the first of them and keeps running in the background; the xpra tray
 - Shells and commands join it with `--gui`: `cwrap --gui shell` runs in the same environment as
   the apps (display, keyring, `/tmp`). Without `--gui`, `shell`, `run` and `claude` start a
   separate, short-lived sandbox with the same home.
+- **Options of the start:** `--gpu`, `--net` and the mount options (`--ro`, `--rw`, `-v`,
+  `--cwd-ro`) take effect only when the instance starts. An app or `--gui` shell started while it
+  runs joins it as it is, and cwrap warns that such options may have no effect. To change them:
+  `cwrap stop`, then start again; to add a directory at once: `cwrap bind DIR`.
 - **Ending one shell:** `cwrap status` lists every running sandbox of the profile by name
   (`shell-1a2b3c`), with the time it started; `--gui` sessions are listed under the GUI instance.
   `cwrap stop shell-1a2b3c` (or just `cwrap stop 1a2b3c`) ends that one: its program gets SIGHUP,
@@ -337,6 +343,9 @@ idle_stop = 15m         ; 30m, 2h, never
 
 [gpu]
 mode = off              ; on: NVIDIA and DRI devices in the sandbox (or cwrap --gpu)
+
+[general]
+option_warnings = yes   ; no: no warnings about cwrap options after the command or without effect
 
 [network]
 mode = auto             ; isolated (podman default) | host: also localhost ports | none (or cwrap --net none)

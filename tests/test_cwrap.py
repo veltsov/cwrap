@@ -1727,6 +1727,32 @@ class SystemdTest(Base):
         ctx = self.ctx(ini="[systemd]\nMemoryMax =\n")
         self.assertEqual(cw.systemd_properties(ctx), ([], []))
 
+    def test_joining_a_running_instance_warns_about_start_options(self):
+        warned = []
+        inst = {"home": None, "gpu": False}
+        for argv, ini, expect in (
+                (("--gpu", "--net", "host", "desktop"), "",
+                 "the GUI instance of profile default is already running. Options --gpu, --net may have no "
+                 "effect if they contradict the current state (to apply them: cwrap stop, then start again)"),
+                (("--no-gpu", "code"), "", "Option --no-gpu may have no effect if it contradicts"),
+                (("--ro", "/data", "--gui", "shell"), "", "; to add a directory now: cwrap bind DIR)"),
+                (("--env", "A=1", "--no-cwd", "desktop"), "", None),
+                (("--gpu", "desktop"), "[general]\noption_warnings = no\n", None)):
+            ctx = self.ctx(argv=argv, ini=ini)
+            ctx.dry_run = False
+            inst["home"] = ctx.sbx.home
+            del warned[:]
+            with unittest.mock.patch.object(cw, "check_running", lambda c: None), \
+                    unittest.mock.patch.object(cw, "wait_unit_settled", lambda c: "active"), \
+                    unittest.mock.patch.object(cw, "read_instance", lambda c: dict(inst)), \
+                    unittest.mock.patch.object(cw, "warn", warned.append):
+                cw.ensure_instance(ctx)
+            if expect is None:
+                self.assertEqual(warned, [], argv)
+            else:
+                self.assertEqual(len(warned), 1, argv)
+                self.assertIn(expect, warned[0])
+
     def gui_ctx(self, ini=""):
         ctx = self.ctx(argv=("desktop",), ini="[desktop]\nkeyring = off\n" + ini)
         ctx.host.env["DISPLAY"] = ":0"
@@ -1912,7 +1938,7 @@ class StopOneTest(Base):
 
     def test_gui_session_gets_a_named_scope(self):
         ctx = self.ctx(argv=("--gui", "shell"))
-        argv = cw.scope_argv(ctx, "shell --gui", unit="cwrap-default-shell-abcdef.scope")
+        argv = cw.scope_argv(ctx, "--gui shell", unit="cwrap-default-shell-abcdef.scope")
         self.assertIn("--unit=cwrap-default-shell-abcdef.scope", argv)
         self.assertNotIn("--unit", " ".join(cw.scope_argv(ctx, "x")))
 
@@ -2005,9 +2031,36 @@ class StopOneTest(Base):
 class ArgParseTest(unittest.TestCase):
     def test_split(self):
         self.assertEqual(cw.split_argv(["--gpu", "run", "make", "-j4"]), (["--gpu"], "run", [], ["make", "-j4"]))
+        # everything after a program command goes to the program, "--" included
         self.assertEqual(cw.split_argv(["run", "--net", "none", "--", "curl", "x"]),
-                         ([], "run", ["--net", "none"], ["curl", "x"]))
+                         ([], "run", [], ["--net", "none", "--", "curl", "x"]))
         self.assertEqual(cw.split_argv(["--profile", "run", "shell"]), (["--profile", "run"], "shell", [], []))
+        self.assertEqual(cw.split_argv(["shell", "--gpu", "-c", "ls"]), ([], "shell", [], ["--gpu", "-c", "ls"]))
+        self.assertEqual(cw.split_argv(["bind", "/x", "--ro"]), ([], "bind", ["/x", "--ro"], []))
+
+    def test_shell_args_go_to_the_login_shell(self):
+        a = cw.parse_args(["shell", "-c", "make test"])
+        self.assertEqual((a.cmd, a.prog_args, a.gpu), ("shell", ["-c", "make test"], None))
+        a = cw.parse_args(["--gpu", "shell"])
+        self.assertEqual((a.prog_args, a.gpu), ([], True))
+
+    def test_misplaced_options(self):
+        m = cw.misplaced_options
+        self.assertEqual(m("desktop", ["--gpu"]), [(0, "--gpu")])
+        self.assertEqual(m("shell", ["--net", "none", "--gui"]), [(0, "--net"), (2, "--gui")])
+        self.assertEqual(m("code", ["--net=none", "-n", "--gpu", "x.py", "--gui"]),
+                         [(0, "--net=none"), (2, "--gpu")])     # only up to the first non-option
+        self.assertEqual(m("run", ["git", "push", "--force"]), [])
+        self.assertEqual(m("claude", ["--", "--gpu"]), [])
+        self.assertEqual(m("claude", ["-v", "--help", "--dry-run"]), [(2, "--dry-run")])  # long, not --help
+        self.assertEqual(m("bind", ["--gpu"]), [])
+        warned = []
+        with unittest.mock.patch.object(cw, "warn", warned.append):
+            cw.warn_misplaced_options("desktop", ["--net", "none"])
+            cw.warn_misplaced_options("run", ["--gpu", "nvidia-smi"])
+        self.assertEqual(warned[0], "--net looks like a cwrap option but will be passed to Claude Desktop. "
+                         "If it is intended for cwrap, move it before 'desktop': cwrap --net none desktop ...")
+        self.assertIn("--gpu looks like a cwrap option but will be taken as the program to run", warned[1])
 
     def test_bind_args(self):
         a = cw.parse_args(["bind", "/x", "name", "--ro", "--to", "shell-1"])
