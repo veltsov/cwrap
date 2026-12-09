@@ -3,11 +3,11 @@
 Ideas that were investigated or discussed but are not planned for now. Each entry says what was
 tested, what it would take, and why it matters. Nothing here is a commitment.
 
-## Diskless computers (experiment control)
+## Diskless computers (e.g. experiment control)
 
-The motivation: experiment-control computers that are completely diskless (Rocky 9, home and
+The motivation: computers that are completely diskless (home and
 everything else on NFS, `/tmp` and `/run/user` on tmpfs). If agents ever help with experiments
-there, they need isolation. podman with its storage on tmpfs was tested on 2026-11-29, on a
+there, they need isolation. podman with its storage on tmpfs was tested on a
 Rocky 9.9 VM with an NFS mount at `/mnt/test`; it works.
 
 **Tested** with `tests/verify-host.sh --gui --scratch /mnt/test/$USER --allow-nfs --storage-tmpfs
@@ -43,7 +43,7 @@ namespace's rights cover it. In single-id mode the container's root is the user,
 file dialog, which sees only what is in the sandbox. To use a host directory the user runs
 `cwrap bind` in a host terminal.
 
-**Idea** (discussed 2026-12-04, nothing written yet): a small `org.freedesktop.portal.FileChooser`
+**Idea**: a small `org.freedesktop.portal.FileChooser`
 of cwrap's own in the GUI instance. It shows a plain GTK dialog of the sandbox's files with one
 extra button, *Bind from host…*. That button asks the host for a folder; the host shows its own
 picker and a confirmation, binds the folder live, and the sandbox dialog then opens in it.
@@ -121,23 +121,21 @@ picker and a confirmation, binds the folder live, and the sandbox dialog then op
 
 ## Desktop notifications through the host
 
-### Today (checked 2026-12-04 on a running GUI instance)
+### Currently
 
 The intended path does not exist under the podman runtime. Both xpra ends are started with
 `--notifications=yes`: the xpra server would own `org.freedesktop.Notifications` on the apps' bus
 and send each notification to the client, which would show it on the host. But:
 
 - the xpra server runs in the GUI helper, which has no session bus (`--dbus-launch=`, no
-  `DBUS_SESSION_BUS_ADDRESS`) and cannot reach the instance's private bus in the GUI worker. Its
-  log line "D-Bus notification forwarding is available" was last seen on 2026-11-26, before the
-  helper split (`e85cf60`).
+  `DBUS_SESSION_BUS_ADDRESS`) and cannot reach the instance's private bus in the GUI worker. 
 - the xpra client could not show them either: its log has `missing modules: dbus`, "failed to
   load the GObject notifier" (no `Notify` typelib) and no session bus (`dbus-launch` missing).
 
-What happens instead: on the private bus `org.freedesktop.Notifications` is owned by
-**`xfce4-notifyd`, running inside the sandbox**. `dbus-daemon` activated it from the host's
+What happens instead: on the private bus `org.freedesktop.Notifications` is owned by the host-installed daemon, e.g.
+**`xfce4-notifyd`, running inside the sandbox**. `dbus-daemon` activates it from the host's
 `/usr/share/dbus-1/services/org.xfce.xfce4-notifyd.Notifications.service` (the GUI worker's `/usr`
-is the host's), and it brought `org.xfce.Xfconf` along. Its pop-ups are drawn on the sandbox
+is the host's), and it brings `org.xfce.Xfconf` along. Its pop-ups are drawn on the sandbox
 display and xpra shows them as ordinary sandbox windows. So:
 
 - **It depends on the host's packages.** It works only where some notification server with a
@@ -197,7 +195,7 @@ The sandbox chooses all of a notification's content, so the handler filters it:
   sandbox) the whole host session bus. No.
 - **`xdg-dbus-proxy` to the host bus, filtered to `org.freedesktop.Notifications`:** passes
   everything above unfiltered (paths, `desktop-entry`, markup, no rate limit, no label). No.
-- **Leave it as is:** host-dependent, as described. At least README should say so until there is
+- **Leave it as is:** host-dependent, as described. README should say so until there is
   a relay.
 
 ### Limits
@@ -206,10 +204,3 @@ The sandbox chooses all of a notification's content, so the handler filters it:
   to post: it drops them, as today's path drops them where no daemon can be activated.
 - The host daemon's capabilities (`GetCapabilities` on the host) decide what the sandbox service
   announces: no actions on the host means none in the sandbox.
-
-## Smaller items
-
-- **Not tested by hand in v0.2** (known gaps): `ssh -X` sessions, the clipboard modes,
-  `ask_keyring_password = yes` (pops up dialogs), the quit item in the xpra tray menu.
-- **GUI tree trimming:** the tree is about 480 MB; locales, docs and unused codecs could go.
-- **Shared Claude Code copy:** a pinned shared install instead of the per-user self-updating one.
