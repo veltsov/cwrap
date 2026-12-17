@@ -4,10 +4,12 @@
 The host is faked (FakeHost) where it matters; system paths like /usr, /etc and /run/systemd are
 taken from the machine running the tests (Linux only)."""
 
+import contextlib
 import fcntl
 import grp
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pwd
@@ -1526,6 +1528,99 @@ class ArgvTest(Base):
         argv, info, _ = self.build(ctx)
         self.assertIn(["--device", "/dev/nvidia0:/dev/nvidia0"], [argv[i:i + 2] for i in range(len(argv))])
         self.assertEqual(cw.hidden_ops(info["ops"]), [])
+
+    def gpu_host(self, devs, modprobe=None, driver=True, smi=True):
+        """A host whose NVIDIA driver has GPU minors 0 and 1; devs: the /dev/nvidia* files, which
+        a successful nvidia-modprobe call adds to. modprobe: its path, or None if not installed."""
+        tmp = self.tmp
+
+        class GpuHost(FakeHost):
+            calls = []
+
+            def glob(self, pattern):
+                if pattern == "/proc/driver/nvidia":
+                    return [pattern] if driver else []
+                if pattern == "/proc/driver/nvidia/gpus/*/information":
+                    return ["/proc/driver/nvidia/gpus/%s/information" % b for b in ("a", "b")] if driver else []
+                return {"/dev/nvidia*": sorted(devs), "/dev/dri": ["/dev/dri"]}.get(pattern, [])
+
+            def read_file(self, path):
+                if path.startswith("/proc/driver/nvidia/gpus/"):
+                    return "Model: X\nDevice Minor: \t %d\n" % "ab".index(path.split("/")[-2])
+                return super().read_file(path)
+
+            def which(self, name):
+                return {"nvidia-modprobe": modprobe, "nvidia-smi": "/usr/bin/nvidia-smi" if smi else None}.get(
+                    name, super().which(name))
+
+            def run(self, argv, timeout=60, input_text=None):
+                if argv[0] == modprobe:
+                    self.calls.append(argv[1:])
+                    for a in argv[1:]:
+                        if a.startswith("-c="):
+                            devs.update({"/dev/nvidiactl", "/dev/nvidia" + a[3:]})
+                    if "-u" in argv:
+                        devs.update({"/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"})
+                    return 0, "", ""
+                return super().run(argv, timeout, input_text)
+        return GpuHost(tmp)
+
+    def gpu_start(self, host, dry=False):
+        ctx = self.ctx(argv=(("--dry-run",) if dry else ()) + ("--gpu", "shell"), host=host)
+        err = io.StringIO()
+        with unittest.mock.patch.object(cw, "_said", set()), contextlib.redirect_stderr(err):
+            ops = cw.gpu_ops(ctx)
+        return [op.dst for op in ops], err.getvalue()
+
+    def test_gpu_all_present(self):
+        devs = {"/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia-uvm"}
+        host = self.gpu_host(devs, modprobe="/usr/bin/nvidia-modprobe")
+        dsts, err = self.gpu_start(host)
+        self.assertIn("/dev/nvidia-uvm", dsts)
+        self.assertEqual((host.calls, err), ([], ""))
+
+    def test_gpu_uvm_made_with_nvidia_modprobe(self):
+        host = self.gpu_host({"/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia1"}, modprobe="/usr/bin/nvidia-modprobe")
+        dsts, err = self.gpu_start(host)
+        self.assertEqual(host.calls, [["-u", "-c=0"]])
+        self.assertIn("/dev/nvidia-uvm", dsts)
+        self.assertIn("/dev/nvidia-uvm-tools", dsts)
+        self.assertEqual(err, "")
+
+    def test_gpu_all_made_after_boot(self):
+        host = self.gpu_host(set(), modprobe="/usr/bin/nvidia-modprobe")
+        dsts, err = self.gpu_start(host)
+        self.assertEqual(host.calls, [["-c=0"], ["-c=1"], ["-u", "-c=0"]])
+        self.assertTrue({"/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia-uvm"} <= set(dsts))
+        self.assertEqual(err, "")
+
+    def test_gpu_dry_run_makes_nothing(self):
+        host = self.gpu_host({"/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia1"}, modprobe="/usr/bin/nvidia-modprobe")
+        dsts, err = self.gpu_start(host, dry=True)
+        self.assertEqual(host.calls, [])
+        self.assertNotIn("/dev/nvidia-uvm", dsts)
+        self.assertIn("a real start makes them: nvidia-modprobe -u -c=0", err)
+
+    def test_gpu_uvm_missing_without_nvidia_modprobe(self):
+        host = self.gpu_host({"/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia1"})
+        dsts, err = self.gpu_start(host)
+        self.assertNotIn("/dev/nvidia-uvm", dsts)
+        self.assertIn("/dev/nvidia-uvm missing on the host, so CUDA will not work", err)
+        self.assertIn("nvidia-modprobe -u -c=0 (package nvidia-modprobe", err)
+        self.assertIn("sudo modprobe nvidia-uvm", err)
+
+    def test_gpu_modprobe_fails(self):
+        host = self.gpu_host({"/dev/nvidiactl", "/dev/nvidia0"}, modprobe="/usr/bin/nvidia-modprobe")
+        host.run = lambda argv, timeout=60, input_text=None: (1, "", "denied")
+        dsts, err = self.gpu_start(host)
+        self.assertIn("/dev/nvidia1, /dev/nvidia-uvm missing on the host, so the NVIDIA GPU will not work", err)
+        self.assertIn("/usr/bin/nvidia-modprobe could not create them", err)
+
+    def test_gpu_no_driver(self):
+        dsts, err = self.gpu_start(self.gpu_host(set(), driver=False))
+        self.assertEqual((dsts, err.count("kernel module is not loaded")), (["/dev/dri"], 1))
+        dsts, err = self.gpu_start(self.gpu_host(set(), driver=False, smi=False))     # AMD/Intel only
+        self.assertEqual((dsts, err), (["/dev/dri"], ""))
 
     def test_command_tail(self):
         argv, _, _ = self.build(self.ctx(), prog=("make", "-j4"))

@@ -241,7 +241,9 @@ starts with the first of them and keeps running in the background; the xpra tray
 - **Options of the start:** `--gpu`, `--net` and the mount options (`--ro`, `--rw`, `-v`,
   `--cwd-ro`) take effect only when the instance starts. An app or `--gui` shell started while it
   runs joins it as it is, and cwrap warns that such options may have no effect. To change them:
-  `cwrap stop`, then start again; to add a directory at once: `cwrap bind DIR`.
+  `cwrap stop`, then start again; to add a directory at once: `cwrap bind DIR`. The same goes
+  for GPU device files missing at the instance's start (e.g. `/dev/nvidia-uvm` right after a
+  reboot, see docs/ADMIN.md): they are not available in it until `cwrap stop` and a new start.
 - **Ending one shell:** `cwrap status` lists every running sandbox of the profile by name
   (`shell-1a2b3c`), with the time it started; `--gui` sessions are listed under the GUI instance.
   `cwrap stop shell-1a2b3c` (or just `cwrap stop 1a2b3c`) ends that one: its program gets SIGHUP,

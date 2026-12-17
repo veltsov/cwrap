@@ -1213,7 +1213,79 @@ def system_ops(ctx, etc_dir):
     return ops
 
 
+def gpu_missing(host):
+    """NVIDIA device files the loaded driver should have but the host lacks, or None without a
+    loaded driver. CUDA makes missing ones on first use with the setuid nvidia-modprobe, which
+    cannot work inside a rootless sandbox; and a sandbox gets only the files there at its start."""
+    if not host.glob("/proc/driver/nvidia"):
+        return None
+    minors = []
+    for f in host.glob("/proc/driver/nvidia/gpus/*/information"):
+        m = re.search(r"^Device Minor:\s*(\d+)", host.read_file(f) or "", re.M)
+        if m:
+            minors.append(int(m.group(1)))
+    want = ["/dev/nvidiactl"] + ["/dev/nvidia%d" % n for n in sorted(minors)] + ["/dev/nvidia-uvm"]
+    have = set(host.glob("/dev/nvidia*"))
+    return [p for p in want if p not in have]
+
+
+def gpu_create_cmds(missing):
+    """nvidia-modprobe calls that make the missing device files (-c=N: /dev/nvidiaN and
+    /dev/nvidiactl; -u: load nvidia-uvm, with -c=0 also /dev/nvidia-uvm and -uvm-tools)."""
+    cmds = [["nvidia-modprobe", "-c=" + p[len("/dev/nvidia"):]] for p in missing
+            if re.match(r"/dev/nvidia\d+$", p)]
+    if "/dev/nvidiactl" in missing and not cmds:
+        cmds.append(["nvidia-modprobe", "-c=0"])
+    if "/dev/nvidia-uvm" in missing:
+        cmds.append(["nvidia-modprobe", "-u", "-c=0"])
+    return cmds
+
+
+def gpu_missing_msg(missing, tool):
+    """The warning for device files that are still missing (tool: the nvidia-modprobe found)."""
+    cmds = "; ".join(shjoin(c) for c in gpu_create_cmds(missing))
+    what = "CUDA will not work" if missing == ["/dev/nvidia-uvm"] else "the NVIDIA GPU will not work"
+    msg = "%s missing on the host, so %s in the sandbox. " % (", ".join(missing), what)
+    them = "it" if len(missing) == 1 else "them"
+    if tool:
+        return msg + "%s could not create %s (%s); ask an administrator (docs/ADMIN.md)" % (tool, them, cmds)
+    return msg + ("Create %s with: %s (package nvidia-modprobe, no sudo needed; cwrap then does it "
+                  "itself), or sudo modprobe nvidia-uvm (Ubuntu: udev then makes the file). Running a "
+                  "CUDA program on the host also does. Permanent fix: docs/ADMIN.md" % (them, cmds))
+
+
+def gpu_prepare(ctx):
+    """Make the NVIDIA device files a fresh boot may lack (nvidia-modprobe, as CUDA would on the
+    host), or warn what is missing. Once per run."""
+    if getattr(ctx, "_gpu_prepared", False):
+        return
+    ctx._gpu_prepared = True
+    host = ctx.host
+    missing = gpu_missing(host)
+    if missing is None:
+        if "/dev/nvidiactl" not in host.glob("/dev/nvidia*") and host.which("nvidia-smi"):
+            once(warn, "--gpu: the NVIDIA driver is installed but its kernel module is not loaded: "
+                       "no NVIDIA GPU in the sandbox")
+        return
+    if not missing:
+        return
+    tool = host.which("nvidia-modprobe")
+    if tool and ctx.dry_run:
+        once(warn, "--gpu: %s missing on the host; a real start makes them: %s" % (
+            ", ".join(missing), "; ".join(shjoin(c) for c in gpu_create_cmds(missing))))
+        return
+    if tool:
+        for cmd in gpu_create_cmds(missing):
+            rc, out, err = host.run([tool] + cmd[1:], timeout=60)
+            debug("%s: rc %d %s" % (shjoin(cmd), rc, (err or out).strip()))
+        missing = gpu_missing(host) or []
+        if not missing:
+            return
+    once(warn, "--gpu: " + gpu_missing_msg(missing, tool))
+
+
 def gpu_ops(ctx):
+    gpu_prepare(ctx)
     ops = []
     for pattern in ("/dev/nvidia*", "/dev/dri", "/dev/nvidia-caps"):
         for p in ctx.host.glob(pattern):
@@ -3836,6 +3908,15 @@ def cmd_doctor(ctx):
                         "its abstract socket (see docs/SECURITY.md); use --net none where that matters")
     res("OK", "interactive sessions get their own terminal (podman -t): input cannot be injected into yours")
     if ctx.gpu():
+        missing, tool = gpu_missing(host), host.which("nvidia-modprobe")
+        if missing is None and "/dev/nvidiactl" not in host.glob("/dev/nvidia*") and host.which("nvidia-smi"):
+            res("WARN", "GPU: the NVIDIA driver is installed but its kernel module is not loaded")
+        elif missing and tool:
+            res("OK", "GPU: %s missing on the host; each start makes them with %s"
+                % (", ".join(missing), tool))
+        elif missing:
+            res("WARN", "GPU: " + gpu_missing_msg(missing, None))
+        ctx._gpu_prepared = not (missing and tool)     # said above; no second warning from the start
         rc, out, err = run_in_sandbox(ctx, ["nvidia-smi", "-L"], timeout=60)
         res("OK" if rc == 0 else "FAIL", "GPU: %s" % ((out or err).strip().splitlines() or ["?"])[0])
     return 1 if "FAIL" in results else 0

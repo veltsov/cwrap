@@ -274,6 +274,20 @@ there):
 - **`--gpu`** gives the sandboxes the NVIDIA devices and `/dev/dri` (`--device`), with the
   driver libraries from the host's `/usr`. CUDA works with and without
   subordinate ids. GUI apps still draw in software on the virtual display.
+  - **Device files after a reboot:** a sandbox gets only the NVIDIA device files that exist when
+    it starts. Some setups make `/dev/nvidia-uvm` (CUDA), and on computers whose display is not
+    on the NVIDIA card also `/dev/nvidia0` and `/dev/nvidiactl`, only when a CUDA program first
+    runs on the host. That program calls the setuid `nvidia-modprobe`, which cannot work inside a
+    rootless sandbox. With `--gpu`, cwrap checks for these files before the start and, when some
+    are missing, runs `nvidia-modprobe` itself (`-c=N` for the GPUs, `-u -c=0` for uvm) if it
+    is installed. Without `nvidia-modprobe` it warns, and `cwrap doctor` says what is missing.
+    Ubuntu's `nvidia-utils` packages load `nvidia-uvm` at boot through udev (`71-nvidia.rules`),
+    so the files are there anyway. Elsewhere (the `.run` installer, RHEL/Rocky), either install
+    the `nvidia-modprobe` package, or make the files at boot, e.g. with a oneshot systemd unit
+    that runs `nvidia-modprobe -u -c=0` (or `modprobe nvidia-uvm` where udev makes the file).
+  - **The GUI instance** keeps the device files it had at its first start: files made later,
+    say by a CUDA program run on the host, reach it only after it ends completely (`cwrap stop`,
+    then start again). An app or `--gui` shell that joins a running instance does not add them.
 
 Checked with `tests/verify-host.sh --gui` on Ubuntu 22.04 (podman 3.4), 24.04, 26.04 and Rocky 9,
 with and without subordinate ids, and on an IT-managed Ubuntu 22.04 workstation. `cwrap doctor`
